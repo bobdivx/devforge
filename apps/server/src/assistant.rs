@@ -1,0 +1,1750 @@
+//! Assistant personnel : conversation, mémoire, MCP, routines et accords.
+//!
+//! Les secrets (jetons MCP, clé LLM, jeton de webhook) ne sortent pas des réponses.
+//! Le jeton de webhook n'est renvoyé qu'une fois, à la création ou à la rotation.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use devforge_agent::{memory_ctx, AgentChatContext};
+use devforge_assistant::{
+    alert_reason, builtin_definitions, dispatch_memory, due, friendly_llm_error, inject_memory,
+    new_webhook_token, requires_approval, system_prompt, token_hash, validate_routine,
+    AlertKind, Engine, LoopOutcome, RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
+};
+use devforge_llm::ChatMessage;
+use devforge_shared::log_redact::redact_log_text;
+use devforge_shared::redact::redact_json;
+use devforge_shared::ToolDefinition;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::routes::ApiError;
+use crate::state::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/assistant", get(home))
+        .route("/api/v1/assistant/threads", post(new_thread))
+        .route(
+            "/api/v1/assistant/threads/{id}/messages",
+            post(post_message),
+        )
+        .route("/api/v1/assistant/approvals/{id}", post(decide))
+        .route(
+            "/api/v1/assistant/routines",
+            get(list_routines).post(create_routine),
+        )
+        .route(
+            "/api/v1/assistant/routines/{id}",
+            axum::routing::patch(update_routine).delete(delete_routine),
+        )
+        .route(
+            "/api/v1/assistant/routines/{id}/trigger",
+            post(trigger_routine),
+        )
+        .route("/api/v1/assistant/routines/{id}/runs", get(list_runs))
+        .route(
+            "/api/v1/assistant/policies",
+            get(list_policies).put(put_policy),
+        )
+        .route("/api/v1/assistant/notices/read", post(read_notices))
+        .route("/api/v1/assistant/hooks/{token}", post(webhook))
+}
+
+pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_threads (
+            id TEXT PRIMARY KEY,
+            user_uuid TEXT NOT NULL,
+            workspace_uuid TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT 'Assistant',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_threads_user ON assistant_threads (user_uuid, updated_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_messages (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL DEFAULT '',
+            tool_calls_json TEXT NOT NULL DEFAULT '[]',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_messages_thread ON assistant_messages (thread_id, created_at)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_approvals (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            user_uuid TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            call_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            arguments_json TEXT NOT NULL,
+            context_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            message_fr TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            resolved_at TIMESTAMPTZ
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_approvals_thread ON assistant_approvals (thread_id, status)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_routines (
+            id TEXT PRIMARY KEY,
+            user_uuid TEXT NOT NULL,
+            workspace_uuid TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            cron_expression TEXT NOT NULL,
+            timezone TEXT NOT NULL DEFAULT 'Europe/Paris',
+            enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            webhook_hash TEXT NOT NULL DEFAULT '',
+            last_status TEXT,
+            last_summary TEXT,
+            last_run_at TIMESTAMPTZ,
+            next_run_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_routines_due ON assistant_routines (enabled, next_run_at)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_routines_hook ON assistant_routines (webhook_hash) WHERE webhook_hash <> ''",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_routine_runs (
+            id TEXT PRIMARY KEY,
+            routine_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            notified BOOLEAN NOT NULL DEFAULT FALSE,
+            trigger_kind TEXT NOT NULL,
+            started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            finished_at TIMESTAMPTZ
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_routine_runs ON assistant_routine_runs (routine_id, started_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_notices (
+            id TEXT PRIMARY KEY,
+            user_uuid TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            read_at TIMESTAMPTZ
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_notices_user ON assistant_notices (user_uuid, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_tool_policies (
+            user_uuid TEXT NOT NULL,
+            policy_key TEXT NOT NULL,
+            requires_approval BOOLEAN NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (user_uuid, policy_key)
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn run_loop(state: AppState) {
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        if let Err(e) = tick(&state).await {
+            tracing::warn!(error = %e, "routines de l'assistant");
+        }
+    }
+}
+
+/// Événements pour la boîte de réception mobile. Seulement ce qui mérite une alerte.
+pub async fn notices_since(
+    pool: &sqlx::PgPool,
+    user_uuid: &str,
+    since: &str,
+) -> Vec<NoticeEvent> {
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT id, kind, title, body, created_at::text
+           FROM assistant_notices
+           WHERE user_uuid = $1 AND created_at > $2::timestamptz
+           ORDER BY created_at DESC LIMIT 30"#,
+    )
+    .bind(user_uuid)
+    .bind(since)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(id, kind, title, body, created_at)| NoticeEvent {
+            id,
+            kind,
+            title,
+            body,
+            created_at,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct NoticeEvent {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+struct Identity {
+    user: String,
+    workspace: String,
+}
+
+async fn auth(state: &AppState, headers: &HeaderMap) -> Result<Identity, ApiError> {
+    let (user, team) = crate::auth_routes::current_workspace(state, headers)
+        .await
+        .map_err(ApiError::from_auth)?;
+    Ok(Identity {
+        user: user.uuid,
+        workspace: team.uuid,
+    })
+}
+
+fn not_found(msg: impl Into<String>) -> ApiError {
+    ApiError {
+        status: StatusCode::NOT_FOUND,
+        message: msg.into(),
+    }
+}
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError::message(msg)
+}
+
+struct ThreadRow {
+    id: String,
+    title: String,
+}
+
+async fn latest_thread(state: &AppState, idn: &Identity) -> Result<Option<ThreadRow>, ApiError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, title FROM assistant_threads WHERE user_uuid = $1 ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(row.map(|(id, title)| ThreadRow { id, title }))
+}
+
+async fn insert_thread(state: &AppState, idn: &Identity) -> Result<ThreadRow, ApiError> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title) VALUES ($1, $2, $3, 'Assistant')",
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .bind(&idn.workspace)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(ThreadRow {
+        id,
+        title: "Assistant".into(),
+    })
+}
+
+async fn require_thread(state: &AppState, idn: &Identity, id: &str) -> Result<ThreadRow, ApiError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, title FROM assistant_threads WHERE id = $1 AND user_uuid = $2",
+    )
+    .bind(id)
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    row.map(|(id, title)| ThreadRow { id, title })
+        .ok_or_else(|| not_found("Discussion introuvable."))
+}
+
+async fn touch_thread(state: &AppState, thread_id: &str, title: Option<&str>) {
+    if let Some(title) = title {
+        let _ = sqlx::query(
+            "UPDATE assistant_threads SET title = $2, updated_at = now() WHERE id = $1",
+        )
+        .bind(thread_id)
+        .bind(title)
+        .execute(&state.pool)
+        .await;
+    } else {
+        let _ = sqlx::query("UPDATE assistant_threads SET updated_at = now() WHERE id = $1")
+            .bind(thread_id)
+            .execute(&state.pool)
+            .await;
+    }
+}
+
+async fn save_message(
+    state: &AppState,
+    thread_id: &str,
+    role: &str,
+    content: &str,
+    tools: &Value,
+) -> Result<String, ApiError> {
+    let id = Uuid::new_v4().to_string();
+    let tools = tools.to_string();
+    sqlx::query(
+        "INSERT INTO assistant_messages (id, thread_id, role, content, tool_calls_json) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(&id)
+    .bind(thread_id)
+    .bind(role)
+    .bind(content)
+    .bind(&tools)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(id)
+}
+
+struct MsgRow {
+    id: String,
+    role: String,
+    content: String,
+    tool_calls_json: String,
+    created_at: String,
+}
+
+async fn load_messages(state: &AppState, thread_id: &str, limit: i64) -> Result<Vec<MsgRow>, ApiError> {
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT id, role, content, tool_calls_json, created_at::text
+           FROM (
+             SELECT id, role, content, tool_calls_json, created_at
+             FROM assistant_messages WHERE thread_id = $1
+             ORDER BY created_at DESC LIMIT $2
+           ) recent ORDER BY created_at ASC"#,
+    )
+    .bind(thread_id)
+    .bind(limit)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, role, content, tool_calls_json, created_at)| MsgRow {
+            id,
+            role,
+            content,
+            tool_calls_json,
+            created_at,
+        })
+        .collect())
+}
+
+fn public_tools(raw: &str) -> Value {
+    let v: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!([]));
+    let Some(arr) = v.as_array() else {
+        return json!([]);
+    };
+    Value::Array(
+        arr.iter()
+            .map(|call| {
+                let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let result = call.get("result").cloned().unwrap_or(Value::Null);
+                json!({
+                    "name": name,
+                    "result": redact_json(&result),
+                })
+            })
+            .collect(),
+    )
+}
+
+fn message_json(m: &MsgRow) -> Value {
+    json!({
+        "id": m.id,
+        "role": m.role,
+        "content": m.content,
+        "tool_calls": public_tools(&m.tool_calls_json),
+        "created_at": m.created_at,
+    })
+}
+
+fn history_from(rows: &[MsgRow]) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(system_prompt())];
+    for row in rows {
+        match row.role.as_str() {
+            "assistant" => messages.push(ChatMessage::assistant(row.content.clone())),
+            "user" => messages.push(ChatMessage::user(row.content.clone())),
+            _ => {}
+        }
+    }
+    messages
+}
+
+async fn load_policies(state: &AppState, user: &str) -> Vec<ToolPolicy> {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT policy_key, requires_approval FROM assistant_tool_policies WHERE user_uuid = $1",
+    )
+    .bind(user)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(key, requires_approval)| ToolPolicy {
+            key,
+            requires_approval,
+        })
+        .collect()
+}
+
+struct LiveHost {
+    state: AppState,
+    user: String,
+    workspace: String,
+    thread_id: String,
+    depth: u8,
+    policies: Vec<ToolPolicy>,
+}
+
+#[async_trait]
+impl ToolHost for LiveHost {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        builtin_definitions()
+    }
+    fn policies(&self) -> Vec<ToolPolicy> {
+        self.policies.clone()
+    }
+    async fn call(&self, name: &str, args: Value) -> Value {
+        match exec_tool(self, name, args).await {
+            Ok(v) => redact_json(&v),
+            Err(e) => json!({"ok": false, "error": redact_log_text(&e)}),
+        }
+    }
+}
+
+async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, String> {
+    if let Some(store) = host.state.registry.memory() {
+        if let Some(v) = dispatch_memory(store.as_ref(), &host.user, name, &args).await {
+            return Ok(v);
+        }
+    } else if matches!(name, "memory_search" | "memory_write" | "memory_forget") {
+        return Ok(json!({"ok": false, "error": "La mémoire n'est pas disponible."}));
+    }
+    match name {
+        "list_projects" => list_projects(&host.state, &host.workspace).await,
+        "get_project" => get_project(&host.state, &host.workspace, &args).await,
+        "mcp_list_servers" => Ok(list_mcp(&host.state, &host.workspace).await),
+        "mcp_list_tools" => list_mcp_tools(&host.state, &host.workspace, &args).await,
+        "mcp_call_tool" => call_mcp(&host.state, &host.workspace, &args).await,
+        "routine_list" => Ok(routine_list_json(&host.state, &host.user).await?),
+        "routine_runs" => routine_runs_json(&host.state, &host.user, &args).await,
+        "routine_upsert" => routine_upsert_tool(host, &args).await,
+        "routine_delete" => routine_delete_tool(host, &args).await,
+        "routine_trigger" => {
+            if host.depth > 0 {
+                return Ok(json!({"ok": false, "error": "Déjà dans une routine : je ne lance pas une routine depuis une routine."}));
+            }
+            let id = arg(&args, "routine_id");
+            if id.is_empty() {
+                return Ok(json!({"ok": false, "error": "Indique routine_id."}));
+            }
+            let end = execute_routine(&host.state, &host.user, &id, "manual", None, 1).await?;
+            Ok(json!({"ok": end.status != "failed", "status": end.status, "summary": end.summary}))
+        }
+        _ => Ok(json!({"ok": false, "error": format!("Outil inconnu : {name}.")})),
+    }
+}
+
+fn arg(args: &Value, key: &str) -> String {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+async fn list_projects(state: &AppState, workspace: &str) -> Result<Value, String> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT uuid, name, status, COALESCE(production_url, '') FROM projects WHERE workspace_uuid = $1 ORDER BY name LIMIT 50",
+    )
+    .bind(workspace)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": true,
+        "projects": rows.into_iter().map(|(uuid, name, status, url)| json!({
+            "uuid": uuid, "name": name, "status": status, "url": url,
+        })).collect::<Vec<_>>()
+    }))
+}
+
+async fn get_project(state: &AppState, workspace: &str, args: &Value) -> Result<Value, String> {
+    let uuid = arg(args, "project_uuid");
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT uuid, name, status, COALESCE(production_url, '') FROM projects WHERE uuid = $1 AND workspace_uuid = $2",
+    )
+    .bind(&uuid)
+    .bind(workspace)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    match row {
+        Some((uuid, name, status, url)) => Ok(json!({"ok": true, "uuid": uuid, "name": name, "status": status, "url": url})),
+        None => Ok(json!({"ok": false, "error": "Application introuvable."})),
+    }
+}
+
+async fn list_mcp(state: &AppState, workspace: &str) -> Value {
+    let servers = state.mcp.clients.list_for_workspace(workspace).await;
+    json!({
+        "ok": true,
+        "servers": servers.iter().map(|s| s.public_view()).collect::<Vec<_>>(),
+    })
+}
+
+async fn owned_server(state: &AppState, workspace: &str, id: &str) -> Result<(), String> {
+    let Some(server) = state.mcp.clients.get(id).await else {
+        return Err("Serveur MCP introuvable.".into());
+    };
+    if !server.workspace_uuid.is_empty() && server.workspace_uuid != workspace {
+        return Err("Serveur MCP introuvable.".into());
+    }
+    Ok(())
+}
+
+async fn list_mcp_tools(state: &AppState, workspace: &str, args: &Value) -> Result<Value, String> {
+    let server = arg(args, "server");
+    if server.is_empty() {
+        return Ok(json!({"ok": false, "error": "Indique le serveur."}));
+    }
+    owned_server(state, workspace, &server).await?;
+    match state.mcp.clients.list_remote_tools(&server).await {
+        Ok(tools) => Ok(json!({
+            "ok": true,
+            "tools": tools.into_iter().map(|t| json!({
+                "name": t.name,
+                "description": t.description.chars().take(240).collect::<String>(),
+            })).collect::<Vec<_>>(),
+        })),
+        Err(e) => Ok(json!({"ok": false, "error": redact_log_text(&e.to_string())})),
+    }
+}
+
+async fn call_mcp(state: &AppState, workspace: &str, args: &Value) -> Result<Value, String> {
+    let server = arg(args, "server");
+    let tool = {
+        let t = arg(args, "tool");
+        if t.is_empty() { arg(args, "tool_name") } else { t }
+    };
+    if server.is_empty() || tool.is_empty() {
+        return Ok(json!({"ok": false, "error": "Indique le serveur et l'outil."}));
+    }
+    owned_server(state, workspace, &server).await?;
+    let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    match state.mcp.clients.call_remote_tool(&server, &tool, arguments).await {
+        Ok(v) => Ok(redact_json(&v)),
+        Err(e) => Ok(json!({"ok": false, "error": redact_log_text(&e.to_string())})),
+    }
+}
+
+struct RunEnd {
+    status: String,
+    summary: String,
+}
+
+async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<RoutineMeta, String> {
+    let row: Option<(String, String, String, String, String, bool, Option<String>, String)> = sqlx::query_as(
+        r#"SELECT id, thread_id, name, prompt, cron_expression, enabled, last_status, timezone
+           FROM assistant_routines WHERE id = $1 AND user_uuid = $2"#,
+    )
+    .bind(id)
+    .bind(user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((id, thread_id, name, prompt, cron, _enabled, last_status, timezone)) = row else {
+        return Err("Routine introuvable.".into());
+    };
+    Ok(RoutineMeta {
+        id,
+        thread_id,
+        name,
+        prompt,
+        cron,
+        last_status,
+        timezone,
+    })
+}
+
+struct RoutineMeta {
+    id: String,
+    thread_id: String,
+    name: String,
+    prompt: String,
+    cron: String,
+    last_status: Option<String>,
+    timezone: String,
+}
+
+async fn has_pending(state: &AppState, thread_id: &str) -> bool {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM assistant_approvals WHERE thread_id = $1 AND status = 'pending')",
+    )
+    .bind(thread_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(v,)| v).unwrap_or(false)
+}
+
+async fn execute_routine(
+    state: &AppState,
+    user: &str,
+    routine_id: &str,
+    trigger: &str,
+    note: Option<&str>,
+    depth: u8,
+) -> Result<RunEnd, String> {
+    let routine = routine_owned(state, user, routine_id).await?;
+    if has_pending(state, &routine.thread_id).await {
+        let _ = schedule_next(state, &routine.id, &routine.cron, &routine.timezone).await;
+        return Ok(RunEnd {
+            status: "needs_decision".into(),
+            summary: "Un accord est déjà en attente dans la discussion.".into(),
+        });
+    }
+    let workspace = workspace_of(state, &routine.id).await?;
+    let mut prompt = routine.prompt.clone();
+    if let Some(note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        let note: String = note.chars().take(500).collect();
+        prompt.push_str("\n\nNote du déclencheur : ");
+        prompt.push_str(&note);
+    }
+    let user_text = format!("Routine « {} » :\n{}", routine.name, prompt);
+    save_message(state, &routine.thread_id, "user", &user_text, &json!([]))
+        .await
+        .map_err(|e| e.message)?;
+    let policies = load_policies(state, user).await;
+    let host = LiveHost {
+        state: state.clone(),
+        user: user.to_string(),
+        workspace,
+        thread_id: routine.thread_id.clone(),
+        depth,
+        policies,
+    };
+    let mut messages = vec![
+        ChatMessage::system(system_prompt()),
+        ChatMessage::user(user_text),
+    ];
+    attach_memory(state, user, &prompt, &mut messages).await;
+    let (llm, _mode) = state.llm_for_user(user).await;
+    let outcome = Engine { max_rounds: 4 }
+        .run(llm.as_ref(), &host, messages)
+        .await
+        .map_err(|e| friendly_llm_error(&e))?;
+    let end = match outcome {
+        LoopOutcome::Done { reply, traces } => {
+            let summary = clip(&reply, 500);
+            save_message(state, &routine.thread_id, "assistant", &reply, &traces_json(&traces))
+                .await
+                .map_err(|e| e.message)?;
+            RunEnd {
+                status: "ok".into(),
+                summary,
+            }
+        }
+        LoopOutcome::Paused { pending, messages, traces } => {
+            persist_pause(state, user, &routine.thread_id, &pending, &messages, &traces).await?;
+            RunEnd {
+                status: "needs_decision".into(),
+                summary: clip(&pending.message_fr, 500),
+            }
+        }
+    };
+    finish_run(state, &routine, trigger, &end).await?;
+    Ok(end)
+}
+
+async fn workspace_of(state: &AppState, routine_id: &str) -> Result<String, String> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT workspace_uuid FROM assistant_routines WHERE id = $1",
+    )
+    .bind(routine_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.map(|(w,)| w).ok_or_else(|| "Routine introuvable.".into())
+}
+
+async fn attach_memory(state: &AppState, user: &str, message: &str, messages: &mut Vec<ChatMessage>) {
+    let Some(store) = state.registry.memory() else {
+        return;
+    };
+    let mut ctx = AgentChatContext::default();
+    ctx.user_uuid = Some(user.to_string());
+    let (profile, recall) = memory_ctx::load_blocks(store.as_ref(), &ctx, message).await;
+    inject_memory(messages, profile.as_deref(), recall.as_deref());
+}
+
+fn traces_json(traces: &[ToolTrace]) -> Value {
+    Value::Array(
+        traces
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "result": {"ok": t.ok, "summary": t.summary},
+                })
+            })
+            .collect(),
+    )
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= n {
+        t.to_string()
+    } else {
+        let mut out: String = t.chars().take(n).collect();
+        out.push('…');
+        out
+    }
+}
+
+async fn persist_pause(
+    state: &AppState,
+    user: &str,
+    thread_id: &str,
+    pending: &devforge_assistant::PendingCall,
+    messages: &[ChatMessage],
+    traces: &[ToolTrace],
+) -> Result<(), String> {
+    let message_id = Uuid::new_v4().to_string();
+    let approval_id = Uuid::new_v4().to_string();
+    let card = json!([{
+        "name": pending.name,
+        "result": {
+            "ok": false,
+            "needs_user_action": true,
+            "kind": "tool_approval",
+            "approval_id": approval_id,
+            "message_fr": pending.message_fr,
+            "tool": pending.name,
+        }
+    }]);
+    let mut stored = traces_json(traces);
+    if let Some(arr) = stored.as_array_mut() {
+        if let Some(Value::Array(card_arr)) = Some(card.clone()) {
+            arr.extend(card_arr);
+        }
+    }
+    let context = serde_json::to_string(messages).unwrap_or_else(|_| "[]".into());
+    let args = pending.arguments.to_string();
+    let mut tx = state.pool.begin().await.map_err(|e| e.to_string())?;
+    sqlx::query(
+        "INSERT INTO assistant_messages (id, thread_id, role, content, tool_calls_json) VALUES ($1, $2, 'assistant', $3, $4)",
+    )
+    .bind(&message_id)
+    .bind(thread_id)
+    .bind(&pending.message_fr)
+    .bind(stored.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    sqlx::query(
+        r#"INSERT INTO assistant_approvals
+           (id, thread_id, user_uuid, message_id, call_id, tool_name, arguments_json, context_json, message_fr)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
+    )
+    .bind(&approval_id)
+    .bind(thread_id)
+    .bind(user)
+    .bind(&message_id)
+    .bind(&pending.call_id)
+    .bind(&pending.name)
+    .bind(&args)
+    .bind(&context)
+    .bind(&pending.message_fr)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    let _ = touch_thread(state, thread_id, None).await;
+    Ok(())
+}
+
+async fn finish_run(
+    state: &AppState,
+    routine: &RoutineMeta,
+    trigger: &str,
+    end: &RunEnd,
+) -> Result<(), String> {
+    let reason = alert_reason(routine.last_status.as_deref(), &end.status);
+    let notified = reason.is_some();
+    sqlx::query(
+        r#"INSERT INTO assistant_routine_runs (id, routine_id, status, summary, notified, trigger_kind, finished_at)
+           VALUES ($1, $2, $3, $4, $5, $6, now())"#,
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&routine.id)
+    .bind(&end.status)
+    .bind(&end.summary)
+    .bind(notified)
+    .bind(trigger)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    schedule_next(state, &routine.id, &routine.cron, &routine.timezone).await?;
+    sqlx::query(
+        "UPDATE assistant_routines SET last_status = $2, last_summary = $3, last_run_at = now(), updated_at = now() WHERE id = $1",
+    )
+    .bind(&routine.id)
+    .bind(&end.status)
+    .bind(&end.summary)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Some(kind) = reason {
+        let user = user_of_routine(state, &routine.id).await.unwrap_or_default();
+        if !user.is_empty() {
+            let (title, body) = notice_copy(kind, &routine.name, &end.summary);
+            let _ = insert_notice(state, &user, &format!("assistant_{}", kind.as_str()), &title, &body).await;
+        }
+    }
+    Ok(())
+}
+
+fn notice_copy(kind: AlertKind, name: &str, summary: &str) -> (String, String) {
+    let title = match kind {
+        AlertKind::Blocked => format!("Routine bloquée · {name}"),
+        AlertKind::StatusChanged => format!("Routine mise à jour · {name}"),
+        AlertKind::Decision => format!("Ton accord est nécessaire · {name}"),
+    };
+    (title, clip(summary, 180))
+}
+
+async fn user_of_routine(state: &AppState, id: &str) -> Option<String> {
+    sqlx::query_as("SELECT user_uuid FROM assistant_routines WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|(u,): (String,)| u)
+}
+
+async fn insert_notice(state: &AppState, user: &str, kind: &str, title: &str, body: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO assistant_notices (id, user_uuid, kind, title, body) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(user)
+    .bind(kind)
+    .bind(title)
+    .bind(body)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+async fn schedule_next(state: &AppState, id: &str, cron: &str, tz: &str) -> Result<(), String> {
+    let next = devforge_cron::next_run_time(cron, Some(tz));
+    sqlx::query("UPDATE assistant_routines SET next_run_at = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(next)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn tick(state: &AppState) -> Result<(), String> {
+    let ids: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM assistant_routines WHERE enabled AND (next_run_at IS NULL OR next_run_at <= now()) ORDER BY next_run_at NULLS FIRST LIMIT 3",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    for (id,) in ids {
+        let claimed = sqlx::query(
+            "UPDATE assistant_routines SET next_run_at = now() + interval '2 minutes', updated_at = now() WHERE id = $1 AND enabled AND (next_run_at IS NULL OR next_run_at <= now())",
+        )
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .rows_affected();
+        if claimed != 1 {
+            continue;
+        }
+        let user = match user_of_routine(state, &id).await {
+            Some(u) => u,
+            None => continue,
+        };
+        if let Err(e) = execute_routine(state, &user, &id, "cron", None, 1).await {
+            let summary = clip(&redact_log_text(&e), 500);
+            let meta = routine_owned(state, &user, &id).await.ok();
+            if let Some(meta) = meta {
+                let _ = save_message(
+                    state,
+                    &meta.thread_id,
+                    "assistant",
+                    &summary,
+                    &json!([]),
+                )
+                .await;
+                let end = RunEnd {
+                    status: "failed".into(),
+                    summary,
+                };
+                let _ = finish_run(state, &meta, "cron", &end).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn webhook_path(token: &str) -> String {
+    format!("/api/v1/assistant/hooks/{token}")
+}
+
+async fn public_base(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    crate::mcp_routes::resolve_public_base_url(state, headers)
+        .await
+        .ok()
+}
+
+async fn routine_list_json(state: &AppState, user: &str) -> Result<Value, String> {
+    let rows = load_routine_rows(state, user).await?;
+    Ok(json!({"ok": true, "routines": rows.iter().map(routine_public).collect::<Vec<_>>()}))
+}
+
+struct RoutinePublic {
+    id: String,
+    name: String,
+    prompt: String,
+    cron: String,
+    timezone: String,
+    enabled: bool,
+    last_status: Option<String>,
+    last_summary: Option<String>,
+    last_run_at: Option<String>,
+    next_run_at: Option<String>,
+    webhook: bool,
+}
+
+fn routine_public(r: &RoutinePublic) -> Value {
+    json!({
+        "id": r.id,
+        "name": r.name,
+        "prompt": r.prompt,
+        "cron": r.cron,
+        "timezone": r.timezone,
+        "enabled": r.enabled,
+        "last_status": r.last_status,
+        "last_summary": r.last_summary,
+        "last_run_at": r.last_run_at,
+        "next_run_at": r.next_run_at,
+        "webhook_configured": r.webhook,
+    })
+}
+
+async fn load_routine_rows(state: &AppState, user: &str) -> Result<Vec<RoutinePublic>, String> {
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        r#"SELECT id, name, prompt, cron_expression, timezone, enabled, last_status, last_summary,
+                  last_run_at::text, next_run_at::text, webhook_hash
+           FROM assistant_routines WHERE user_uuid = $1 ORDER BY name"#,
+    )
+    .bind(user)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RoutinePublic {
+            id: r.0,
+            name: r.1,
+            prompt: r.2,
+            cron: r.3,
+            timezone: r.4,
+            enabled: r.5,
+            last_status: r.6,
+            last_summary: r.7,
+            last_run_at: r.8,
+            next_run_at: r.9,
+            webhook: !r.10.is_empty(),
+        })
+        .collect())
+}
+
+async fn routine_runs_json(state: &AppState, user: &str, args: &Value) -> Result<Value, String> {
+    let id = arg(args, "routine_id");
+    let _ = routine_owned(state, user, &id).await?;
+    Ok(json!({"ok": true, "runs": runs_of(state, &id).await?}))
+}
+
+async fn runs_of(state: &AppState, id: &str) -> Result<Value, String> {
+    let rows: Vec<(String, String, String, bool, String, String)> = sqlx::query_as(
+        r#"SELECT id, status, summary, notified, trigger_kind, started_at::text
+           FROM assistant_routine_runs WHERE routine_id = $1 ORDER BY started_at DESC LIMIT 20"#,
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(Value::Array(
+        rows.into_iter()
+            .map(|(id, status, summary, notified, trigger_kind, started_at)| {
+                json!({
+                    "id": id,
+                    "status": status,
+                    "summary": summary,
+                    "notified": notified,
+                    "trigger": trigger_kind,
+                    "started_at": started_at,
+                })
+            })
+            .collect(),
+    ))
+}
+
+async fn routine_upsert_tool(host: &LiveHost, args: &Value) -> Result<Value, String> {
+    let draft = RoutineDraft {
+        name: arg(args, "name"),
+        prompt: arg(args, "prompt"),
+        cron: arg(args, "cron"),
+        timezone: {
+            let tz = arg(args, "timezone");
+            if tz.is_empty() { "Europe/Paris".into() } else { tz }
+        },
+    };
+    validate_routine(&draft).map_err(|e| e)?;
+    let existing = arg(args, "id");
+    let (id, token) = if existing.is_empty() {
+        let (id, token) = insert_routine(&host.state, &host.user, &host.workspace, &host.thread_id, &draft).await?;
+        (id, Some(token))
+    } else {
+        update_routine_row(&host.state, &host.user, &existing, &draft, false).await?;
+        (existing, None)
+    };
+    let mut body = json!({"ok": true, "id": id, "name": draft.name});
+    if let Some(token) = token {
+        body["webhook_path"] = json!(webhook_path(&token));
+    }
+    Ok(body)
+}
+
+async fn insert_routine(
+    state: &AppState,
+    user: &str,
+    workspace: &str,
+    thread_id: &str,
+    draft: &RoutineDraft,
+) -> Result<(String, String), String> {
+    let id = Uuid::new_v4().to_string();
+    let token = new_webhook_token();
+    let hash = token_hash(&token);
+    let next = devforge_cron::next_run_time(&draft.cron, Some(&draft.timezone));
+    sqlx::query(
+        r#"INSERT INTO assistant_routines
+           (id, user_uuid, workspace_uuid, thread_id, name, prompt, cron_expression, timezone, webhook_hash, next_run_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#,
+    )
+    .bind(&id)
+    .bind(user)
+    .bind(workspace)
+    .bind(thread_id)
+    .bind(draft.name.trim())
+    .bind(draft.prompt.trim())
+    .bind(draft.cron.trim())
+    .bind(if draft.timezone.trim().is_empty() { "Europe/Paris" } else { draft.timezone.trim() })
+    .bind(&hash)
+    .bind(next)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok((id, token))
+}
+
+async fn update_routine_row(
+    state: &AppState,
+    user: &str,
+    id: &str,
+    draft: &RoutineDraft,
+    rotate: bool,
+) -> Result<Option<String>, String> {
+    let _ = routine_owned(state, user, id).await?;
+    let token = if rotate { Some(new_webhook_token()) } else { None };
+    let hash = token.as_deref().map(token_hash);
+    let next = devforge_cron::next_run_time(&draft.cron, Some(&draft.timezone));
+    if let Some(hash) = hash {
+        sqlx::query(
+            r#"UPDATE assistant_routines
+               SET name = $3, prompt = $4, cron_expression = $5, timezone = $6, webhook_hash = $7, next_run_at = $8, updated_at = now()
+               WHERE id = $1 AND user_uuid = $2"#,
+        )
+        .bind(id)
+        .bind(user)
+        .bind(draft.name.trim())
+        .bind(draft.prompt.trim())
+        .bind(draft.cron.trim())
+        .bind(draft.timezone.trim())
+        .bind(hash)
+        .bind(next)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    } else {
+        sqlx::query(
+            r#"UPDATE assistant_routines
+               SET name = $3, prompt = $4, cron_expression = $5, timezone = $6, next_run_at = $7, updated_at = now()
+               WHERE id = $1 AND user_uuid = $2"#,
+        )
+        .bind(id)
+        .bind(user)
+        .bind(draft.name.trim())
+        .bind(draft.prompt.trim())
+        .bind(draft.cron.trim())
+        .bind(draft.timezone.trim())
+        .bind(next)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(token)
+}
+
+async fn routine_delete_tool(host: &LiveHost, args: &Value) -> Result<Value, String> {
+    let id = arg(args, "routine_id");
+    delete_routine_row(&host.state, &host.user, &id).await?;
+    Ok(json!({"ok": true}))
+}
+
+async fn delete_routine_row(state: &AppState, user: &str, id: &str) -> Result<(), String> {
+    let _ = routine_owned(state, user, id).await?;
+    sqlx::query("DELETE FROM assistant_routine_runs WHERE routine_id = $1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    sqlx::query("DELETE FROM assistant_routines WHERE id = $1 AND user_uuid = $2")
+        .bind(id)
+        .bind(user)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn run_chat(
+    state: &AppState,
+    idn: &Identity,
+    thread: &ThreadRow,
+    content: &str,
+) -> Result<Value, ApiError> {
+    let content = content.trim();
+    if content.is_empty() || content.chars().count() > 8000 {
+        return Err(bad("Écris un message (8 000 caractères au plus)."));
+    }
+    let prior = load_messages(state, &thread.id, 24).await?;
+    let title = if thread.title == "Assistant" && prior.iter().all(|m| m.role != "user") {
+        Some(clip(content, 60))
+    } else {
+        None
+    };
+    save_message(state, &thread.id, "user", content, &json!([])).await?;
+    let mut messages = history_from(&prior);
+    messages.push(ChatMessage::user(content.to_string()));
+    attach_memory(state, &idn.user, content, &mut messages).await;
+    let policies = load_policies(state, &idn.user).await;
+    let host = LiveHost {
+        state: state.clone(),
+        user: idn.user.clone(),
+        workspace: idn.workspace.clone(),
+        thread_id: thread.id.clone(),
+        depth: 0,
+        policies,
+    };
+    let (llm, mode) = state.llm_for_user(&idn.user).await;
+    match Engine::default().run(llm.as_ref(), &host, messages).await {
+        Ok(LoopOutcome::Done { reply, traces }) => {
+            save_message(state, &thread.id, "assistant", &reply, &traces_json(&traces)).await?;
+            touch_thread(state, &thread.id, title.as_deref()).await;
+            Ok(payload(state, idn, &thread.id, &mode).await?)
+        }
+        Ok(LoopOutcome::Paused { pending, messages, traces }) => {
+            persist_pause(state, &idn.user, &thread.id, &pending, &messages, &traces)
+                .await
+                .map_err(|e| bad(e))?;
+            touch_thread(state, &thread.id, title.as_deref()).await;
+            let _ = insert_notice(
+                state,
+                &idn.user,
+                "assistant_decision",
+                "Ton accord est nécessaire",
+                &clip(&pending.message_fr, 180),
+            )
+            .await;
+            Ok(payload(state, idn, &thread.id, &mode).await?)
+        }
+        Err(e) => {
+            let msg = friendly_llm_error(&e);
+            save_message(state, &thread.id, "assistant", &msg, &json!([])).await?;
+            touch_thread(state, &thread.id, title.as_deref()).await;
+            Ok(payload(state, idn, &thread.id, &mode).await?)
+        }
+    }
+}
+
+async fn payload(state: &AppState, idn: &Identity, thread_id: &str, provider: &str) -> Result<Value, ApiError> {
+    let thread = require_thread(state, idn, thread_id).await?;
+    let messages = load_messages(state, thread_id, 40).await?;
+    let routines = load_routine_rows(state, &idn.user).await.map_err(|e| bad(e))?;
+    let notices: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
+        r#"SELECT id, kind, title, body, read_at::text FROM assistant_notices
+           WHERE user_uuid = $1 ORDER BY created_at DESC LIMIT 10"#,
+    )
+    .bind(&idn.user)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let unread: i64 = notices.iter().filter(|n| n.4.is_none()).count() as i64;
+    Ok(json!({
+        "thread": {"id": thread.id, "title": thread.title},
+        "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+        "routines": routines.iter().map(routine_public).collect::<Vec<_>>(),
+        "notices": notices.into_iter().map(|(id, kind, title, body, read_at)| json!({
+            "id": id, "kind": kind, "title": title, "body": body, "read": read_at.is_some(),
+        })).collect::<Vec<_>>(),
+        "unread": unread,
+        "provider": provider,
+        "policies": policies_json(&load_policies(state, &idn.user).await),
+    }))
+}
+
+fn policies_json(policies: &[ToolPolicy]) -> Value {
+    let tools = [
+        "memory_search",
+        "memory_write",
+        "memory_forget",
+        "list_projects",
+        "mcp_list_servers",
+        "mcp_list_tools",
+        "mcp_call_tool",
+        "routine_list",
+        "routine_upsert",
+        "routine_delete",
+        "routine_trigger",
+    ];
+    Value::Array(
+        tools
+            .into_iter()
+            .map(|name| {
+                let key = format!("local:{name}");
+                let over = policies.iter().find(|p| p.key == key);
+                json!({
+                    "key": key,
+                    "tool": name,
+                    "requires_approval": requires_approval(name, &json!({}), policies),
+                    "override": over.is_some(),
+                })
+            })
+            .chain(policies.iter().filter(|p| !p.key.starts_with("local:")).map(|p| {
+                json!({
+                    "key": p.key,
+                    "tool": p.key,
+                    "requires_approval": p.requires_approval,
+                    "override": true,
+                })
+            }))
+            .collect(),
+    )
+}
+
+#[derive(Deserialize)]
+struct MessageBody {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct DecisionBody {
+    decision: String,
+}
+
+#[derive(Deserialize)]
+struct RoutineBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    cron: String,
+    #[serde(default)]
+    timezone: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    rotate_webhook: bool,
+}
+
+#[derive(Deserialize)]
+struct PolicyBody {
+    key: String,
+    requires_approval: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct HookBody {
+    #[serde(default)]
+    note: String,
+}
+
+async fn home(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let thread = match latest_thread(&state, &idn).await? {
+        Some(t) => t,
+        None => insert_thread(&state, &idn).await?,
+    };
+    let (_llm, mode) = state.llm_for_user(&idn.user).await;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id, &mode).await?})))
+}
+
+async fn new_thread(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let thread = insert_thread(&state, &idn).await?;
+    let (_llm, mode) = state.llm_for_user(&idn.user).await;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id, &mode).await?})))
+}
+
+async fn post_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<MessageBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let thread = require_thread(&state, &idn, &id).await?;
+    let data = run_chat(&state, &idn, &thread, &body.content).await?;
+    Ok(Json(json!({"data": data})))
+}
+
+async fn decide(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<DecisionBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let decision = body.decision.trim();
+    if decision != "approve" && decision != "deny" {
+        return Err(bad("Choisis Approuver ou Refuser."));
+    }
+    let row: Option<(String, String, String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT thread_id, message_id, call_id, tool_name, arguments_json, context_json, message_fr
+           FROM assistant_approvals WHERE id = $1 AND user_uuid = $2 AND status = 'pending'"#,
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let Some((thread_id, message_id, call_id, tool_name, arguments_json, context_json, message_fr)) = row else {
+        return Err(not_found("Cette demande n'est plus en attente."));
+    };
+    let _ = require_thread(&state, &idn, &thread_id).await?;
+    let approved = decision == "approve";
+    let result = if approved {
+        let args: Value = serde_json::from_str(&arguments_json).unwrap_or_else(|_| json!({}));
+        let policies = load_policies(&state, &idn.user).await;
+        let host = LiveHost {
+            state: state.clone(),
+            user: idn.user.clone(),
+            workspace: idn.workspace.clone(),
+            thread_id: thread_id.clone(),
+            depth: 0,
+            policies,
+        };
+        host.call(&tool_name, args).await
+    } else {
+        json!({"ok": false, "denied": true, "error": "Refusé par l'utilisateur."})
+    };
+    sqlx::query(
+        "UPDATE assistant_approvals SET status = $2, resolved_at = now() WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(if approved { "approved" } else { "denied" })
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let closed = json!([{
+        "name": tool_name,
+        "result": {
+            "ok": result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
+            "decision": decision,
+            "summary": if approved { "Action approuvée" } else { "Action refusée" },
+        }
+    }]);
+    sqlx::query("UPDATE assistant_messages SET content = $2, tool_calls_json = $3 WHERE id = $1")
+        .bind(&message_id)
+        .bind(if approved { "Action approuvée." } else { "Action refusée." })
+        .bind(closed.to_string())
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+
+    let (llm, mode) = state.llm_for_user(&idn.user).await;
+    if approved {
+        let mut messages: Vec<ChatMessage> =
+            serde_json::from_str(&context_json).unwrap_or_default();
+        if messages.is_empty() {
+            messages.push(ChatMessage::system(system_prompt()));
+        }
+        messages.push(ChatMessage::tool_result(
+            call_id,
+            tool_name.clone(),
+            clip(&redact_json(&result).to_string(), 4000),
+        ));
+        let policies = load_policies(&state, &idn.user).await;
+        let host = LiveHost {
+            state: state.clone(),
+            user: idn.user.clone(),
+            workspace: idn.workspace.clone(),
+            thread_id: thread_id.clone(),
+            depth: 0,
+            policies,
+        };
+        match Engine::default().run(llm.as_ref(), &host, messages).await {
+            Ok(LoopOutcome::Done { reply, traces }) => {
+                save_message(&state, &thread_id, "assistant", &reply, &traces_json(&traces)).await?;
+            }
+            Ok(LoopOutcome::Paused { pending, messages, traces }) => {
+                persist_pause(&state, &idn.user, &thread_id, &pending, &messages, &traces)
+                    .await
+                    .map_err(|e| bad(e))?;
+                let _ = insert_notice(
+                    &state,
+                    &idn.user,
+                    "assistant_decision",
+                    "Ton accord est nécessaire",
+                    &clip(&pending.message_fr, 180),
+                )
+                .await;
+            }
+            Err(e) => {
+                save_message(&state, &thread_id, "assistant", &friendly_llm_error(&e), &json!([])).await?;
+            }
+        }
+    } else {
+        save_message(
+            &state,
+            &thread_id,
+            "assistant",
+            "D'accord, je n'ai pas exécuté cette action.",
+            &json!([]),
+        )
+        .await?;
+        let _ = message_fr;
+    }
+    touch_thread(&state, &thread_id, None).await;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread_id, &mode).await?})))
+}
+
+async fn list_routines(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let rows = load_routine_rows(&state, &idn.user).await.map_err(|e| bad(e))?;
+    Ok(Json(json!({"data": rows.iter().map(routine_public).collect::<Vec<_>>()})))
+}
+
+async fn create_routine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<RoutineBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let thread = match latest_thread(&state, &idn).await? {
+        Some(t) => t,
+        None => insert_thread(&state, &idn).await?,
+    };
+    let draft = draft_from(&body)?;
+    let (id, token) = insert_routine(&state, &idn.user, &idn.workspace, &thread.id, &draft)
+        .await
+        .map_err(|e| bad(e))?;
+    let base = public_base(&state, &headers).await;
+    let path = webhook_path(&token);
+    Ok(Json(json!({
+        "data": {
+            "id": id,
+            "webhook_path": path,
+            "webhook_url": base.map(|b| format!("{b}{path}")),
+        }
+    })))
+}
+
+fn draft_from(body: &RoutineBody) -> Result<RoutineDraft, ApiError> {
+    let tz = if body.timezone.trim().is_empty() {
+        "Europe/Paris".into()
+    } else {
+        body.timezone.trim().to_string()
+    };
+    let draft = RoutineDraft {
+        name: body.name.clone(),
+        prompt: body.prompt.clone(),
+        cron: body.cron.clone(),
+        timezone: tz,
+    };
+    validate_routine(&draft).map_err(|e| bad(e))?;
+    Ok(draft)
+}
+
+async fn update_routine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<RoutineBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let current = routine_owned(&state, &idn.user, &id).await.map_err(|e| not_found(e))?;
+    if body.name.trim().is_empty() && body.prompt.trim().is_empty() && body.cron.trim().is_empty() && !body.rotate_webhook {
+        if let Some(enabled) = body.enabled {
+            sqlx::query("UPDATE assistant_routines SET enabled = $3, updated_at = now() WHERE id = $1 AND user_uuid = $2")
+                .bind(&id)
+                .bind(&idn.user)
+                .bind(enabled)
+                .execute(&state.pool)
+                .await
+                .map_err(ApiError::from)?;
+            if enabled {
+                let _ = schedule_next(&state, &id, &current.cron, &current.timezone).await;
+            }
+            return Ok(Json(json!({"data": {"id": id, "enabled": enabled}})));
+        }
+    }
+    let draft = RoutineDraft {
+        name: if body.name.trim().is_empty() { current.name } else { body.name.clone() },
+        prompt: if body.prompt.trim().is_empty() { current.prompt } else { body.prompt.clone() },
+        cron: if body.cron.trim().is_empty() { current.cron } else { body.cron.clone() },
+        timezone: if body.timezone.trim().is_empty() { current.timezone } else { body.timezone.clone() },
+    };
+    validate_routine(&draft).map_err(|e| bad(e))?;
+    let token = update_routine_row(&state, &idn.user, &id, &draft, body.rotate_webhook)
+        .await
+        .map_err(|e| bad(e))?;
+    if let Some(enabled) = body.enabled {
+        let _ = sqlx::query("UPDATE assistant_routines SET enabled = $3 WHERE id = $1 AND user_uuid = $2")
+            .bind(&id)
+            .bind(&idn.user)
+            .bind(enabled)
+            .execute(&state.pool)
+            .await;
+    }
+    let base = public_base(&state, &headers).await;
+    let path = token.as_deref().map(webhook_path);
+    Ok(Json(json!({
+        "data": {
+            "id": id,
+            "webhook_path": path,
+            "webhook_url": path.as_ref().and_then(|p| base.map(|b| format!("{b}{p}"))),
+        }
+    })))
+}
+
+async fn delete_routine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    delete_routine_row(&state, &idn.user, &id).await.map_err(|e| not_found(e))?;
+    Ok(Json(json!({"data": {"ok": true}})))
+}
+
+async fn trigger_routine(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let end = execute_routine(&state, &idn.user, &id, "manual", None, 1)
+        .await
+        .map_err(|e| bad(e))?;
+    let runs = runs_of(&state, &id).await.map_err(|e| bad(e))?;
+    Ok(Json(json!({"data": {"status": end.status, "summary": end.summary, "runs": runs}})))
+}
+
+async fn list_runs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    routine_owned(&state, &idn.user, &id).await.map_err(|e| not_found(e))?;
+    let runs = runs_of(&state, &id).await.map_err(|e| bad(e))?;
+    Ok(Json(json!({"data": runs})))
+}
+
+async fn list_policies(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let policies = load_policies(&state, &idn.user).await;
+    Ok(Json(json!({"data": policies_json(&policies)})))
+}
+
+async fn put_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<PolicyBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let key = body.key.trim();
+    if key.len() > 120 || !key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-')) || !key.contains(':') {
+        return Err(bad("Clé d'accord invalide. Exemple : ha:turn_on ou local:memory_write."));
+    }
+    sqlx::query(
+        r#"INSERT INTO assistant_tool_policies (user_uuid, policy_key, requires_approval)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (user_uuid, policy_key) DO UPDATE SET requires_approval = $3, updated_at = now()"#,
+    )
+    .bind(&idn.user)
+    .bind(key)
+    .bind(body.requires_approval)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let policies = load_policies(&state, &idn.user).await;
+    Ok(Json(json!({"data": policies_json(&policies)})))
+}
+
+async fn read_notices(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    sqlx::query("UPDATE assistant_notices SET read_at = now() WHERE user_uuid = $1 AND read_at IS NULL")
+        .bind(&idn.user)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(json!({"data": {"ok": true}})))
+}
+
+async fn webhook(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    body: Option<Json<HookBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let hash = token_hash(&token);
+    let row: Option<(String, String, bool, bool)> = sqlx::query_as(
+        r#"SELECT id, user_uuid, enabled,
+                  COALESCE(last_run_at > now() - interval '30 seconds', FALSE)
+           FROM assistant_routines WHERE webhook_hash = $1"#,
+    )
+    .bind(&hash)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let Some((id, user, enabled, too_soon)) = row else {
+        return Err(not_found("Lien de routine introuvable."));
+    };
+    if !enabled {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "Cette routine est en pause.".into(),
+        });
+    }
+    if too_soon {
+        return Err(ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: "Cette routine vient de partir. Réessaie dans un instant.".into(),
+        });
+    }
+    let note = body.map(|Json(b)| b.note).unwrap_or_default();
+    let note = if note.trim().is_empty() { None } else { Some(note) };
+    let end = execute_routine(&state, &user, &id, "webhook", note.as_deref(), 1)
+        .await
+        .map_err(|e| bad(e))?;
+    Ok(Json(json!({"data": {"status": end.status, "summary": end.summary}})))
+}
+
+/// Une routine sans prochaine date, ou dont la date est passée, doit partir.
+pub fn routine_is_due(next_run_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    due(next_run_at, now)
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::routine_is_due;
+
+    #[test]
+    fn a_routine_without_a_next_run_is_due() {
+        assert!(routine_is_due(None, chrono::Utc::now()));
+        assert!(!routine_is_due(
+            Some("2999-01-01T00:00:00+00:00"),
+            chrono::Utc::now()
+        ));
+    }
+}

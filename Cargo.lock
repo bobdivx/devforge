@@ -633,6 +633,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "devforge-assistant"
+version = "2.0.290"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "devforge-cron",
+ "devforge-llm",
+ "devforge-memory",
+ "devforge-shared",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "devforge-auth"
 version = "2.0.290"
 dependencies = [
@@ -895,6 +914,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "devforge-agent",
+ "devforge-assistant",
  "devforge-auth",
  "devforge-backup",
  "devforge-cluster",

@@ -99,6 +99,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/v1/mcp/servers/{id}", delete(delete_mcp_server))
         .route("/api/v1/mcp/servers/{id}/tools", get(list_mcp_remote_tools))
+        .route("/api/v1/mcp/servers/{id}/test", post(test_mcp_server))
         .route(
             "/api/v1/mcp/servers/{id}/resources",
             get(list_mcp_resources),
@@ -168,6 +169,43 @@ async fn list_mcp_servers(
     })))
 }
 
+/// Range un champ de formulaire : en-tête d'auth, secret, ou métadonnée.
+/// `auth_header` et `header:Nom` deviennent des en-têtes HTTP, jamais des métadonnées visibles.
+pub(crate) fn route_mcp_field(
+    key: &str,
+    value: &str,
+    secret: bool,
+    headers: &mut HashMap<String, String>,
+    secrets: &mut HashMap<String, String>,
+    meta: &mut HashMap<String, String>,
+) {
+    let value = value.trim();
+    if value.is_empty() || devforge_shared::redact::is_masked_placeholder(value) {
+        return;
+    }
+    if key == "auth_header" || key.eq_ignore_ascii_case("authorization") {
+        headers.insert("Authorization".into(), value.to_string());
+        return;
+    }
+    if let Some(name) = key.strip_prefix("header:") {
+        let name = name.trim();
+        if !name.is_empty() {
+            let canonical = if name.eq_ignore_ascii_case("authorization") {
+                "Authorization".to_string()
+            } else {
+                name.to_string()
+            };
+            headers.insert(canonical, value.to_string());
+        }
+        return;
+    }
+    if secret {
+        secrets.insert(key.to_string(), value.to_string());
+    } else {
+        meta.insert(key.to_string(), value.to_string());
+    }
+}
+
 #[derive(Deserialize)]
 pub struct UpsertMcpBody {
     pub id: Option<String>,
@@ -227,14 +265,7 @@ async fn upsert_mcp_server(
                 continue;
             }
             if let Some(val) = fields.remove(&f.key) {
-                if val.trim().is_empty() {
-                    continue;
-                }
-                if f.secret {
-                    secrets.insert(f.key.clone(), val);
-                } else {
-                    meta.insert(f.key.clone(), val);
-                }
+                route_mcp_field(&f.key, &val, f.secret, &mut headers_map, &mut secrets, &mut meta);
             }
         }
     } else {
@@ -244,20 +275,9 @@ async fn upsert_mcp_server(
         if let Some(n) = fields.remove("name") {
             name = n;
         }
-        if let Some(auth) = fields.remove("auth_header") {
-            if !auth.trim().is_empty() {
-                headers_map.insert("Authorization".into(), auth);
-            }
-        }
         for (k, v) in fields {
-            if v.trim().is_empty() {
-                continue;
-            }
-            if k.contains("token") || k.contains("key") || k.contains("secret") {
-                secrets.insert(k, v);
-            } else {
-                meta.insert(k, v);
-            }
+            let secret = k.contains("token") || k.contains("key") || k.contains("secret");
+            route_mcp_field(&k, &v, secret, &mut headers_map, &mut secrets, &mut meta);
         }
     }
 
@@ -385,6 +405,51 @@ async fn list_mcp_remote_tools(
         .await
         .map_err(|e| ApiError::message(e.to_string()))?;
     Ok(Json(json!({ "data": tools })))
+}
+
+async fn test_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = workspace_uuid(&state, &headers).await?;
+    let server = state
+        .mcp
+        .clients
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("serveur MCP"))?;
+    if !server.workspace_uuid.is_empty() && server.workspace_uuid != ws {
+        return Err(ApiError::not_found("serveur MCP"));
+    }
+    match state.mcp.clients.list_remote_tools(&id).await {
+        Ok(tools) => {
+            let n = tools.len();
+            let message = if n == 0 {
+                "Connexion établie, mais le serveur n'expose aucun outil.".to_string()
+            } else if n == 1 {
+                "Connexion établie. 1 outil.".to_string()
+            } else {
+                format!("Connexion établie. {n} outils.")
+            };
+            Ok(Json(json!({
+                "data": {
+                    "ok": true,
+                    "message": message,
+                    "tools": tools.into_iter().map(|t| json!({
+                        "name": t.name,
+                        "description": t.description.chars().take(240).collect::<String>(),
+                    })).collect::<Vec<_>>(),
+                }
+            })))
+        }
+        Err(e) => Ok(Json(json!({
+            "data": {
+                "ok": false,
+                "message": devforge_shared::log_redact::redact_log_text(&e.to_string()),
+            }
+        }))),
+    }
 }
 
 async fn list_local_mcp_tools(
@@ -2023,12 +2088,44 @@ async fn link_turso_via_platform_api(
 
 #[cfg(test)]
 mod container_logs_scope_tests {
-    use super::pick_workspace_project;
+    use super::{pick_workspace_project, route_mcp_field};
+    use std::collections::HashMap;
 
     #[test]
     fn project_from_another_workspace_is_invisible() {
         let rows = vec![("p-other".to_string(), "ws-b".to_string())];
         assert_eq!(pick_workspace_project(&rows, "ws-a"), None);
+    }
+
+    #[test]
+    fn auth_header_and_named_headers_stay_out_of_meta() {
+        let mut headers = HashMap::new();
+        let mut secrets = HashMap::new();
+        let mut meta = HashMap::new();
+        route_mcp_field(
+            "auth_header",
+            "Bearer secret-token",
+            true,
+            &mut headers,
+            &mut secrets,
+            &mut meta,
+        );
+        route_mcp_field(
+            "header:X-Api-Key",
+            "zima-key",
+            true,
+            &mut headers,
+            &mut secrets,
+            &mut meta,
+        );
+        route_mcp_field("org", "atelier", false, &mut headers, &mut secrets, &mut meta);
+        route_mcp_field("token", "ghp_should_be_secret", true, &mut headers, &mut secrets, &mut meta);
+        assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer secret-token"));
+        assert_eq!(headers.get("X-Api-Key").map(String::as_str), Some("zima-key"));
+        assert_eq!(meta.get("org").map(String::as_str), Some("atelier"));
+        assert!(secrets.contains_key("token"));
+        assert!(!meta.values().any(|v| v.contains("secret") || v.contains("zima")));
+        assert!(!secrets.values().any(|v| v == "zima-key"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ object Notifier {
     const val EXTRA_OPEN = "open"
     const val OPEN_CORRECTIONS = "corrections"
     const val OPEN_WATCHES = "watches"
+    const val OPEN_ASSISTANT = "assistant"
 
     private const val PROGRESS_PREFS = "devforge_deploy_progress"
     private const val KEY_ACTIVE = "active"
@@ -32,6 +33,7 @@ object Notifier {
     fun settingKey(kind: String): String = when {
         kind.startsWith("correction_") || kind == "fix_ready" -> NotifKind.Corrections.key
         kind.startsWith("watch_") -> NotifKind.WatchAlerts.key
+        kind.startsWith("assistant_") -> NotifKind.Assistant.key
         else -> kind
     }
 
@@ -39,12 +41,13 @@ object Notifier {
     fun openTarget(kind: String): String? = when {
         kind.startsWith("correction_") || kind == "fix_ready" -> OPEN_CORRECTIONS
         kind.startsWith("watch_") -> OPEN_WATCHES
+        kind.startsWith("assistant_") -> OPEN_ASSISTANT
         else -> null
     }
 
     /** Canal : « à regarder » pour ce qui attend l'utilisateur, « alertes » pour les pannes. */
     fun channelFor(kind: String): String =
-        if (kind == "spec_waiting" || kind == "fix_ready" || kind == "correction_live" || kind == "watch_alert") CHANNEL_WAITING else CHANNEL_ALERTS
+        if (kind == "spec_waiting" || kind == "fix_ready" || kind == "correction_live" || kind == "watch_alert" || kind == "assistant_decision" || kind == "assistant_status") CHANNEL_WAITING else CHANNEL_ALERTS
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

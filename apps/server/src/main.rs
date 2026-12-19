@@ -7,6 +7,7 @@ mod acme_routes;
 mod actions_routes;
 mod agent_runs;
 mod android_routes;
+mod assistant;
 mod auth_routes;
 mod auto_deploy;
 mod auto_deploy_guard;
@@ -337,6 +338,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Routines de l'assistant personnel (cron, discrètes).
+    {
+        let state_assistant = state.clone();
+        tokio::spawn(async move {
+            assistant::run_loop(state_assistant).await;
+        });
+    }
+
     // Agents autonomes déclenchés par cron (project_agents.trigger_type=cron).
     {
         let state_agents = state.clone();
@@ -456,6 +465,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(cron_routes::router())
         .merge(spec_routes::router())
         .merge(mobile_routes::router())
+        .merge(assistant::router())
         .merge(android_routes::router())
         .merge(cluster_routes::router())
         .merge(kube_routes::router())

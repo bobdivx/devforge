@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Settings
@@ -14,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material3.Text
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalDensity
@@ -29,6 +31,8 @@ import app.jeser.devforge.BuildConfig
 import app.jeser.devforge.notify.Notifier
 import app.jeser.devforge.notify.PrefsNotifSettings
 import app.jeser.devforge.ui.apps.AppsScreen
+import app.jeser.devforge.ui.assistant.AssistantScreen
+import app.jeser.devforge.ui.assistant.AssistantViewModel
 import app.jeser.devforge.ui.apps.AppsUiState
 import app.jeser.devforge.ui.apps.AppsViewModel
 import app.jeser.devforge.ui.hub.BraiseScreen
@@ -51,11 +55,12 @@ import app.jeser.devforge.ui.project.ProjectViewModel
 import app.jeser.devforge.ui.theme.DfColors
 
 /** Onglets de la navigation principale. */
-/** Apps · Braise · Réglages, comme la barre du bas du web. Les alertes en cours sont la tuile « À traiter » des Apps. */
-enum class HomeTab(val label: String) { Apps("Apps"), Braise("Braise"), Settings("Réglages") }
+/** Apps · Assistant · Braise · Réglages. Pas de menu latéral : quatre entrées dans la barre. */
+enum class HomeTab(val label: String) { Apps("Apps"), Assistant("Assistant"), Braise("Braise"), Settings("Réglages") }
 
 private fun HomeTab.icon(): ImageVector = when (this) {
     HomeTab.Apps -> Icons.Filled.GridView
+    HomeTab.Assistant -> Icons.Filled.Chat
     HomeTab.Braise -> Icons.Filled.LocalFireDepartment
     HomeTab.Settings -> Icons.Filled.Settings
 }
@@ -74,6 +79,8 @@ fun HomeRoot(
     onCorrectionsOpened: () -> Unit = {},
     openWatches: Boolean = false,
     onWatchesOpened: () -> Unit = {},
+    openAssistant: Boolean = false,
+    onAssistantOpened: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val uri = LocalUriHandler.current
@@ -93,6 +100,7 @@ fun HomeRoot(
     LaunchedEffect(tab) {
         when (tab) {
             HomeTab.Apps -> Unit
+            HomeTab.Assistant -> Unit
             HomeTab.Braise -> hubVm.refreshConversations()
             HomeTab.Settings -> hubVm.refreshSettings()
         }
@@ -108,6 +116,17 @@ fun HomeRoot(
     // Notification « surveillance » : ouvre la liste des pages surveillées.
     LaunchedEffect(openWatches) {
         if (openWatches) { draftFor = null; onSelect(null); watchesOpen = true; onWatchesOpened() }
+    }
+    LaunchedEffect(openAssistant) {
+        if (openAssistant) {
+            draftFor = null
+            memoryOpen = false
+            receiptsOpen = false
+            watchesOpen = false
+            onSelect(null)
+            tab = HomeTab.Assistant
+            onAssistantOpened()
+        }
     }
     // Écran plein (app, mémoire) : la barre Apps / Braise / Réglages reste visible dessous.
     val screen: (@Composable (Modifier) -> Unit)? = when {
@@ -173,6 +192,7 @@ fun HomeRoot(
         onOpenReceipts = { receiptsOpen = true },
         onOpenWatches = { watchesOpen = true },
         onSignOut = onSignOut,
+        graph = graph,
     )
 }
 
@@ -198,10 +218,12 @@ fun HomeShell(
     onOpenWatches: () -> Unit = {},
     onSignOut: () -> Unit = {},
     initialInboxOpen: Boolean = false,
+    graph: AppGraph? = null,
     /** Écran ouvert par-dessus l'onglet (page d'app, mémoire…) ; la navigation reste visible. */
     screen: (@Composable (Modifier) -> Unit)? = null,
 ) {
     val badges = mapOf(
+        HomeTab.Assistant to hub.alerts.count { it.kind.startsWith("assistant_") },
         HomeTab.Braise to hub.waiting.size,
         HomeTab.Settings to if (hub.updateAvailable) 1 else 0,
     )
@@ -212,6 +234,14 @@ fun HomeShell(
                     state = apps, onRefresh = onRefreshApps, onOpen = onOpen,
                     modifier = Modifier.fillMaxSize(), onNoticeShown = onNoticeShown, initialInboxOpen = initialInboxOpen,
                 )
+                HomeTab.Assistant -> {
+                    val g = graph
+                    if (g == null) {
+                        Text("Assistant", color = DfColors.InkMuted, modifier = Modifier.padding(24.dp))
+                    } else {
+                        AssistantRoute(g, onOpenMemory = onOpenMemory, modifier = Modifier.fillMaxSize())
+                    }
+                }
                 HomeTab.Braise -> BraiseScreen(hub, onRefresh = onRefreshBraise, onOpen = onOpen, onOpenDraft = onOpenDraft)
                 HomeTab.Settings -> SettingsScreen(
                     hub, apps.me, onToggle = onToggleNotif, onOpenSystemNotif = onOpenSystemNotif,
@@ -293,6 +323,28 @@ private fun TabIcon(tab: HomeTab, badge: Int) {
             }
         }
     }) { Icon(tab.icon(), contentDescription = null) }
+}
+
+@Composable
+private fun AssistantRoute(graph: AppGraph, onOpenMemory: () -> Unit, modifier: Modifier = Modifier) {
+    val vm: AssistantViewModel = viewModel(factory = viewModelFactory { initializer { AssistantViewModel(graph) } })
+    val state by vm.state.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { vm.load() }
+    AssistantScreen(
+        state = state,
+        onSend = vm::send,
+        onDecide = vm::decide,
+        onNewThread = vm::newThread,
+        onSaveRoutine = vm::saveRoutine,
+        onEnabled = vm::setEnabled,
+        onTrigger = vm::trigger,
+        onRotate = vm::rotate,
+        onDelete = vm::remove,
+        onRuns = vm::loadRuns,
+        onPolicy = vm::setPolicy,
+        onOpenMemory = onOpenMemory,
+        modifier = modifier,
+    )
 }
 
 /** Réglages → Mémoire : écran natif (plus de page web). */

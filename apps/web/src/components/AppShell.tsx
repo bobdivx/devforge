@@ -13,11 +13,12 @@ import { LaunchedAgentsSheet } from './LaunchedAgentsSheet';
 import { useLaunchedAgents } from './LaunchedAgentsMenu';
 import { pollLaunchedAgents } from '../lib/launched-agents';
 import { UpdateRecoveryOverlay } from './UpdateRecoveryOverlay';
-import { Bot, ChevronDown, LayoutGrid, Server, Settings, type LucideIcon } from 'lucide-preact';
+import { Bot, ChevronDown, LayoutGrid, MessageCircle, Server, Settings, type LucideIcon } from 'lucide-preact';
 
 /** Icône de la barre du bas (mobile / tablette). */
 const BOTTOM_ICONS: Record<string, LucideIcon> = {
   home: LayoutGrid,
+  assistant: MessageCircle,
   settings: Settings,
   reglages: Settings,
   node: Server,
