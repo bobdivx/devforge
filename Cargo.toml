@@ -24,6 +24,7 @@ members = [
     "crates/cluster",
     "crates/memory",
     "crates/kube",
+    "crates/assistant",
 ]
 
 [workspace.package]
@@ -69,6 +70,7 @@ devforge-runner = { path = "crates/runner" }
 devforge-cron = { path = "crates/cron" }
 devforge-cluster = { path = "crates/cluster" }
 devforge-kube = { path = "crates/kube" }
+devforge-assistant = { path = "crates/assistant" }
 
 [workspace.metadata.cargo-machete]
 ignored = ["idna"]

@@ -1,0 +1,367 @@
+//! Boucle de conversation : le modèle propose des outils, les lectures partent tout de suite,
+//! les actions sensibles s'arrêtent sur une carte d'accord.
+
+use async_trait::async_trait;
+use devforge_llm::{ChatMessage, ChatRequest, LlmProvider, Role, ToolCallRequest};
+use devforge_shared::{DevForgeError, Result, ToolDefinition};
+use serde_json::{json, Value};
+
+use crate::policy::{approval_message, requires_approval, ToolPolicy};
+
+/// Ce que l'assistant peut appeler. L'implémentation réelle (MCP, projets, routines) est fournie
+/// par le serveur ; les tests en donnent une en mémoire.
+#[async_trait]
+pub trait ToolHost: Send + Sync {
+    fn definitions(&self) -> Vec<ToolDefinition>;
+    fn policies(&self) -> Vec<ToolPolicy> {
+        Vec::new()
+    }
+    async fn call(&self, name: &str, args: Value) -> Value;
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub message_fr: String,
+}
+
+/// Retour d'un outil déjà exécuté, pour l'afficher sans renvoyer le résultat brut.
+#[derive(Debug, Clone)]
+pub struct ToolTrace {
+    pub name: String,
+    pub ok: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum LoopOutcome {
+    /// Réponse finale, prête à afficher.
+    Done {
+        reply: String,
+        traces: Vec<ToolTrace>,
+    },
+    /// Un outil sensible attend Approuver / Refuser. `messages` contient l'appel en attente
+    /// (les outils déjà exécutés dans ce tour y ont leur résultat).
+    Paused {
+        pending: PendingCall,
+        messages: Vec<ChatMessage>,
+        traces: Vec<ToolTrace>,
+    },
+}
+
+pub struct Engine {
+    pub max_rounds: usize,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self { max_rounds: 6 }
+    }
+}
+
+impl Engine {
+    pub async fn run<H: ToolHost + ?Sized>(
+        &self,
+        llm: &dyn LlmProvider,
+        host: &H,
+        mut messages: Vec<ChatMessage>,
+    ) -> Result<LoopOutcome> {
+        let tools = host.definitions();
+        let known: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let policies = host.policies();
+        let mut traces: Vec<ToolTrace> = Vec::new();
+        for _round in 0..self.max_rounds {
+            let turn = llm
+                .chat(ChatRequest {
+                    messages: messages.clone(),
+                    tools: tools.clone(),
+                    temperature: 0.2,
+                })
+                .await?;
+            if turn.tool_calls.is_empty() {
+                let reply = if turn.content.trim().is_empty() {
+                    "Terminé.".to_string()
+                } else {
+                    turn.content
+                };
+                return Ok(LoopOutcome::Done { reply, traces });
+            }
+            messages.push(ChatMessage::assistant_tools(
+                turn.content.clone(),
+                turn.tool_calls.clone(),
+            ));
+            let mut kept: Vec<ToolCallRequest> = Vec::new();
+            for call in turn.tool_calls {
+                if !known.iter().any(|n| n == &call.name) {
+                    let err = json!({"ok": false, "error": format!("Outil inconnu : {}.", call.name)});
+                    messages.push(ChatMessage::tool_result(
+                        call.id.clone(),
+                        call.name.clone(),
+                        err.to_string(),
+                    ));
+                    kept.push(call);
+                    continue;
+                }
+                if requires_approval(&call.name, &call.arguments, &policies) {
+                    let pending = PendingCall {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        message_fr: approval_message(&call.name, &call.arguments),
+                    };
+                    kept.push(call);
+                    if let Some(last) = messages.iter_mut().rev().find(|m| m.role == Role::Assistant) {
+                        last.tool_calls = kept;
+                    }
+                    return Ok(LoopOutcome::Paused {
+                        pending,
+                        messages,
+                        traces,
+                    });
+                }
+                let result = host.call(&call.name, call.arguments.clone()).await;
+                traces.push(trace_of(&call.name, &call.arguments, &result));
+                messages.push(ChatMessage::tool_result(
+                    call.id.clone(),
+                    call.name.clone(),
+                    truncate_result(&result),
+                ));
+                kept.push(call);
+            }
+        }
+        Ok(LoopOutcome::Done {
+            reply: "Je m'arrête ici pour éviter une boucle. Dis-moi comment continuer.".into(),
+            traces,
+        })
+    }
+}
+
+fn trace_of(name: &str, args: &Value, result: &Value) -> ToolTrace {
+    let (_, label) = crate::policy::policy_key(name, args);
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+    let summary = if ok {
+        format!("{label} terminé")
+    } else {
+        format!("{label} a échoué")
+    };
+    ToolTrace {
+        name: name.to_string(),
+        ok,
+        summary,
+    }
+}
+
+fn truncate_result(value: &Value) -> String {
+    let raw = value.to_string();
+    if raw.chars().count() <= 4000 {
+        raw
+    } else {
+        let clipped: String = raw.chars().take(4000).collect();
+        format!("{clipped}…")
+    }
+}
+
+/// Consigne fixe de l'assistant personnel.
+pub fn system_prompt() -> &'static str {
+    "Tu es l'assistant personnel de DevForge, auto-hébergé chez l'utilisateur. \
+Tu réponds en français, de façon directe et concrète. \
+Tu peux chercher et proposer d'enregistrer la mémoire durable, lister les applications, \
+découvrir et appeler les serveurs MCP configurés, et gérer les routines planifiées. \
+Les actions qui modifient, suppriment, déploient, exécutent une commande ou envoient quelque chose \
+sont suspendues par le système jusqu'à un accord explicite : n'affirme jamais qu'elles sont faites \
+tant que l'outil n'a pas répondu avec ok=true. \
+N'invente pas de résultat d'outil. N'affiche jamais de clé, de jeton ou de secret. \
+Si un fait stable ou une préférence mérite d'être retenu, propose de le mémoriser."
+}
+
+/// Insère les blocs mémoire juste après la consigne système.
+pub fn inject_memory(messages: &mut Vec<ChatMessage>, profile: Option<&str>, recall: Option<&str>) {
+    let mut extra = Vec::new();
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        extra.push(ChatMessage::system(p.to_string()));
+    }
+    if let Some(r) = recall.map(str::trim).filter(|s| !s.is_empty()) {
+        extra.push(ChatMessage::system(r.to_string()));
+    }
+    if extra.is_empty() {
+        return;
+    }
+    let pos = usize::from(messages.first().is_some_and(|m| m.role == Role::System));
+    for (i, message) in extra.into_iter().enumerate() {
+        messages.insert(pos + i, message);
+    }
+}
+
+/// Erreur LLM rendue lisible, sans laisser passer un secret brut.
+pub fn friendly_llm_error(err: &DevForgeError) -> String {
+    let raw = err.to_string();
+    let human = devforge_llm::humanize_llm_error(&raw);
+    devforge_shared::log_redact::redact_log_text(&human)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_tools::{builtin_definitions, dispatch_memory};
+    use crate::policy::ToolPolicy;
+    use devforge_llm::ScriptedLlmProvider;
+    use devforge_memory::InMemoryStore;
+    use std::sync::Mutex;
+
+    struct Host {
+        store: InMemoryStore,
+        policies: Vec<ToolPolicy>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ToolHost for Host {
+        fn definitions(&self) -> Vec<ToolDefinition> {
+            builtin_definitions()
+        }
+        fn policies(&self) -> Vec<ToolPolicy> {
+            self.policies.clone()
+        }
+        async fn call(&self, name: &str, args: Value) -> Value {
+            self.calls.lock().unwrap().push(name.to_string());
+            if let Some(v) = dispatch_memory(&self.store, "user-1", name, &args).await {
+                return v;
+            }
+            if name == "mcp_call_tool" {
+                return json!({"ok": true, "echo": args.get("tool").cloned().unwrap_or(Value::Null)});
+            }
+            json!({"ok": true, "tool": name})
+        }
+    }
+
+    fn engine() -> Engine {
+        Engine { max_rounds: 4 }
+    }
+
+    #[tokio::test]
+    async fn read_runs_and_write_pauses_without_calling() {
+        let host = Host {
+            store: InMemoryStore::new(),
+            policies: vec![],
+            calls: Mutex::new(vec![]),
+        };
+        let llm = ScriptedLlmProvider::new(vec![
+            ScriptedLlmProvider::tool("c1", "memory_search", json!({"query": "café"})),
+            ScriptedLlmProvider::text("Rien en mémoire."),
+        ]);
+        let messages = vec![
+            ChatMessage::system(system_prompt()),
+            ChatMessage::user("Tu te souviens du café ?"),
+        ];
+        let out = engine().run(&llm, &host, messages).await.unwrap();
+        match out {
+            LoopOutcome::Done { reply, .. } => assert_eq!(reply, "Rien en mémoire."),
+            LoopOutcome::Paused { .. } => panic!("une lecture ne doit pas attendre"),
+        }
+        assert_eq!(host.calls.lock().unwrap().as_slice(), ["memory_search"]);
+
+        let llm = ScriptedLlmProvider::new(vec![ScriptedLlmProvider::tool(
+            "c2",
+            "memory_write",
+            json!({"content": "Aime le café"}),
+        )]);
+        let out = engine()
+            .run(
+                &llm,
+                &host,
+                vec![ChatMessage::user("Retiens que j'aime le café")],
+            )
+            .await
+            .unwrap();
+        match out {
+            LoopOutcome::Paused { pending, .. } => {
+                assert_eq!(pending.name, "memory_write");
+                assert!(pending.message_fr.contains("Approuve"));
+                assert!(!pending.message_fr.contains("café") || pending.message_fr.contains("souvenir"));
+            }
+            LoopOutcome::Done { reply, .. } => panic!("écriture sans accord : {reply}"),
+        }
+        assert_eq!(host.calls.lock().unwrap().as_slice(), ["memory_search"]);
+    }
+
+    #[tokio::test]
+    async fn approved_result_is_resumed_and_mcp_read_is_dispatched() {
+        let host = Host {
+            store: InMemoryStore::new(),
+            policies: vec![ToolPolicy {
+                key: "local:memory_write".into(),
+                requires_approval: false,
+            }],
+            calls: Mutex::new(vec![]),
+        };
+        let llm = ScriptedLlmProvider::new(vec![
+            ScriptedLlmProvider::tool(
+                "c1",
+                "mcp_call_tool",
+                json!({"server": "ha", "tool": "list_states", "arguments": {}}),
+            ),
+            ScriptedLlmProvider::text("Les lumières sont éteintes."),
+        ]);
+        let out = engine()
+            .run(&llm, &host, vec![ChatMessage::user("État de la maison ?")])
+            .await
+            .unwrap();
+        match out {
+            LoopOutcome::Done { reply, traces } => {
+                assert!(reply.contains("éteintes"));
+                assert_eq!(traces.len(), 1);
+                assert!(traces[0].ok);
+            }
+            LoopOutcome::Paused { pending, .. } => panic!("lecture MCP en pause : {}", pending.name),
+        }
+        assert_eq!(host.calls.lock().unwrap().as_slice(), ["mcp_call_tool"]);
+
+        let llm = ScriptedLlmProvider::new(vec![ScriptedLlmProvider::tool(
+            "c2",
+            "mcp_call_tool",
+            json!({"server": "ha", "tool": "turn_on", "arguments": {"entity": "light.salon"}}),
+        )]);
+        let out = engine()
+            .run(&llm, &host, vec![ChatMessage::user("Allume le salon")])
+            .await
+            .unwrap();
+        assert!(matches!(out, LoopOutcome::Paused { .. }));
+        assert_eq!(host.calls.lock().unwrap().as_slice(), ["mcp_call_tool"]);
+
+        // Reprise après accord : le résultat est déjà dans le fil, le modèle conclut.
+        let mut messages = vec![
+            ChatMessage::system(system_prompt()),
+            ChatMessage::user("Allume le salon"),
+            ChatMessage::assistant_tools(
+                "",
+                vec![ToolCallRequest {
+                    id: "c2".into(),
+                    name: "mcp_call_tool".into(),
+                    arguments: json!({"server": "ha", "tool": "turn_on"}),
+                }],
+            ),
+            ChatMessage::tool_result("c2", "mcp_call_tool", r#"{"ok":true}"#),
+        ];
+        inject_memory(&mut messages, Some("MÉMOIRE\n- Aime le café"), None);
+        let llm = ScriptedLlmProvider::new(vec![ScriptedLlmProvider::text("C'est allumé.")]);
+        let out = engine().run(&llm, &host, messages).await.unwrap();
+        match out {
+            LoopOutcome::Done { reply, .. } => assert_eq!(reply, "C'est allumé."),
+            LoopOutcome::Paused { .. } => panic!("la reprise ne devait pas ré-attendre"),
+        }
+        let seen = llm.requests();
+        let blob = format!("{:?}", seen[0].messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>());
+        assert!(blob.contains("Aime le café"), "la mémoire doit entrer dans le prompt");
+    }
+
+    #[test]
+    fn llm_error_is_redacted() {
+        let err = DevForgeError::Message(
+            "HTTP 401 sk-abcdefghijklmnopqrstuvwxyz123456".into(),
+        );
+        let msg = friendly_llm_error(&err);
+        assert!(!msg.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
+    }
+}

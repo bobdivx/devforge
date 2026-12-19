@@ -122,6 +122,14 @@ pub fn spec_waiting_event(
 }
 
 /// Alerte de surveillance de page → événement de la boîte de réception (pas de projet).
+pub fn assistant_notice_kind(kind: &str) -> &'static str {
+    match kind {
+        "assistant_blocked" | "blocked" => "assistant_blocked",
+        "assistant_status_changed" | "status_changed" => "assistant_status",
+        _ => "assistant_decision",
+    }
+}
+
 pub fn watch_alert_event(a: &crate::page_watch::WatchAlert, watch_name: &str) -> InboxEvent {
     InboxEvent {
         id: format!("watch:{}", a.uuid),
@@ -143,7 +151,7 @@ async fn inbox(
     headers: HeaderMap,
     Query(q): Query<InboxQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_user, workspace) = crate::auth_routes::current_workspace(&state, &headers)
+    let (user, workspace) = crate::auth_routes::current_workspace(&state, &headers)
         .await
         .map_err(ApiError::from_auth)?;
     let now = Utc::now();
@@ -224,7 +232,20 @@ async fn inbox(
     // 4. Corrections : proposée, en ligne, échec.
     events.extend(crate::correction::inbox_events(&state.pool, &projects, &since).await);
 
-    // 5. Surveillance de pages (P3) : alertes et pauses automatiques.
+    // 5. Assistant personnel : blocage, changement de statut, accord en attente.
+    for n in crate::assistant::notices_since(&state.pool, &user.uuid, &since).await {
+        events.push(InboxEvent {
+            id: format!("assistant:{}", n.id),
+            kind: assistant_notice_kind(&n.kind),
+            project_uuid: String::new(),
+            project_name: "Assistant".into(),
+            title: n.title,
+            body: n.body,
+            created_at: n.created_at,
+        });
+    }
+
+    // 6. Surveillance de pages (P3) : alertes et pauses automatiques.
     events.extend(
         crate::page_watch::alerts_since(&state.pool, &workspace.uuid, &since)
             .await

@@ -43,6 +43,7 @@ class MainActivity : ComponentActivity() {
     private var deepLinkProject by mutableStateOf<String?>(null)
     private var deepLinkCorrections by mutableStateOf<String?>(null)
     private var deepLinkWatches by mutableStateOf(false)
+    private var deepLinkAssistant by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -106,6 +107,8 @@ class MainActivity : ComponentActivity() {
                         onCorrectionsOpened = { deepLinkCorrections = null },
                         openWatches = deepLinkWatches,
                         onWatchesOpened = { deepLinkWatches = false },
+                        openAssistant = deepLinkAssistant,
+                        onAssistantOpened = { deepLinkAssistant = false },
                     )
                 }
             }
@@ -144,6 +147,8 @@ class MainActivity : ComponentActivity() {
             val open = intent.getStringExtra(Notifier.EXTRA_OPEN)
             if (open == Notifier.OPEN_WATCHES) {
                 deepLinkWatches = true
+            } else if (open == Notifier.OPEN_ASSISTANT) {
+                deepLinkAssistant = true
             } else if (open == Notifier.OPEN_CORRECTIONS) {
                 deepLinkCorrections = uuid
             } else if (uuid.isNotBlank()) {

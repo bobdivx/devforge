@@ -1,4 +1,5 @@
 import { getToken, setToken, type Bootstrap } from './auth';
+import type { AssistantHome, AssistantPolicy, AssistantRun, AssistantWebhook } from './assistant';
 
 const SERVER_BASE =
   import.meta.env.PUBLIC_SERVER_URL ??
@@ -2064,6 +2065,53 @@ export const api = {
     request<{ data: Array<{ name: string; description: string }> }>(
       `/mcp/servers/${encodeURIComponent(id)}/tools`,
     ),
+  mcpTest: (id: string) =>
+    request<{ data: { ok: boolean; message: string; tools: number } }>(
+      `/mcp/servers/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    ),
+  assistantHome: () => request<{ data: AssistantHome }>('/assistant'),
+  assistantNewThread: () =>
+    request<{ data: AssistantHome }>('/assistant/threads', { method: 'POST', body: '{}' }),
+  assistantSend: (threadId: string, content: string) =>
+    request<{ data: AssistantHome }>(`/assistant/threads/${encodeURIComponent(threadId)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
+  assistantDecide: (id: string, decision: 'approve' | 'deny') =>
+    request<{ data: AssistantHome }>(`/assistant/approvals/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
+  assistantCreateRoutine: (body: { name: string; prompt: string; cron: string; timezone?: string }) =>
+    request<{ data: AssistantWebhook }>('/assistant/routines', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  assistantUpdateRoutine: (
+    id: string,
+    body: { name?: string; prompt?: string; cron?: string; timezone?: string; enabled?: boolean; rotate_webhook?: boolean },
+  ) =>
+    request<{ data: AssistantWebhook }>(`/assistant/routines/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  assistantDeleteRoutine: (id: string) =>
+    request<{ data: { ok: boolean } }>(`/assistant/routines/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  assistantTriggerRoutine: (id: string) =>
+    request<{ data: { status: string; summary: string; runs: AssistantRun[] } }>(
+      `/assistant/routines/${encodeURIComponent(id)}/trigger`,
+      { method: 'POST', body: '{}' },
+    ),
+  assistantRoutineRuns: (id: string) =>
+    request<{ data: AssistantRun[] }>(`/assistant/routines/${encodeURIComponent(id)}/runs`),
+  assistantSetPolicy: (key: string, requires_approval: boolean) =>
+    request<{ data: AssistantPolicy[] }>('/assistant/policies', {
+      method: 'PUT',
+      body: JSON.stringify({ key, requires_approval }),
+    }),
+  assistantReadNotices: () =>
+    request<{ data: { ok: boolean } }>('/assistant/notices/read', { method: 'POST', body: '{}' }),
   mcpOAuthStart: (id: string) =>
     request<{ auth_url: string; state: string }>(
       `/mcp/servers/${encodeURIComponent(id)}/oauth/start`,

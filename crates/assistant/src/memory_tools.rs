@@ -1,0 +1,338 @@
+//! Outils mémoire de l'assistant : recherche, écriture, oubli. Le filtre de secrets du
+//! store refuse les jetons avant qu'ils n'entrent dans la base.
+
+use devforge_memory::{ForgetTarget, MemoryStore, Scope, SearchReq, Tier, WriteReq};
+use devforge_shared::ToolDefinition;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinTool {
+    MemorySearch,
+    MemoryWrite,
+    MemoryForget,
+    ListProjects,
+    GetProject,
+    McpListServers,
+    McpListTools,
+    McpCallTool,
+    RoutineList,
+    RoutineRuns,
+    RoutineUpsert,
+    RoutineDelete,
+    RoutineTrigger,
+}
+
+impl BuiltinTool {
+    pub fn name(self) -> &'static str {
+        match self {
+            BuiltinTool::MemorySearch => "memory_search",
+            BuiltinTool::MemoryWrite => "memory_write",
+            BuiltinTool::MemoryForget => "memory_forget",
+            BuiltinTool::ListProjects => "list_projects",
+            BuiltinTool::GetProject => "get_project",
+            BuiltinTool::McpListServers => "mcp_list_servers",
+            BuiltinTool::McpListTools => "mcp_list_tools",
+            BuiltinTool::McpCallTool => "mcp_call_tool",
+            BuiltinTool::RoutineList => "routine_list",
+            BuiltinTool::RoutineRuns => "routine_runs",
+            BuiltinTool::RoutineUpsert => "routine_upsert",
+            BuiltinTool::RoutineDelete => "routine_delete",
+            BuiltinTool::RoutineTrigger => "routine_trigger",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "memory_search" => BuiltinTool::MemorySearch,
+            "memory_write" => BuiltinTool::MemoryWrite,
+            "memory_forget" => BuiltinTool::MemoryForget,
+            "list_projects" => BuiltinTool::ListProjects,
+            "get_project" => BuiltinTool::GetProject,
+            "mcp_list_servers" => BuiltinTool::McpListServers,
+            "mcp_list_tools" => BuiltinTool::McpListTools,
+            "mcp_call_tool" => BuiltinTool::McpCallTool,
+            "routine_list" => BuiltinTool::RoutineList,
+            "routine_runs" => BuiltinTool::RoutineRuns,
+            "routine_upsert" => BuiltinTool::RoutineUpsert,
+            "routine_delete" => BuiltinTool::RoutineDelete,
+            "routine_trigger" => BuiltinTool::RoutineTrigger,
+            _ => return None,
+        })
+    }
+}
+
+fn def(name: &str, description: &str, parameters: Value) -> ToolDefinition {
+    ToolDefinition {
+        name: name.into(),
+        description: description.into(),
+        parameters,
+    }
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// Schémas présentés au modèle. Les descriptions sont en français.
+pub fn builtin_definitions() -> Vec<ToolDefinition> {
+    vec![
+        def(
+            "memory_search",
+            "Cherche dans la mémoire durable de l'utilisateur (faits, préférences, notes).",
+            obj(json!({"query": {"type": "string"}, "project_uuid": {"type": "string"}}), &["query"]),
+        ),
+        def(
+            "memory_write",
+            "Enregistre un fait ou une préférence durable. Demande un accord. N'y mets jamais de secret.",
+            obj(
+                json!({
+                    "content": {"type": "string"},
+                    "kind": {"type": "string", "description": "fact, preference, decision, todo, context"},
+                    "scope": {"type": "string", "description": "user ou project"},
+                    "project_uuid": {"type": "string"},
+                    "tier": {"type": "string", "description": "profile, note ou log"}
+                }),
+                &["content"],
+            ),
+        ),
+        def(
+            "memory_forget",
+            "Oublie un souvenir par son identifiant. Demande un accord.",
+            obj(json!({"uuid": {"type": "string"}}), &["uuid"]),
+        ),
+        def(
+            "list_projects",
+            "Liste les applications du compte (nom, état, adresse publique).",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "get_project",
+            "Détail public d'une application.",
+            obj(json!({"project_uuid": {"type": "string"}}), &["project_uuid"]),
+        ),
+        def(
+            "mcp_list_servers",
+            "Liste les serveurs MCP configurés (sans secrets).",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "mcp_list_tools",
+            "Découvre les outils d'un serveur MCP.",
+            obj(json!({"server": {"type": "string"}}), &["server"]),
+        ),
+        def(
+            "mcp_call_tool",
+            "Appelle un outil d'un serveur MCP. Les écritures, suppressions, commandes et envois attendent un accord.",
+            obj(
+                json!({
+                    "server": {"type": "string"},
+                    "tool": {"type": "string"},
+                    "arguments": {"type": "object"}
+                }),
+                &["server", "tool"],
+            ),
+        ),
+        def(
+            "routine_list",
+            "Liste les routines de l'utilisateur (horaire, état, dernier résumé).",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "routine_runs",
+            "Historique récent d'une routine.",
+            obj(json!({"routine_id": {"type": "string"}}), &["routine_id"]),
+        ),
+        def(
+            "routine_upsert",
+            "Crée ou met à jour une routine (cron + prompt). Demande un accord. cron : 5 champs, au moins 5 minutes.",
+            obj(
+                json!({
+                    "id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "prompt": {"type": "string"},
+                    "cron": {"type": "string"},
+                    "timezone": {"type": "string"}
+                }),
+                &["name", "prompt", "cron"],
+            ),
+        ),
+        def(
+            "routine_delete",
+            "Supprime une routine. Demande un accord.",
+            obj(json!({"routine_id": {"type": "string"}}), &["routine_id"]),
+        ),
+        def(
+            "routine_trigger",
+            "Lance une routine tout de suite. Demande un accord.",
+            obj(json!({"routine_id": {"type": "string"}}), &["routine_id"]),
+        ),
+    ]
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(|v| v.as_str()).unwrap_or("").trim()
+}
+
+/// Exécute un outil mémoire. `None` si le nom n'est pas un outil mémoire.
+pub async fn dispatch_memory(
+    store: &dyn MemoryStore,
+    user: &str,
+    name: &str,
+    args: &Value,
+) -> Option<Value> {
+    match name {
+        "memory_search" => Some(search(store, user, args).await),
+        "memory_write" => Some(write(store, user, args).await),
+        "memory_forget" => Some(forget(store, user, args).await),
+        _ => None,
+    }
+}
+
+async fn search(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
+    let query = str_arg(args, "query");
+    if query.is_empty() {
+        return json!({"ok": false, "error": "Indique quoi chercher."});
+    }
+    let mut req = SearchReq::new(query);
+    req.limit = 8;
+    if let Some(pid) = args.get("project_uuid").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        req.scopes = vec![Scope::User, Scope::Project(pid.to_string())];
+    } else {
+        req.scopes = vec![Scope::User];
+    }
+    match store.search(user, &req).await {
+        Ok(items) => json!({
+            "ok": true,
+            "items": items.iter().map(|it| json!({
+                "uuid": it.uuid,
+                "content": it.content,
+                "kind": it.kind,
+                "tier": it.tier.as_str(),
+                "scope": it.scope.name(),
+            })).collect::<Vec<_>>()
+        }),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+async fn write(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
+    let content = str_arg(args, "content");
+    if content.is_empty() {
+        return json!({"ok": false, "error": "Le souvenir est vide."});
+    }
+    let scope = match str_arg(args, "scope") {
+        "project" => {
+            let pid = str_arg(args, "project_uuid");
+            if pid.is_empty() {
+                return json!({"ok": false, "error": "La portée projet demande un project_uuid."});
+            }
+            Scope::Project(pid.to_string())
+        }
+        _ => Scope::User,
+    };
+    let tier = Tier::parse(str_arg(args, "tier")).unwrap_or(Tier::Note);
+    let kind = {
+        let k = str_arg(args, "kind");
+        if k.is_empty() { "fact" } else { k }
+    };
+    if !devforge_memory::KINDS.contains(&kind) && kind != "fact" {
+        return json!({"ok": false, "error": "Type de souvenir inconnu."});
+    }
+    let mut req = WriteReq::new(user, scope, tier, kind, content);
+    req.source = "user_said".into();
+    req.created_by = "assistant".into();
+    match store.write(req).await {
+        Ok(outcome) => json!({
+            "ok": outcome.label() != "rejected",
+            "outcome": outcome.label(),
+            "uuid": outcome.uuid(),
+            "error": match &outcome {
+                devforge_memory::WriteOutcome::Rejected(m) => Some(m.clone()),
+                _ => None,
+            },
+        }),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+async fn forget(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
+    let uuid = str_arg(args, "uuid");
+    if uuid.is_empty() {
+        return json!({"ok": false, "error": "Indique l'identifiant du souvenir."});
+    }
+    match store.forget(user, ForgetTarget::Uuid(uuid.to_string()), Some("assistant".into())).await {
+        Ok(0) => json!({"ok": false, "error": "Souvenir introuvable."}),
+        Ok(n) => json!({"ok": true, "forgotten": n}),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devforge_memory::InMemoryStore;
+
+    #[tokio::test]
+    async fn crud_and_secret_rejection() {
+        let store = InMemoryStore::new();
+        let user = "user-1";
+        let wrote = dispatch_memory(
+            &store,
+            user,
+            "memory_write",
+            &json!({"content": "Préfère les réponses courtes", "kind": "preference", "tier": "profile"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrote["ok"], true);
+        let uuid = wrote["uuid"].as_str().unwrap();
+
+        let found = dispatch_memory(
+            &store,
+            user,
+            "memory_search",
+            &json!({"query": "réponses courtes"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found["ok"], true);
+        assert_eq!(found["items"][0]["uuid"], uuid);
+
+        let secret = dispatch_memory(
+            &store,
+            user,
+            "memory_write",
+            &json!({"content": "clé sk-abcdefghijklmnopqrstuvwxyz123456"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(secret["ok"], false);
+        assert_eq!(secret["outcome"], "rejected");
+
+        let still = dispatch_memory(&store, user, "memory_search", &json!({"query": "sk-abcdefghijklmnopqrstuvwxyz123456"})).await.unwrap();
+        let items = still["items"].as_array().cloned().unwrap_or_default();
+        assert!(items.iter().all(|it| !it["content"].as_str().unwrap_or("").contains("sk-")));
+
+        let forgotten = dispatch_memory(&store, user, "memory_forget", &json!({"uuid": uuid})).await.unwrap();
+        assert_eq!(forgotten["ok"], true);
+        let after = dispatch_memory(&store, user, "memory_search", &json!({"query": "réponses"})).await.unwrap();
+        assert!(after["items"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn definitions_cover_the_builtin_set() {
+        let names: Vec<_> = builtin_definitions().into_iter().map(|d| d.name).collect();
+        for tool in [
+            BuiltinTool::MemorySearch,
+            BuiltinTool::McpCallTool,
+            BuiltinTool::RoutineTrigger,
+        ] {
+            assert!(names.iter().any(|n| n == tool.name()));
+        }
+    }
+}

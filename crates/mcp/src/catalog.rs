@@ -757,20 +757,22 @@ pub fn catalog() -> Vec<CatalogPreset> {
         },
         CatalogPreset {
             id: "custom".into(),
-            name: "MCP custom".into(),
-            description: "Brancher n’importe quel serveur MCP HTTP.".into(),
+            name: "MCP personnalisé".into(),
+            description:
+                "Serveur MCP en Streamable HTTP ou SSE (ZimaTools, Home Assistant, DevForge, freefall)."
+                    .into(),
             category: "other".into(),
             docs_url: None,
             default_url: None,
             fields: vec![
-                field("name", "Nom", false, true, Some("Mon MCP"), None),
+                field("name", "Nom", false, true, Some("Maison"), None),
                 field(
                     "url",
                     "URL",
                     false,
                     true,
-                    Some("http://127.0.0.1:9000/mcp"),
-                    None,
+                    Some("http://192.168.1.20:9000/mcp"),
+                    Some("Streamable HTTP (/mcp) ou SSE (/sse). Une adresse du réseau local est acceptée."),
                 ),
                 field(
                     "auth_header",
@@ -778,15 +780,28 @@ pub fn catalog() -> Vec<CatalogPreset> {
                     true,
                     false,
                     Some("Bearer …"),
-                    None,
+                    Some("Laissé vide si le serveur n'exige pas de jeton, comme un Ollama ou un MCP local."),
+                ),
+                field(
+                    "header:X-Api-Key",
+                    "En-tête X-Api-Key (optionnel)",
+                    true,
+                    false,
+                    Some("clé du serveur"),
+                    Some("Deuxième en-tête, par exemple pour ZimaTools."),
                 ),
             ],
             resource_kind: None,
             popular: false,
-        setup_intro: None,
+            setup_intro: Some(
+                "Colle l'URL du serveur. Teste la connexion : DevForge liste les outils sans afficher les secrets."
+                    .into(),
+            ),
             setup_sections: None,
-            tools_help: None,
-                    auth_mode: Some("self_hosted".into()),
+            tools_help: Some(
+                "Le client parle Streamable HTTP et lit aussi les réponses SSE.".into(),
+            ),
+            auth_mode: Some("self_hosted".into()),
         },
     ]
 }

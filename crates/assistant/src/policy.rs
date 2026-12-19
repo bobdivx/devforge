@@ -1,0 +1,237 @@
+//! Décision d'accord humain avant un outil qui modifie, supprime, déploie, exécute ou envoie.
+
+use serde_json::Value;
+
+/// Surcharge par utilisateur. `key` = `local:<outil>` ou `<serveur>:<outil distant>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPolicy {
+    pub key: String,
+    pub requires_approval: bool,
+}
+
+const READ_VERBS: &[&str] = &[
+    "list", "get", "search", "read", "find", "fetch", "query", "describe", "show", "status",
+    "health", "check", "inspect",
+];
+
+const WRITE_TOKENS: &[&str] = &[
+    "delete", "remove", "drop", "write", "create", "update", "patch", "send", "deploy", "exec",
+    "shell", "run", "trigger", "publish", "upsert", "trash", "destroy", "cancel", "merge", "push",
+    "insert", "set", "post", "put", "restart", "stop", "start", "reboot", "format", "wipe",
+    "unlink", "revoke", "call", "turn", "notify", "message", "mail", "sms",
+];
+
+/// Outils locaux de l'assistant qui ne changent rien.
+const LOCAL_READ: &[&str] = &[
+    "memory_search",
+    "list_projects",
+    "get_project",
+    "mcp_list_servers",
+    "mcp_list_tools",
+    "routine_list",
+    "routine_runs",
+];
+
+/// Outils locaux qui écrivent, effacent ou lancent quelque chose.
+const LOCAL_WRITE: &[&str] = &[
+    "memory_write",
+    "memory_forget",
+    "routine_upsert",
+    "routine_delete",
+    "routine_trigger",
+];
+
+fn tokens(name: &str) -> Vec<String> {
+    name.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Un nom d'outil distant est-il une lecture ?
+pub fn remote_is_read(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    if remote_is_write(&n) {
+        return false;
+    }
+    let parts = tokens(&n);
+    let first = parts.first().map(String::as_str).unwrap_or("");
+    READ_VERBS.contains(&first)
+        || READ_VERBS.iter().any(|v| n == *v || n.starts_with(&format!("{v}_")) || n.starts_with(&format!("{v}-")))
+}
+
+/// Un nom d'outil distant est-il une mutation, une commande ou un envoi ?
+pub fn remote_is_write(name: &str) -> bool {
+    let parts = tokens(name);
+    parts.iter().any(|t| WRITE_TOKENS.contains(&t.as_str()))
+}
+
+fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = args.get(*k).and_then(|v| v.as_str()) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+/// Clé de politique et libellé court (sans valeurs d'arguments).
+pub fn policy_key(tool: &str, args: &Value) -> (String, String) {
+    if tool == "mcp_call_tool" {
+        let server = arg_str(args, &["server", "server_id", "mcp"]);
+        let remote = arg_str(args, &["tool", "tool_name", "name"]);
+        let remote = if remote.is_empty() { "outil" } else { remote };
+        let key = if server.is_empty() {
+            format!("mcp:{remote}")
+        } else {
+            format!("{server}:{remote}")
+        };
+        let label = if server.is_empty() {
+            format!("« {remote} »")
+        } else {
+            format!("« {remote} » sur « {server} »")
+        };
+        return (key, label);
+    }
+    (format!("local:{tool}"), format!("« {tool} »"))
+}
+
+fn override_for<'a>(key: &str, policies: &'a [ToolPolicy]) -> Option<&'a ToolPolicy> {
+    policies.iter().find(|p| p.key == key)
+}
+
+/// Faut-il un accord explicite avant d'exécuter ?
+/// Une surcharge utilisateur gagne sur le défaut. Sans surcharge : les lectures passent,
+/// les écritures / suppressions / commandes / envois et les outils MCP inconnus attendent.
+pub fn requires_approval(tool: &str, args: &Value, policies: &[ToolPolicy]) -> bool {
+    let (key, _) = policy_key(tool, args);
+    if let Some(p) = override_for(&key, policies) {
+        return p.requires_approval;
+    }
+    if tool == "mcp_call_tool" {
+        // `local:mcp_call_tool` couvre tous les appels distants quand aucune clé
+        // `serveur:outil` ne les remplace. La clé précise a déjà gagné au-dessus.
+        if let Some(p) = override_for("local:mcp_call_tool", policies) {
+            return p.requires_approval;
+        }
+        let remote = arg_str(args, &["tool", "tool_name", "name"]);
+        if remote.is_empty() {
+            return true;
+        }
+        if remote_is_write(remote) {
+            return true;
+        }
+        return !remote_is_read(remote);
+    }
+    if LOCAL_READ.contains(&tool) {
+        return false;
+    }
+    if LOCAL_WRITE.contains(&tool) {
+        return true;
+    }
+    // Outil inconnu : on demande, par prudence.
+    true
+}
+
+/// Texte de la carte d'accord. Aucune valeur d'argument (elles peuvent porter un secret).
+pub fn approval_message(tool: &str, args: &Value) -> String {
+    let (_, label) = policy_key(tool, args);
+    let action = match tool {
+        "memory_write" => "enregistrer un souvenir".to_string(),
+        "memory_forget" => "oublier un souvenir".to_string(),
+        "routine_upsert" => "enregistrer une routine".to_string(),
+        "routine_delete" => "supprimer une routine".to_string(),
+        "routine_trigger" => "lancer une routine maintenant".to_string(),
+        "mcp_call_tool" => format!("appeler {label}"),
+        _ => format!("exécuter {label}"),
+    };
+    format!(
+        "L'assistant veut {action}. Approuve pour lancer l'action, ou refuse pour l'annuler."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn local_reads_pass_and_writes_wait() {
+        assert!(!requires_approval("memory_search", &json!({}), &[]));
+        assert!(!requires_approval("routine_list", &json!({}), &[]));
+        assert!(requires_approval("memory_write", &json!({"content": "x"}), &[]));
+        assert!(requires_approval("memory_forget", &json!({"uuid": "a"}), &[]));
+        assert!(requires_approval("routine_delete", &json!({}), &[]));
+        assert!(requires_approval("run_workdir_command", &json!({}), &[]));
+    }
+
+    #[test]
+    fn mcp_classifies_remote_tool_names() {
+        let del = json!({"server": "ha", "tool": "delete_entity"});
+        let list = json!({"server_id": "zima", "tool_name": "list_containers"});
+        let exec = json!({"server": "zima", "tool": "system.exec"});
+        let unknown = json!({"server": "freefall", "tool": "widgetize"});
+        assert!(requires_approval("mcp_call_tool", &del, &[]));
+        assert!(!requires_approval("mcp_call_tool", &list, &[]));
+        assert!(requires_approval("mcp_call_tool", &exec, &[]));
+        assert!(requires_approval("mcp_call_tool", &unknown, &[]));
+        assert!(remote_is_write("turn_on"));
+        assert!(remote_is_read("get_state"));
+        assert!(!remote_is_read("get_or_delete"));
+    }
+
+    #[test]
+    fn user_override_wins() {
+        let policies = vec![ToolPolicy {
+            key: "ha:delete_entity".into(),
+            requires_approval: false,
+        }];
+        let args = json!({"server": "ha", "tool": "delete_entity"});
+        assert!(!requires_approval("mcp_call_tool", &args, &policies));
+        let forced = vec![ToolPolicy {
+            key: "local:memory_search".into(),
+            requires_approval: true,
+        }];
+        assert!(requires_approval("memory_search", &json!({}), &forced));
+        let blanket = vec![ToolPolicy {
+            key: "local:mcp_call_tool".into(),
+            requires_approval: false,
+        }];
+        assert!(!requires_approval(
+            "mcp_call_tool",
+            &json!({"server": "ha", "tool": "list_states"}),
+            &blanket
+        ));
+        let both = vec![
+            ToolPolicy {
+                key: "local:mcp_call_tool".into(),
+                requires_approval: false,
+            },
+            ToolPolicy {
+                key: "ha:delete_entity".into(),
+                requires_approval: true,
+            },
+        ];
+        assert!(requires_approval(
+            "mcp_call_tool",
+            &json!({"server": "ha", "tool": "delete_entity"}),
+            &both
+        ));
+    }
+
+    #[test]
+    fn approval_text_hides_argument_values() {
+        let args = json!({"server": "ha", "tool": "send_message", "token": "super-secret-value"});
+        let msg = approval_message("mcp_call_tool", &args);
+        assert!(msg.contains("send_message"));
+        assert!(msg.contains("Approuve"));
+        assert!(!msg.contains("super-secret-value"));
+    }
+}

@@ -151,6 +151,21 @@ class ApiClient(
         return call(req) { DevForgeJson.decodeFromString(serializer, it) }
     }
 
+    /** Appels longs (modèle, routine) : le délai court de l'API habituelle ne suffit pas. */
+    private suspend fun <T> streamSend(method: String, path: String, body: JsonObject, serializer: KSerializer<T>): T =
+        withContext(Dispatchers.IO) {
+            val req = Request.Builder().url(url(path))
+                .method(method, body.toString().toRequestBody(JSON))
+                .build()
+            streamHttp.newCall(req).execute().use { res ->
+                val text = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    throw ApiException(res.code, apiErrorMessage(text) ?: humanHttpError(res.code))
+                }
+                DevForgeJson.decodeFromString(serializer, text)
+            }
+        }
+
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
     suspend fun me(): Me = call(Request.Builder().url(url("/me")).get().build()) { text ->
@@ -437,6 +452,69 @@ class ApiClient(
 
     suspend fun cancelRun(runUuid: String): RunCancel =
         send("POST", "/agent/runs/${enc(runUuid)}/cancel", buildJsonObject { }, DataEnvelope.serializer(RunCancel.serializer())).data
+
+    suspend fun assistantHome(): AssistantHome =
+        get("/assistant", DataEnvelope.serializer(AssistantHome.serializer())).data
+
+    suspend fun assistantNewThread(): AssistantHome =
+        send("POST", "/assistant/threads", buildJsonObject { }, DataEnvelope.serializer(AssistantHome.serializer())).data
+
+    suspend fun assistantSend(threadId: String, content: String): AssistantHome =
+        streamSend(
+            "POST",
+            "/assistant/threads/${enc(threadId)}/messages",
+            buildJsonObject { put("content", content) },
+            DataEnvelope.serializer(AssistantHome.serializer()),
+        ).data
+
+    suspend fun assistantDecide(id: String, decision: String): AssistantHome =
+        streamSend(
+            "POST",
+            "/assistant/approvals/${enc(id)}",
+            buildJsonObject { put("decision", decision) },
+            DataEnvelope.serializer(AssistantHome.serializer()),
+        ).data
+
+    suspend fun assistantCreateRoutine(name: String, prompt: String, cron: String, timezone: String): AssistantWebhook =
+        send(
+            "POST",
+            "/assistant/routines",
+            buildJsonObject {
+                put("name", name)
+                put("prompt", prompt)
+                put("cron", cron)
+                put("timezone", timezone)
+            },
+            DataEnvelope.serializer(AssistantWebhook.serializer()),
+        ).data
+
+    suspend fun assistantUpdateRoutine(id: String, body: JsonObject): AssistantWebhook =
+        send("PATCH", "/assistant/routines/${enc(id)}", body, DataEnvelope.serializer(AssistantWebhook.serializer())).data
+
+    suspend fun assistantDeleteRoutine(id: String): OkOnly =
+        send("DELETE", "/assistant/routines/${enc(id)}", buildJsonObject { }, DataEnvelope.serializer(OkOnly.serializer())).data
+
+    suspend fun assistantTrigger(id: String): AssistantTrigger =
+        streamSend(
+            "POST",
+            "/assistant/routines/${enc(id)}/trigger",
+            buildJsonObject { },
+            DataEnvelope.serializer(AssistantTrigger.serializer()),
+        ).data
+
+    suspend fun assistantRuns(id: String): List<AssistantRun> =
+        get("/assistant/routines/${enc(id)}/runs", DataEnvelope.serializer(ListSerializer(AssistantRun.serializer()))).data
+
+    suspend fun assistantSetPolicy(key: String, requiresApproval: Boolean): List<AssistantPolicy> =
+        send(
+            "PUT",
+            "/assistant/policies",
+            buildJsonObject {
+                put("key", key)
+                put("requires_approval", requiresApproval)
+            },
+            DataEnvelope.serializer(ListSerializer(AssistantPolicy.serializer())),
+        ).data
 
     suspend fun conversations(): List<Conversation> =
         get("/mobile/conversations", DataEnvelope.serializer(Conversations.serializer())).data.conversations

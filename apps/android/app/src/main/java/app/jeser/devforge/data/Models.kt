@@ -747,3 +747,106 @@ data class WatchDetail(
     val data: PageWatch,
     val checks: List<WatchCheck> = emptyList(),
 )
+
+@Serializable
+data class AssistantThread(val id: String = "", val title: String = "Assistant")
+
+@Serializable
+data class AssistantToolResult(
+    val ok: Boolean = false,
+    val summary: String? = null,
+    @SerialName("needs_user_action") val needsUserAction: Boolean = false,
+    val kind: String? = null,
+    @SerialName("approval_id") val approvalId: String? = null,
+    @SerialName("message_fr") val messageFr: String? = null,
+    val tool: String? = null,
+)
+
+@Serializable
+data class AssistantToolCall(
+    val name: String = "",
+    val result: AssistantToolResult? = null,
+)
+
+@Serializable
+data class AssistantMessage(
+    val id: String = "",
+    val role: String = "",
+    val content: String = "",
+    @SerialName("tool_calls") val toolCalls: List<AssistantToolCall> = emptyList(),
+    @SerialName("created_at") val createdAt: String = "",
+)
+
+@Serializable
+data class AssistantRoutine(
+    val id: String = "",
+    val name: String = "",
+    val prompt: String = "",
+    val cron: String = "",
+    val timezone: String = "Europe/Paris",
+    val enabled: Boolean = true,
+    @SerialName("last_status") val lastStatus: String? = null,
+    @SerialName("last_summary") val lastSummary: String? = null,
+    @SerialName("next_run_at") val nextRunAt: String? = null,
+    @SerialName("webhook_configured") val webhookConfigured: Boolean = false,
+)
+
+@Serializable
+data class AssistantNotice(
+    val id: String = "",
+    val kind: String = "",
+    val title: String = "",
+    val body: String = "",
+    val read: Boolean = false,
+)
+
+@Serializable
+data class AssistantPolicy(
+    val key: String = "",
+    val tool: String = "",
+    @SerialName("requires_approval") val requiresApproval: Boolean = true,
+    val override: Boolean = false,
+)
+
+@Serializable
+data class AssistantHome(
+    val thread: AssistantThread = AssistantThread(),
+    val messages: List<AssistantMessage> = emptyList(),
+    val routines: List<AssistantRoutine> = emptyList(),
+    val notices: List<AssistantNotice> = emptyList(),
+    val unread: Int = 0,
+    val provider: String = "",
+    val policies: List<AssistantPolicy> = emptyList(),
+)
+
+@Serializable
+data class AssistantWebhook(
+    val id: String = "",
+    @SerialName("webhook_path") val webhookPath: String? = null,
+    @SerialName("webhook_url") val webhookUrl: String? = null,
+    val enabled: Boolean? = null,
+)
+
+@Serializable
+data class AssistantRun(
+    val id: String = "",
+    val status: String = "",
+    val summary: String = "",
+    val notified: Boolean = false,
+    val trigger: String = "",
+    @SerialName("started_at") val startedAt: String = "",
+)
+
+@Serializable
+data class AssistantTrigger(
+    val status: String = "",
+    val summary: String = "",
+    val runs: List<AssistantRun> = emptyList(),
+)
+
+/** Dernière carte d'accord encore ouverte. Les arguments ne sont pas dans la réponse. */
+fun pendingApproval(calls: List<AssistantToolCall>): AssistantToolCall? =
+    calls.lastOrNull { call ->
+        val result = call.result
+        result != null && result.needsUserAction && result.kind == "tool_approval" && !result.approvalId.isNullOrBlank()
+    }

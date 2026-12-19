@@ -359,6 +359,7 @@ export function McpPage() {
   const [tools, setTools] = useState<Array<{ name: string; description: string }>>([]);
   const [toolsError, setToolsError] = useState<string | null>(null);
   const [toolsLoading, setToolsLoading] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [toolsStatusMap, setToolsStatusMap] = useState<Record<string, boolean>>({});
 
   async function load() {
@@ -419,6 +420,23 @@ export function McpPage() {
       toast.push({ title: 'Delete KO', detail: String(err), tone: 'danger' });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function testConnection(id: string) {
+    setTesting(true);
+    try {
+      const r = await api.mcpTest(id);
+      const ok = Boolean(r.data?.ok);
+      toast.push({
+        title: ok ? 'Connexion établie' : 'Connexion refusée',
+        detail: r.data?.message || (ok ? 'Le serveur répond.' : 'Le serveur n’a pas répondu.'),
+        tone: ok ? 'ok' : 'danger',
+      });
+    } catch (err) {
+      toast.push({ title: 'Test impossible', detail: String(err), tone: 'danger' });
+    } finally {
+      setTesting(false);
     }
   }
 
@@ -833,6 +851,14 @@ export function McpPage() {
                 onClick={() => remove(manage.id)}
               >
                 Retirer
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={testing || !manage.url}
+                onClick={() => testConnection(manage.id)}
+              >
+                {testing ? 'Test…' : 'Tester la connexion'}
               </Button>
               <Button type="button" variant="secondary" onClick={() => setManage(null)}>
                 Fermer

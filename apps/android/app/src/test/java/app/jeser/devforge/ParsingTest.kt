@@ -10,7 +10,10 @@ import app.jeser.devforge.data.Inbox
 import app.jeser.devforge.data.Project
 import app.jeser.devforge.data.ProjectDetail
 import app.jeser.devforge.data.SpecFeature
+import app.jeser.devforge.data.AssistantToolCall
+import app.jeser.devforge.data.AssistantToolResult
 import app.jeser.devforge.data.apiErrorMessage
+import app.jeser.devforge.data.pendingApproval
 import kotlinx.serialization.builtins.ListSerializer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -95,6 +98,24 @@ class ParsingTest {
         assertEquals("nope", apiErrorMessage("""{"error":"nope"}"""))
         assertNull(apiErrorMessage("<html>"))
         assertNull(apiErrorMessage(null))
+    }
+
+    @Test fun assistant_approval_is_the_last_pending_card() {
+        val calls = listOf(
+            AssistantToolCall("memory_search", AssistantToolResult(ok = true, summary = "1")),
+            AssistantToolCall(
+                "memory_write",
+                AssistantToolResult(
+                    needsUserAction = true,
+                    kind = "tool_approval",
+                    approvalId = "acc-1",
+                    messageFr = "L'assistant veut enregistrer un souvenir.",
+                    tool = "memory_write",
+                ),
+            ),
+        )
+        assertEquals("acc-1", pendingApproval(calls)?.result?.approvalId)
+        assertNull(pendingApproval(listOf(AssistantToolCall("list_projects", AssistantToolResult(ok = true)))))
     }
 
     @Test fun status_mapping() {

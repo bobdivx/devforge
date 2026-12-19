@@ -3,6 +3,7 @@ export type NavItem = { href: string; label: string; key: string; beta?: boolean
 /** Navigation produit, visible pour chaque compte. */
 const USER_NAV: NavItem[] = [
   { href: '/app', label: 'Apps', key: 'home' },
+  { href: '/app/assistant', label: 'Assistant', key: 'assistant' },
   { href: '/app/mcp', label: 'MCP', key: 'mcp' },
   { href: '/app/tokens', label: 'Tokens', key: 'tokens' },
   { href: '/app/team', label: 'Compte', key: 'team' },
@@ -12,6 +13,7 @@ const USER_NAV: NavItem[] = [
 /** Infra et opérateur — `instance_admin` uniquement. */
 const ADMIN_NAV: NavItem[] = [
   { href: '/app', label: 'Apps', key: 'home' },
+  { href: '/app/assistant', label: 'Assistant', key: 'assistant' },
   { href: '/app/runners', label: 'Runners', key: 'runners' },
   { href: '/app/mcp', label: 'MCP', key: 'mcp' },
   { href: '/app/tokens', label: 'Tokens', key: 'tokens' },
@@ -37,14 +39,15 @@ export function globalNavForRole(role?: string | null): NavItem[] {
 
 /**
  * Barre du bas, sous le breakpoint desktop.
- * Apps · Agents · Paramètres pour tout le monde.
- * Le centre ouvre les agents lancés sur mobile ; tablette et desktop les ont dans le header.
+ * Apps · Assistant · Agents · Paramètres pour tout le monde.
+ * Agents ouvre les agents lancés sur mobile ; tablette et desktop les ont dans le header.
  * Le compte est une tuile du hub Paramètres. Runners, MCP, Tokens et Admin passent
  * par la sidebar (desktop) ou le menu avatar (mobile et tablette).
  */
 export function mobileBottomNav(_role?: string | null): NavItem[] {
   return [
     { href: '/app', label: 'Apps', key: 'home' },
+    { href: '/app/assistant', label: 'Assistant', key: 'assistant' },
     { href: '#agents', label: 'Agents', key: 'agents' },
     { href: '/app/settings', label: 'Paramètres', key: 'settings' },
   ];
@@ -52,7 +55,7 @@ export function mobileBottomNav(_role?: string | null): NavItem[] {
 
 /** Liens du menu avatar quand la sidebar est absente. Pas de Runners : trop rare sur mobile. */
 export function mobileAvatarNav(role?: string | null): NavItem[] {
-  const hidden = new Set(['home', 'team', 'settings', 'runners']);
+  const hidden = new Set(['home', 'assistant', 'team', 'settings', 'runners']);
   return globalNavForRole(role).filter((item) => !hidden.has(item.key));
 }
 
