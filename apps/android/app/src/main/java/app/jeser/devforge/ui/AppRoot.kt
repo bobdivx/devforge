@@ -344,6 +344,13 @@ private fun AssistantRoute(graph: AppGraph, onOpenMemory: () -> Unit, modifier: 
         onPolicy = vm::setPolicy,
         onOpenMemory = onOpenMemory,
         onRetry = vm::load,
+        onOpen = vm::openBot,
+        onPin = vm::pin,
+        onCreate = vm::openCreate,
+        onSettings = vm::openSettings,
+        onBack = vm::back,
+        onSubmitBot = vm::createBot,
+        onPrefs = vm::setPrefs,
         modifier = modifier,
     )
 }

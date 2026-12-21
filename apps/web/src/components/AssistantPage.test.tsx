@@ -1,9 +1,36 @@
 import { fireEvent, render, waitFor } from '@testing-library/preact';
 import { describe, expect, it, vi } from 'vitest';
-import type { AssistantHome } from '../lib/assistant';
+import type { AssistantHome, AssistantLobby } from '../lib/assistant';
+
+const lobby: AssistantLobby = {
+  account: { name: 'Ada Lovelace', email: 'a@b.c' },
+  featured: {
+    id: 'bot-1',
+    name: 'Brise',
+    shape: 'pebble',
+    color: 'teal',
+    pinned: true,
+    unread: false,
+    preview: '',
+    updated_at: '2026-12-21T19:00:00Z',
+  },
+  bots: [
+    {
+      id: 'bot-2',
+      name: 'Recettes',
+      shape: 'heart',
+      color: 'green',
+      pinned: false,
+      unread: true,
+      preview: 'Sous vide',
+      updated_at: '2026-12-21T17:33:00Z',
+    },
+  ],
+};
 
 const home: AssistantHome = {
-  thread: { id: 'th-1', title: 'Bonjour' },
+  thread: { id: 'th-1', title: 'Bonjour', bot_id: 'bot-1' },
+  bot: lobby.featured,
   messages: [
     {
       id: 'm1',
@@ -28,7 +55,6 @@ const home: AssistantHome = {
   routines: [],
   notices: [],
   unread: 1,
-  provider: 'ollama',
   policies: [
     { key: 'local:memory_write', tool: 'memory_write', requires_approval: true, override: false },
   ],
@@ -46,6 +72,9 @@ const { api } = vi.hoisted(() => ({
       cluster: { role: 'leader' },
     })),
     assistantHome: vi.fn(),
+    assistantOpenBot: vi.fn(),
+    assistantCreateBot: vi.fn(),
+    assistantPinBot: vi.fn(),
     assistantReadNotices: vi.fn(async () => ({ data: { ok: true } })),
     assistantDecide: vi.fn(),
     assistantSend: vi.fn(),
@@ -64,8 +93,9 @@ vi.mock('../lib/api', () => ({ api }));
 import { AssistantPage } from './AssistantPage';
 
 describe('AssistantPage', () => {
-  it('affiche la carte d’accord en français et n’exécute rien avant Approuver', async () => {
-    api.assistantHome.mockResolvedValue({ data: home });
+  it('ouvre un bot puis la carte d’accord, sans exécuter avant Approuver', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    api.assistantOpenBot.mockResolvedValue({ data: home });
     api.assistantDecide.mockResolvedValue({
       data: {
         ...home,
@@ -76,12 +106,44 @@ describe('AssistantPage', () => {
       },
     });
     const view = render(<AssistantPage />);
-    expect(await view.findByText('Ton accord est nécessaire')).toBeTruthy();
-    expect(view.getAllByText("L'assistant veut enregistrer un souvenir.").length).toBeGreaterThan(0);
+    expect(await view.findByRole('button', { name: 'Brise' })).toBeTruthy();
+    expect(view.getByPlaceholderText('Rechercher')).toBeTruthy();
+    expect(view.getByLabelText('Non lu')).toBeTruthy();
     expect(view.getAllByRole('link', { name: 'Assistant' }).length).toBeGreaterThan(0);
+    fireEvent.click(view.getByRole('button', { name: 'Brise' }));
+    expect(await view.findByText('Ton accord est nécessaire')).toBeTruthy();
     expect(api.assistantDecide).not.toHaveBeenCalled();
     fireEvent.click(view.getByRole('button', { name: 'Approuver' }));
     await waitFor(() => expect(api.assistantDecide).toHaveBeenCalledWith('acc-1', 'approve'));
     expect(await view.findByText('C’est noté.')).toBeTruthy();
+  });
+
+  it('crée un bot depuis un seul écran, sans choix de modèle', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    api.assistantCreateBot.mockResolvedValue({ data: lobby });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Créer un bot' }));
+    expect(view.getByText('Créer un nouveau Bot')).toBeTruthy();
+    expect(view.getByPlaceholderText('Nommez votre Bot')).toBeTruthy();
+    expect(view.queryByText(/modèle/i)).toBeNull();
+    fireEvent.input(view.getByLabelText('Nommez votre Bot'), { target: { value: 'Nova' } });
+    fireEvent.click(view.getByRole('button', { name: 'heart' }));
+    fireEvent.click(view.getByRole('button', { name: 'Créer' }));
+    await waitFor(() =>
+      expect(api.assistantCreateBot).toHaveBeenCalledWith({ name: 'Nova', shape: 'heart', color: 'teal' }),
+    );
+  });
+
+  it('ouvre les réglages en cartes courtes', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Compte' }));
+    expect(view.getByText('Notifications')).toBeTruthy();
+    expect(view.getByText('Apparence')).toBeTruthy();
+    expect(view.getByText('Langue')).toBeTruthy();
+    expect(view.getByText('Haptique')).toBeTruthy();
+    expect(view.getAllByText('Système').length).toBeGreaterThan(0);
+    fireEvent.click(view.getByRole('button', { name: 'Apparence' }));
+    expect(view.getByText('Sombre')).toBeTruthy();
   });
 });

@@ -1,37 +1,32 @@
 package app.jeser.devforge.ui.assistant
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,10 +44,12 @@ import androidx.lifecycle.viewModelScope
 import app.jeser.devforge.AppGraph
 import app.jeser.devforge.data.ApiException
 import app.jeser.devforge.data.AssistantHome
+import app.jeser.devforge.data.AssistantLobby
 import app.jeser.devforge.data.AssistantMessage
 import app.jeser.devforge.data.AssistantPolicy
 import app.jeser.devforge.data.AssistantRoutine
 import app.jeser.devforge.data.AssistantRun
+import app.jeser.devforge.data.DevForgeJson
 import app.jeser.devforge.data.pendingApproval
 import app.jeser.devforge.ui.components.Persona
 import app.jeser.devforge.ui.components.PersonaMessage
@@ -70,10 +67,13 @@ import kotlinx.serialization.json.put
 enum class AssistantSection { Chat, Routines, Policies }
 
 data class AssistantUiState(
+    val pane: AssistantPane = AssistantPane.Lobby,
     val loading: Boolean = true,
     val busy: Boolean = false,
     val error: String? = null,
+    val lobby: AssistantLobby? = null,
     val home: AssistantHome? = null,
+    val prefs: AssistantPrefs = AssistantPrefs(),
     val webhookOnce: String? = null,
     val runs: List<AssistantRun> = emptyList(),
     val runsFor: String? = null,
@@ -81,26 +81,92 @@ data class AssistantUiState(
 )
 
 class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
-    private val _state = MutableStateFlow(AssistantUiState())
+    private val cache = graph.appContext.getSharedPreferences("assistant_lobby", Context.MODE_PRIVATE)
+    private val prefsStore = AssistantPrefsStore(graph.appContext)
+    private val cachedLobby = cache.getString("json", null)?.let {
+        runCatching { DevForgeJson.decodeFromString(AssistantLobby.serializer(), it) }.getOrNull()
+    }
+    private val _state = MutableStateFlow(
+        AssistantUiState(
+            loading = cachedLobby == null,
+            lobby = cachedLobby,
+            prefs = prefsStore.load(),
+        ),
+    )
     val state: StateFlow<AssistantUiState> = _state
 
     fun load() {
         viewModelScope.launch {
-            _state.update { it.copy(loading = it.home == null, error = null) }
+            _state.update { it.copy(loading = it.lobby == null, error = null) }
             runCatching { graph.api.assistantHome() }
-                .onSuccess { home -> _state.update { it.copy(loading = false, home = home) } }
-                .onFailure { e -> _state.update { it.copy(loading = false, error = assistantErrorMessage(e)) } }
+                .onSuccess { lobby ->
+                    cache.edit().putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
+                    _state.update { it.copy(loading = false, lobby = lobby, error = null) }
+                }
+                .onFailure { e ->
+                    _state.update { cur ->
+                        if (cur.lobby == null) cur.copy(loading = false, error = assistantErrorMessage(e))
+                        else cur.copy(loading = false)
+                    }
+                }
         }
+    }
+
+    fun openBot(id: String) {
+        viewModelScope.launch {
+            _state.update { cur ->
+                cur.copy(
+                    pane = AssistantPane.Chat,
+                    busy = true,
+                    home = cur.home?.takeIf { it.bot?.id == id },
+                    notice = null,
+                )
+            }
+            runCatching { graph.api.assistantOpenBot(id) }
+                .onSuccess { home -> _state.update { it.copy(busy = false, home = home, error = null) } }
+                .onFailure { e -> _state.update { it.copy(busy = false, pane = AssistantPane.Lobby, notice = assistantErrorMessage(e)) } }
+            load()
+        }
+    }
+
+    fun openCreate() { _state.update { it.copy(pane = AssistantPane.Create) } }
+    fun openSettings() { _state.update { it.copy(pane = AssistantPane.Settings, prefs = prefsStore.load()) } }
+    fun back() { _state.update { it.copy(pane = AssistantPane.Lobby) } }
+
+    fun createBot(name: String, shape: String, color: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true, notice = null) }
+            runCatching { graph.api.assistantCreateBot(name, shape, color) }
+                .onSuccess { lobby ->
+                    cache.edit().putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
+                    _state.update { it.copy(busy = false, lobby = lobby, pane = AssistantPane.Lobby) }
+                }
+                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Création impossible.")) } }
+        }
+    }
+
+    fun pin(id: String) {
+        viewModelScope.launch {
+            runCatching { graph.api.assistantPinBot(id) }
+                .onSuccess { lobby ->
+                    cache.edit().putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
+                    _state.update { it.copy(lobby = lobby) }
+                }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e)) } }
+        }
+    }
+
+    fun setPrefs(next: AssistantPrefs) {
+        prefsStore.save(next)
+        _state.update { it.copy(prefs = next) }
     }
 
     fun send(text: String) {
         viewModelScope.launch {
+            val thread = _state.value.home?.thread?.id ?: return@launch
             _state.update { it.copy(busy = true, notice = null) }
-            val thread = _state.value.home?.thread?.id
-            runCatching {
-                val id = thread ?: graph.api.assistantHome().thread.id
-                graph.api.assistantSend(id, text)
-            }.onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
+            runCatching { graph.api.assistantSend(thread, text) }
+                .onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
                 .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Message non envoyé.")) } }
         }
     }
@@ -117,7 +183,8 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     fun newThread() {
         viewModelScope.launch {
             _state.update { it.copy(busy = true, notice = null) }
-            runCatching { graph.api.assistantNewThread() }
+            val botId = _state.value.home?.bot?.id.orEmpty()
+            runCatching { graph.api.assistantNewThread(botId) }
                 .onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
                 .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Nouvelle discussion impossible.")) } }
         }
@@ -127,7 +194,8 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         viewModelScope.launch {
             _state.update { it.copy(busy = true, notice = null) }
             val result = runCatching {
-                if (id == null) graph.api.assistantCreateRoutine(name, prompt, cron, zone)
+                val botId = _state.value.home?.bot?.id.orEmpty()
+                if (id == null) graph.api.assistantCreateRoutine(name, prompt, cron, zone, botId)
                 else graph.api.assistantUpdateRoutine(id, routineBody(name, prompt, cron, zone))
             }
             result.onSuccess { hook ->
@@ -204,9 +272,13 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     fun noticeShown() { _state.update { it.copy(notice = null) } }
 
     private suspend fun refresh() {
-        runCatching { graph.api.assistantHome() }
-            .onSuccess { home -> _state.update { it.copy(busy = false, home = home, loading = false) } }
-            .onFailure { _state.update { it.copy(busy = false) } }
+        val botId = _state.value.home?.bot?.id
+        val refresh = if (botId.isNullOrBlank()) null else runCatching { graph.api.assistantOpenBot(botId) }.getOrNull()
+        if (refresh != null) {
+            _state.update { it.copy(busy = false, home = refresh, loading = false) }
+        } else {
+            _state.update { it.copy(busy = false) }
+        }
     }
 
     private fun routineBody(name: String, prompt: String, cron: String, zone: String, rotate: Boolean = false) =
@@ -237,7 +309,6 @@ internal fun assistantErrorMessage(error: Throwable, fallback: String = "Assista
     return raw.ifBlank { fallback }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AssistantScreen(
     state: AssistantUiState,
@@ -253,69 +324,114 @@ fun AssistantScreen(
     onPolicy: (String, Boolean) -> Unit,
     onOpenMemory: () -> Unit,
     onRetry: () -> Unit,
+    onOpen: (String) -> Unit,
+    onPin: (String) -> Unit,
+    onCreate: () -> Unit,
+    onSettings: () -> Unit,
+    onBack: () -> Unit,
+    onSubmitBot: (String, String, String) -> Unit,
+    onPrefs: (AssistantPrefs) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var section by rememberSaveable { mutableStateOf(AssistantSection.Chat) }
-    // Même coque que Braise et Réglages : la TopAppBar réserve la barre d'état.
-    // Le contenu ne réserve pas la barre du bas une deuxième fois quand la navigation
-    // l'a déjà consommée (téléphone) ; sur tablette, l'inset bas reste appliqué.
-    Scaffold(
-        modifier = modifier,
-        containerColor = DfColors.Bg,
-        topBar = {
-            TopAppBar(
-                title = { Text("Assistant") },
-                actions = {
-                    TextButton(onClick = onNewThread, enabled = !state.busy) { Text("Nouveau") }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = DfColors.Bg),
+    AssistantShell(state.prefs.appearance, state.pane, modifier) { pane ->
+        when (pane) {
+            AssistantPane.Lobby -> {
+                if (state.loading && state.lobby == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = DfColors.Accent)
+                    }
+                } else if (state.error != null && state.lobby == null) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        PersonaMessage(
+                            Persona.Phare,
+                            "Injoignable",
+                            state.error.orEmpty(),
+                            action = "Réessayer",
+                            onAction = onRetry,
+                        )
+                    }
+                } else {
+                    Column(Modifier.fillMaxSize()) {
+                        state.notice?.let { Text(it, color = DfColors.Warn, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
+                        AssistantLobbyView(
+                            lobby = state.lobby,
+                            haptic = state.prefs.haptic,
+                            onOpen = onOpen,
+                            onPin = onPin,
+                            onCreate = onCreate,
+                            onSettings = onSettings,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+            AssistantPane.Create -> AssistantCreateView(
+                busy = state.busy,
+                haptic = state.prefs.haptic,
+                onClose = onBack,
+                onCreate = onSubmitBot,
             )
-        },
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-    ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp)
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))
-                .testTag("assistant-screen"),
-        ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-                FilterChip(selected = section == AssistantSection.Chat, onClick = { section = AssistantSection.Chat }, label = { Text("Discussion") })
-                FilterChip(selected = section == AssistantSection.Routines, onClick = { section = AssistantSection.Routines }, label = { Text("Routines") })
-                FilterChip(selected = section == AssistantSection.Policies, onClick = { section = AssistantSection.Policies }, label = { Text("Accords") })
+            AssistantPane.Settings -> AssistantSettingsView(
+                name = state.lobby?.account?.name.orEmpty(),
+                email = state.lobby?.account?.email.orEmpty(),
+                prefs = state.prefs,
+                onClose = onBack,
+                onChange = onPrefs,
+            )
+            AssistantPane.Chat -> ChatShell(
+                state, onSend, onDecide, onNewThread, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, onPolicy, onOpenMemory, onBack,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatShell(
+    state: AssistantUiState,
+    onSend: (String) -> Unit,
+    onDecide: (String, Boolean) -> Unit,
+    onNewThread: () -> Unit,
+    onSaveRoutine: (String?, String, String, String, String) -> Unit,
+    onEnabled: (AssistantRoutine, Boolean) -> Unit,
+    onTrigger: (String) -> Unit,
+    onRotate: (AssistantRoutine) -> Unit,
+    onDelete: (String) -> Unit,
+    onRuns: (String) -> Unit,
+    onPolicy: (String, Boolean) -> Unit,
+    onOpenMemory: () -> Unit,
+    onBack: () -> Unit,
+) {
+    var section by rememberSaveable { mutableStateOf(AssistantSection.Chat) }
+    val palette = LocalAssistantPalette.current
+    val bot = state.home?.bot
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Retour", tint = palette.ink)
             }
-            state.notice?.let { msg ->
-                Text(msg, color = DfColors.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
+            if (bot != null) BotGlyph(bot.shape, bot.color, 32.dp)
+            Text(bot?.name ?: "Discussion", color = palette.ink, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
+            TextButton(onClick = onNewThread, enabled = !state.busy) { Text("Nouveau") }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+            FilterChip(selected = section == AssistantSection.Chat, onClick = { section = AssistantSection.Chat }, label = { Text("Discussion") })
+            FilterChip(selected = section == AssistantSection.Routines, onClick = { section = AssistantSection.Routines }, label = { Text("Routines") })
+            FilterChip(selected = section == AssistantSection.Policies, onClick = { section = AssistantSection.Policies }, label = { Text("Accords") })
+        }
+        state.notice?.let { Text(it, color = DfColors.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp)) }
+        state.webhookOnce?.let { link ->
+            Text(link, color = DfColors.Warn, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
+        }
+        when {
+            state.home == null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = DfColors.Accent)
             }
-            state.webhookOnce?.let { link ->
-                Text(
-                    "Lien affiché une seule fois. Conserve-le, il n’est pas stocké en clair.\n$link",
-                    color = DfColors.Warn,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-            }
-            when {
-                state.loading && state.home == null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = DfColors.Accent)
-                }
-                state.error != null && state.home == null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    PersonaMessage(
-                        Persona.Phare,
-                        "Assistant injoignable",
-                        state.error.orEmpty(),
-                        action = "Réessayer",
-                        onAction = onRetry,
-                    )
-                }
-                section == AssistantSection.Chat -> ChatPane(state, onSend, onDecide, Modifier.weight(1f))
-                section == AssistantSection.Routines -> RoutinesPane(
-                    state, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, Modifier.weight(1f),
-                )
-                else -> PoliciesPane(state.home?.policies.orEmpty(), state.busy, onPolicy, onOpenMemory, Modifier.weight(1f))
-            }
+            section == AssistantSection.Chat -> ChatPane(state, onSend, onDecide, Modifier.weight(1f))
+            section == AssistantSection.Routines -> RoutinesPane(
+                state, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, Modifier.weight(1f),
+            )
+            else -> PoliciesPane(state.home.policies, state.busy, onPolicy, onOpenMemory, Modifier.weight(1f))
         }
     }
 }
@@ -338,7 +454,7 @@ private fun ChatPane(
             if (messages.isEmpty()) {
                 item {
                     Text(
-                        "Aucun message. Ollama se règle dans Paramètres → Agents / LLM (adresse locale, sans clé). Les serveurs MCP se branchent puis se testent depuis le site.",
+                        "Aucun message.",
                         color = DfColors.InkMuted,
                         fontSize = 14.sp,
                     )
@@ -367,7 +483,7 @@ private fun ChatPane(
                 value = draft,
                 onValueChange = { draft = it },
                 modifier = Modifier.weight(1f),
-                placeholder = { Text("Écris à l’assistant") },
+                placeholder = { Text("Message") },
                 enabled = !state.busy,
                 singleLine = true,
             )
@@ -508,13 +624,8 @@ private fun PoliciesPane(
     var key by rememberSaveable { mutableStateOf("") }
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
-            Text(
-                "Les lectures passent. Écritures, suppressions, commandes et envois attendent Approuver ou Refuser.",
-                color = DfColors.InkMuted,
-                fontSize = 13.sp,
-            )
+            TextButton(onClick = onOpenMemory) { Text("Mémoire") }
         }
-        item { TextButton(onClick = onOpenMemory) { Text("Ouvrir la mémoire") } }
         items(policies, key = { it.key }) { policy ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -526,7 +637,7 @@ private fun PoliciesPane(
         }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(key, { key = it }, label = { Text("serveur:outil") }, modifier = Modifier.weight(1f), singleLine = true)
+                OutlinedTextField(key, { key = it }, label = { Text("Clé") }, modifier = Modifier.weight(1f), singleLine = true)
                 TextButton(
                     onClick = {
                         if (key.contains(':')) {

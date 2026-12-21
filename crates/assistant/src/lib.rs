@@ -13,7 +13,7 @@ pub use engine::{
     friendly_llm_error, inject_memory, system_prompt, Engine, LoopOutcome, PendingCall, ToolHost,
     ToolTrace,
 };
-pub use memory_tools::{builtin_definitions, dispatch_memory, BuiltinTool};
+pub use memory_tools::{builtin_definitions, dispatch_memory, dispatch_memory_scoped, BuiltinTool};
 pub use notify::{alert_reason, AlertKind};
 pub use policy::{approval_message, policy_key, requires_approval, ToolPolicy};
 pub use routine::{

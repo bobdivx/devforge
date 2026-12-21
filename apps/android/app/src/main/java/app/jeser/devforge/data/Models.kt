@@ -749,7 +749,33 @@ data class WatchDetail(
 )
 
 @Serializable
-data class AssistantThread(val id: String = "", val title: String = "Assistant")
+data class AssistantAccount(val name: String = "", val email: String = "")
+
+@Serializable
+data class AssistantBot(
+    val id: String = "",
+    val name: String = "",
+    val shape: String = "pebble",
+    val color: String = "teal",
+    val pinned: Boolean = false,
+    val unread: Boolean = false,
+    val preview: String = "",
+    @SerialName("updated_at") val updatedAt: String = "",
+)
+
+@Serializable
+data class AssistantLobby(
+    val account: AssistantAccount = AssistantAccount(),
+    val featured: AssistantBot? = null,
+    val bots: List<AssistantBot> = emptyList(),
+)
+
+@Serializable
+data class AssistantThread(
+    val id: String = "",
+    val title: String = "Assistant",
+    @SerialName("bot_id") val botId: String = "",
+)
 
 @Serializable
 data class AssistantToolResult(
@@ -811,6 +837,7 @@ data class AssistantPolicy(
 @Serializable
 data class AssistantHome(
     val thread: AssistantThread = AssistantThread(),
+    val bot: AssistantBot? = null,
     val messages: List<AssistantMessage> = emptyList(),
     val routines: List<AssistantRoutine> = emptyList(),
     val notices: List<AssistantNotice> = emptyList(),
