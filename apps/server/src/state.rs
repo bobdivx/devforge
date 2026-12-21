@@ -909,6 +909,32 @@ impl AppState {
         resolve_llm_provider(&self.pool, user_uuid, None).await
     }
 
+    /// Libellé du modèle pour un écran qui s'ouvre (accueil de l'assistant).
+    /// Lit le dernier état en base, sans sonde réseau : `resolve_llm_provider` re-ping
+    /// les fournisseurs dont la sonde a plus de 10 minutes, et la sonde Ollama attend
+    /// jusqu'à 90 s. Le client Android coupe la lecture à 45 s et affiche « timeout »,
+    /// alors que `/health` répond tout de suite. L'appel réel (message, accord, routine)
+    /// passe toujours par `llm_for_user`, qui sonde au moment d'utiliser le modèle.
+    pub async fn llm_mode_cached(&self, user_uuid: &str) -> String {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            r#"SELECT name, healthy
+               FROM llm_providers
+               WHERE enabled = 1 AND user_uuid = $1
+               ORDER BY priority ASC, name ASC"#,
+        )
+        .bind(user_uuid)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        let names: Vec<String> = rows
+            .into_iter()
+            .filter(|(_, healthy)| *healthy != 0)
+            .map(|(name, _)| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        llm_label_from_rows(&names)
+    }
+
     /// Worker de spec. Ne passe pas par la chaîne des agents : celle-ci ne garde que les
     /// providers dont la sonde est OK, met « Ollama NAS » en tête (préférence Agents),
     /// et s'arrête sur la première réponse non vide. Ollama NAS a donc répondu seul
@@ -962,6 +988,15 @@ fn normalize_chat_base(provider: &str, base_url: &str) -> String {
 /// Une sonde récente reste valable : le chat ne re-ping pas Gemini puis Demeter puis Ollama
 /// avant d'ouvrir la réponse (Cloudflare coupe à 100 s sans octet).
 const LLM_PROBE_FRESH_SECS: i64 = 600;
+
+/// Même forme que le mode renvoyé par `resolve_llm_provider` : un nom, `chain:a>b`, ou `stub`.
+fn llm_label_from_rows(names: &[String]) -> String {
+    match names.len() {
+        0 => "stub".into(),
+        1 => names[0].clone(),
+        _ => format!("chain:{}", names.join(">")),
+    }
+}
 
 fn llm_probe_is_fresh(last_probe_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     let Ok(ts) = chrono::DateTime::parse_from_rfc3339(last_probe_at.trim()) else {
@@ -1322,6 +1357,16 @@ mod tests {
         assert_eq!(rows, vec!["xai", "ollama", "gemini"]);
         prefer_first(&mut rows, |r| *r == "absent");
         assert_eq!(rows, vec!["xai", "ollama", "gemini"]);
+    }
+
+    #[test]
+    fn cached_label_uses_known_names_without_a_probe() {
+        assert_eq!(llm_label_from_rows(&[]), "stub");
+        assert_eq!(llm_label_from_rows(&["Ollama NAS".into()]), "Ollama NAS");
+        assert_eq!(
+            llm_label_from_rows(&["Ollama NAS".into(), "Gemini".into()]),
+            "chain:Ollama NAS>Gemini"
+        );
     }
 
     #[test]

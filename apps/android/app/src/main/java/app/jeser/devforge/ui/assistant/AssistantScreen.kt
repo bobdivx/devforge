@@ -1,13 +1,20 @@
 package app.jeser.devforge.ui.assistant
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -18,10 +25,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -37,14 +47,20 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.jeser.devforge.AppGraph
+import app.jeser.devforge.data.ApiException
 import app.jeser.devforge.data.AssistantHome
 import app.jeser.devforge.data.AssistantMessage
 import app.jeser.devforge.data.AssistantPolicy
 import app.jeser.devforge.data.AssistantRoutine
 import app.jeser.devforge.data.AssistantRun
 import app.jeser.devforge.data.pendingApproval
+import app.jeser.devforge.ui.components.Persona
+import app.jeser.devforge.ui.components.PersonaMessage
 import app.jeser.devforge.ui.theme.DfColors
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -73,7 +89,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
             _state.update { it.copy(loading = it.home == null, error = null) }
             runCatching { graph.api.assistantHome() }
                 .onSuccess { home -> _state.update { it.copy(loading = false, home = home) } }
-                .onFailure { e -> _state.update { it.copy(loading = false, error = e.message ?: "Assistant indisponible") } }
+                .onFailure { e -> _state.update { it.copy(loading = false, error = assistantErrorMessage(e)) } }
         }
     }
 
@@ -85,7 +101,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
                 val id = thread ?: graph.api.assistantHome().thread.id
                 graph.api.assistantSend(id, text)
             }.onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
-                .onFailure { e -> _state.update { it.copy(busy = false, notice = e.message ?: "Message non envoyé") } }
+                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Message non envoyé.")) } }
         }
     }
 
@@ -94,7 +110,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
             _state.update { it.copy(busy = true, notice = null) }
             runCatching { graph.api.assistantDecide(id, if (approve) "approve" else "deny") }
                 .onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
-                .onFailure { e -> _state.update { it.copy(busy = false, notice = e.message ?: "Accord impossible") } }
+                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Accord impossible.")) } }
         }
     }
 
@@ -103,7 +119,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
             _state.update { it.copy(busy = true, notice = null) }
             runCatching { graph.api.assistantNewThread() }
                 .onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
-                .onFailure { e -> _state.update { it.copy(busy = false, notice = e.message ?: "Nouvelle discussion impossible") } }
+                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Nouvelle discussion impossible.")) } }
         }
     }
 
@@ -118,7 +134,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
                 val once = hook.webhookUrl ?: hook.webhookPath
                 _state.update { it.copy(webhookOnce = once ?: it.webhookOnce) }
                 refresh()
-            }.onFailure { e -> _state.update { it.copy(busy = false, notice = e.message ?: "Routine refusée") } }
+            }.onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Routine refusée.")) } }
         }
     }
 
@@ -126,7 +142,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         viewModelScope.launch {
             _state.update { it.copy(busy = true) }
             runCatching { graph.api.assistantUpdateRoutine(routine.id, buildJsonObject { put("enabled", enabled) }) }
-                .onFailure { e -> _state.update { it.copy(notice = e.message ?: "Changement impossible") } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Changement impossible.")) } }
             refresh()
         }
     }
@@ -136,7 +152,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
             _state.update { it.copy(busy = true, notice = null) }
             runCatching { graph.api.assistantTrigger(id) }
                 .onSuccess { end -> _state.update { it.copy(notice = end.summary.ifBlank { end.status }) } }
-                .onFailure { e -> _state.update { it.copy(notice = e.message ?: "Lancement impossible") } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Lancement impossible.")) } }
             refresh()
         }
     }
@@ -151,7 +167,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
                 )
             }.onSuccess { hook ->
                 _state.update { it.copy(webhookOnce = hook.webhookUrl ?: hook.webhookPath) }
-            }.onFailure { e -> _state.update { it.copy(notice = e.message ?: "Rotation impossible") } }
+            }.onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Rotation impossible.")) } }
             refresh()
         }
     }
@@ -160,7 +176,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         viewModelScope.launch {
             _state.update { it.copy(busy = true) }
             runCatching { graph.api.assistantDeleteRoutine(id) }
-                .onFailure { e -> _state.update { it.copy(notice = e.message ?: "Suppression impossible") } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Suppression impossible.")) } }
             refresh()
         }
     }
@@ -169,7 +185,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         viewModelScope.launch {
             runCatching { graph.api.assistantRuns(id) }
                 .onSuccess { runs -> _state.update { it.copy(runs = runs, runsFor = id) } }
-                .onFailure { e -> _state.update { it.copy(notice = e.message ?: "Historique indisponible") } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Historique indisponible.")) } }
         }
     }
 
@@ -180,7 +196,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
                 .onSuccess { policies ->
                     _state.update { cur -> cur.copy(home = cur.home?.copy(policies = policies)) }
                 }
-                .onFailure { e -> _state.update { it.copy(notice = e.message ?: "Accord non enregistré") } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Accord non enregistré.")) } }
             _state.update { it.copy(busy = false) }
         }
     }
@@ -203,6 +219,24 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         }
 }
 
+/**
+ * Message affiché quand l'assistant ne charge pas. OkHttp rend un délai dépassé
+ * par le mot brut « timeout » ; on le remplace par une phrase actionnable.
+ */
+internal fun assistantErrorMessage(error: Throwable, fallback: String = "Assistant indisponible."): String {
+    val raw = error.message?.trim().orEmpty()
+    val lower = raw.lowercase()
+    val timedOut = error is SocketTimeoutException || lower == "timeout" || lower.contains("timed out")
+    if (timedOut) return "Le serveur met trop de temps à répondre."
+    val dns = error is UnknownHostException ||
+        lower.contains("unable to resolve host") ||
+        lower.contains("no address associated")
+    if (dns) return "Impossible de joindre l'instance."
+    if (error is ApiException) return raw.ifBlank { fallback }
+    if (error is IOException) return "Pas de connexion à l'instance."
+    return raw.ifBlank { fallback }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AssistantScreen(
@@ -218,38 +252,70 @@ fun AssistantScreen(
     onRuns: (String) -> Unit,
     onPolicy: (String, Boolean) -> Unit,
     onOpenMemory: () -> Unit,
+    onRetry: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var section by rememberSaveable { mutableStateOf(AssistantSection.Chat) }
-    Column(modifier.fillMaxSize().padding(horizontal = 16.dp).testTag("assistant-screen")) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Assistant", color = DfColors.Ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-            TextButton(onClick = onNewThread, enabled = !state.busy) { Text("Nouveau") }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-            FilterChip(selected = section == AssistantSection.Chat, onClick = { section = AssistantSection.Chat }, label = { Text("Discussion") })
-            FilterChip(selected = section == AssistantSection.Routines, onClick = { section = AssistantSection.Routines }, label = { Text("Routines") })
-            FilterChip(selected = section == AssistantSection.Policies, onClick = { section = AssistantSection.Policies }, label = { Text("Accords") })
-        }
-        state.notice?.let { msg ->
-            Text(msg, color = DfColors.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
-        }
-        state.webhookOnce?.let { link ->
-            Text(
-                "Lien affiché une seule fois. Conserve-le, il n’est pas stocké en clair.\n$link",
-                color = DfColors.Warn,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(bottom = 8.dp),
+    // Même coque que Braise et Réglages : la TopAppBar réserve la barre d'état.
+    // Le contenu ne réserve pas la barre du bas une deuxième fois quand la navigation
+    // l'a déjà consommée (téléphone) ; sur tablette, l'inset bas reste appliqué.
+    Scaffold(
+        modifier = modifier,
+        containerColor = DfColors.Bg,
+        topBar = {
+            TopAppBar(
+                title = { Text("Assistant") },
+                actions = {
+                    TextButton(onClick = onNewThread, enabled = !state.busy) { Text("Nouveau") }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = DfColors.Bg),
             )
-        }
-        when {
-            state.loading && state.home == null -> CircularProgressIndicator(color = DfColors.Accent, modifier = Modifier.padding(24.dp))
-            state.error != null && state.home == null -> Text(state.error, color = DfColors.Danger)
-            section == AssistantSection.Chat -> ChatPane(state, onSend, onDecide, Modifier.weight(1f))
-            section == AssistantSection.Routines -> RoutinesPane(
-                state, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, Modifier.weight(1f),
-            )
-            else -> PoliciesPane(state.home?.policies.orEmpty(), state.busy, onPolicy, onOpenMemory, Modifier.weight(1f))
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp)
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)))
+                .testTag("assistant-screen"),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                FilterChip(selected = section == AssistantSection.Chat, onClick = { section = AssistantSection.Chat }, label = { Text("Discussion") })
+                FilterChip(selected = section == AssistantSection.Routines, onClick = { section = AssistantSection.Routines }, label = { Text("Routines") })
+                FilterChip(selected = section == AssistantSection.Policies, onClick = { section = AssistantSection.Policies }, label = { Text("Accords") })
+            }
+            state.notice?.let { msg ->
+                Text(msg, color = DfColors.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            state.webhookOnce?.let { link ->
+                Text(
+                    "Lien affiché une seule fois. Conserve-le, il n’est pas stocké en clair.\n$link",
+                    color = DfColors.Warn,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+            }
+            when {
+                state.loading && state.home == null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = DfColors.Accent)
+                }
+                state.error != null && state.home == null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    PersonaMessage(
+                        Persona.Phare,
+                        "Assistant injoignable",
+                        state.error.orEmpty(),
+                        action = "Réessayer",
+                        onAction = onRetry,
+                    )
+                }
+                section == AssistantSection.Chat -> ChatPane(state, onSend, onDecide, Modifier.weight(1f))
+                section == AssistantSection.Routines -> RoutinesPane(
+                    state, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, Modifier.weight(1f),
+                )
+                else -> PoliciesPane(state.home?.policies.orEmpty(), state.busy, onPolicy, onOpenMemory, Modifier.weight(1f))
+            }
         }
     }
 }
@@ -296,7 +362,7 @@ private fun ChatPane(
             }
             if (state.busy) item { Text("L’assistant réfléchit…", color = DfColors.InkFaint, fontSize = 12.sp) }
         }
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.imePadding()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = draft,
                 onValueChange = { draft = it },

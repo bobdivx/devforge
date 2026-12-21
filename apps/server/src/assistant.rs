@@ -1374,14 +1374,16 @@ async fn home(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<
         Some(t) => t,
         None => insert_thread(&state, &idn).await?,
     };
-    let (_llm, mode) = state.llm_for_user(&idn.user).await;
+    // Pas de sonde LLM ici : elle bloque l'ouverture (Ollama jusqu'à 90 s) et le
+    // client Android, dont la lecture expire à 45 s, n'affiche plus que « timeout ».
+    let mode = state.llm_mode_cached(&idn.user).await;
     Ok(Json(json!({"data": payload(&state, &idn, &thread.id, &mode).await?})))
 }
 
 async fn new_thread(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
     let thread = insert_thread(&state, &idn).await?;
-    let (_llm, mode) = state.llm_for_user(&idn.user).await;
+    let mode = state.llm_mode_cached(&idn.user).await;
     Ok(Json(json!({"data": payload(&state, &idn, &thread.id, &mode).await?})))
 }
 
