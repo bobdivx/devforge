@@ -152,7 +152,20 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
             runCatching { graph.api.assistantCreateBot(name, shape, color) }
                 .onSuccess { lobby ->
                     cache.edit().putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
-                    _state.update { it.copy(busy = false, lobby = lobby, pane = AssistantPane.Lobby) }
+                    val opened = lobby.opened
+                    if (opened != null) {
+                        val waiting = opened.messages.none { it.role == "assistant" }
+                        val home = if (waiting && !opened.activity.running) {
+                            opened.copy(activity = opened.activity.copy(running = true))
+                        } else {
+                            opened
+                        }
+                        rememberHome(home)
+                        _state.update { it.copy(busy = false, lobby = lobby, pane = AssistantPane.Chat, home = home, pending = emptyList()) }
+                        if (home.activity.running) watch(home.thread.id)
+                    } else {
+                        _state.update { it.copy(busy = false, lobby = lobby, pane = AssistantPane.Lobby) }
+                    }
                 }
                 .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Création impossible.")) } }
         }
@@ -423,7 +436,6 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         if (watch?.isActive == true) return
         watch = viewModelScope.launch {
             while (isActive) {
-                delay(1200)
                 val current = _state.value.home
                 if (current?.thread?.id != threadId || !current.activity.running) break
                 runCatching { graph.api.assistantThread(threadId) }
@@ -431,6 +443,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
                         adopt(next)
                         if (!next.activity.running) return@launch
                     }
+                delay(1200)
             }
             watch = null
         }

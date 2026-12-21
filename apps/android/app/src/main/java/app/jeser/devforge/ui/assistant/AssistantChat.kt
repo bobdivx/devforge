@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,7 +64,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.Image
@@ -173,8 +182,19 @@ internal fun AssistantConversation(
 
     val messages = filterThread(home?.messages.orEmpty(), if (sheet == Sheet.Search) query else "")
     val list = rememberLazyListState()
-    LaunchedEffect(messages.size, state.home?.activity?.running) {
-        if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex.coerceAtLeast(0))
+    val lastId = messages.lastOrNull()?.id
+    val lastLen = messages.lastOrNull()?.content?.length ?: 0
+    LaunchedEffect(lastId, lastLen, state.home?.activity?.running) {
+        if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex.coerceAtLeast(0), scrollOffset = 20_000)
+    }
+    var sawRunning by remember { mutableStateOf(false) }
+    LaunchedEffect(home?.activity?.running, home?.messages?.lastOrNull { it.role == "assistant" }?.id) {
+        if (home?.activity?.running == true) {
+            sawRunning = true
+        } else if (sawRunning) {
+            haptic()
+            sawRunning = false
+        }
     }
     LaunchedEffect(calling, home?.messages?.lastOrNull { it.role == "assistant" }?.id) {
         if (!calling) return@LaunchedEffect
@@ -190,11 +210,18 @@ internal fun AssistantConversation(
         LazyColumn(
             state = list,
             modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 76.dp, bottom = 96.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 76.dp, bottom = threadBottomClearanceDp().dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             items(messages, key = { it.id }) { message ->
-                Bubble(message, onDecide, onSend, onFile)
+                var shown by remember(message.id) { mutableStateOf(false) }
+                LaunchedEffect(message.id) { shown = true }
+                AnimatedVisibility(
+                    shown,
+                    enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 4 },
+                ) {
+                    Bubble(message, onDecide, onSend, onFile)
+                }
             }
             if (home?.activity?.running == true) {
                 item { Dots(Modifier.testTag("assistant-running")) }
@@ -422,7 +449,9 @@ private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Uni
             Column(
                 Modifier.fillMaxWidth(0.92f).clip(RoundedCornerShape(18.dp)).background(if (mine) Color(0xFFE4E4E7) else palette.card).padding(12.dp),
             ) {
-                if (message.content.isNotBlank()) Text(message.content, color = if (mine) Color(0xFF18181B) else palette.ink, fontSize = 15.sp)
+                if (message.content.isNotBlank()) {
+                    AssistantMarkdown(message.content, if (mine) Color(0xFF18181B) else palette.ink)
+                }
                 message.attachments.forEach { file -> FileRow(file, onFile) }
             }
         }
@@ -448,6 +477,36 @@ private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Uni
                     Text("Approuver", color = Color(0xFF18181B), modifier = Modifier.clip(CircleShape).background(Color(0xFFE4E4E7)).clickable { pending.result?.approvalId?.let { onDecide(it, true) } }.padding(horizontal = 14.dp, vertical = 8.dp))
                     Text("Refuser", color = palette.ink, modifier = Modifier.clip(CircleShape).background(palette.field).clickable { pending.result?.approvalId?.let { onDecide(it, false) } }.padding(horizontal = 14.dp, vertical = 8.dp))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantMarkdown(text: String, color: Color) {
+    val blocks = remember(text) { parseAssistantMarkdown(text) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (block in blocks) {
+            when (block) {
+                is MdBlock.Code -> Text(block.text, color = color, fontFamily = FontFamily.Monospace, fontSize = 13.sp)
+                is MdBlock.Bullet -> Text(mdText("• ", block.spans, color), color = color, fontSize = 15.sp)
+                is MdBlock.Numbered -> Text(mdText("${block.n}. ", block.spans, color), color = color, fontSize = 15.sp)
+                is MdBlock.Paragraph -> Text(mdText("", block.spans, color), color = color, fontSize = 15.sp)
+            }
+        }
+    }
+}
+
+private fun mdText(prefix: String, spans: List<MdSpan>, color: Color) = buildAnnotatedString {
+    if (prefix.isNotEmpty()) append(prefix)
+    for (span in spans) {
+        when (span) {
+            is MdSpan.Plain -> append(span.text)
+            is MdSpan.Bold -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(span.text) }
+            is MdSpan.Italic -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(span.text) }
+            is MdSpan.Code -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { append(span.text) }
+            is MdSpan.Link -> withLink(LinkAnnotation.Url(span.url)) {
+                withStyle(SpanStyle(color = color, textDecoration = TextDecoration.Underline)) { append(span.label) }
             }
         }
     }

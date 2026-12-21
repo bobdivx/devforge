@@ -105,6 +105,8 @@ export type AssistantLobby = {
   account: AssistantAccount;
   featured: AssistantBot | null;
   bots: AssistantBot[];
+  /** Fil ouvert tout de suite après la création, le temps que l'accueil se génère. */
+  opened?: AssistantHome | null;
 };
 
 export type AssistantHome = {
@@ -184,6 +186,8 @@ const TOOL_LABELS: Record<string, string> = {
   routine_delete: 'Supprimer une routine',
   routine_trigger: 'Lancer une routine',
   routine_runs: 'Historique d’une routine',
+  web_search: 'Recherche web',
+  web_fetch: 'Lecture d’une page',
 };
 
 /** Libellé français d'un outil. Une clé `serveur:outil` reste lisible telle quelle. */

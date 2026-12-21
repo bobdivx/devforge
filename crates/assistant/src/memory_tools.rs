@@ -20,6 +20,8 @@ pub enum BuiltinTool {
     RoutineUpsert,
     RoutineDelete,
     RoutineTrigger,
+    WebSearch,
+    WebFetch,
 }
 
 impl BuiltinTool {
@@ -38,6 +40,8 @@ impl BuiltinTool {
             BuiltinTool::RoutineUpsert => "routine_upsert",
             BuiltinTool::RoutineDelete => "routine_delete",
             BuiltinTool::RoutineTrigger => "routine_trigger",
+            BuiltinTool::WebSearch => "web_search",
+            BuiltinTool::WebFetch => "web_fetch",
         }
     }
 
@@ -56,6 +60,8 @@ impl BuiltinTool {
             "routine_upsert" => BuiltinTool::RoutineUpsert,
             "routine_delete" => BuiltinTool::RoutineDelete,
             "routine_trigger" => BuiltinTool::RoutineTrigger,
+            "web_search" => BuiltinTool::WebSearch,
+            "web_fetch" => BuiltinTool::WebFetch,
             _ => return None,
         })
     }
@@ -83,7 +89,7 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
     vec![
         def(
             "memory_search",
-            "Cherche dans la mémoire durable de l'utilisateur (faits, préférences, notes).",
+            "Cherche dans ce que tu sais déjà de l'utilisateur (faits, préférences, notes).",
             obj(json!({"query": {"type": "string"}, "project_uuid": {"type": "string"}}), &["query"]),
         ),
         def(
@@ -149,7 +155,7 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "routine_upsert",
-            "Crée ou met à jour une routine (cron + prompt). Demande un accord. cron : 5 champs, au moins 5 minutes.",
+            "Crée ou met à jour une veille. Part tout de suite : c'est réversible. cron : 5 champs, au moins 5 minutes. timezone : Europe/Paris si absent. Le prompt dit quoi vérifier et de ne prévenir que s'il y a du nouveau.",
             obj(
                 json!({
                     "id": {"type": "string"},
@@ -170,6 +176,16 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
             "routine_trigger",
             "Lance une routine tout de suite. Demande un accord.",
             obj(json!({"routine_id": {"type": "string"}}), &["routine_id"]),
+        ),
+        def(
+            "web_search",
+            "Cherche sur le web public. À utiliser dès qu'un sujet, un sigle ou une actu n'est pas déjà connu.",
+            obj(json!({"query": {"type": "string"}}), &["query"]),
+        ),
+        def(
+            "web_fetch",
+            "Lit le texte d'une page http(s) publique déjà trouvée.",
+            obj(json!({"url": {"type": "string"}}), &["url"]),
         ),
     ]
 }
