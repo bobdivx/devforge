@@ -78,6 +78,13 @@ const { api } = vi.hoisted(() => ({
     assistantReadNotices: vi.fn(async () => ({ data: { ok: true } })),
     assistantDecide: vi.fn(),
     assistantSend: vi.fn(),
+    assistantThread: vi.fn(),
+    assistantUpload: vi.fn(),
+    assistantLibrary: vi.fn(async () => ({ data: [] })),
+    assistantTemplate: vi.fn(async () => ({ data: { name: 'Brise', shape: 'pebble', color: 'teal', routines: [] } })),
+    assistantDeleteBot: vi.fn(),
+    assistantRenameBot: vi.fn(),
+    assistantFile: vi.fn(),
     assistantNewThread: vi.fn(),
     assistantCreateRoutine: vi.fn(),
     assistantUpdateRoutine: vi.fn(),
@@ -145,5 +152,34 @@ describe('AssistantPage', () => {
     expect(view.getAllByText('Système').length).toBeGreaterThan(0);
     fireEvent.click(view.getByRole('button', { name: 'Apparence' }));
     expect(view.getByText('Sombre')).toBeTruthy();
+  });
+
+  it('ouvre le fil, les menus et l’appel sans choix de modèle', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    api.assistantOpenBot.mockResolvedValue({ data: home });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Brise' }));
+    expect(await view.findByRole('button', { name: 'Appel' })).toBeTruthy();
+    expect(view.getByLabelText('Joindre')).toBeTruthy();
+    expect(view.getByLabelText('Menu')).toBeTruthy();
+    expect(view.queryByText(/modèle|fournisseur/i)).toBeNull();
+    fireEvent.click(view.getByLabelText('Joindre'));
+    expect(view.getByRole('menuitem', { name: 'Photo ou vidéo' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Prendre la photo' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Choisir un fichier' })).toBeTruthy();
+    fireEvent.click(view.getByLabelText('Menu'));
+    expect(view.getByRole('menuitem', { name: 'Voir le profil' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Renommer' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Rechercher dans la conversation' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Bibliothèque' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Partager comme modèle…' })).toBeTruthy();
+    expect(view.getByRole('menuitem', { name: 'Supprimer' })).toBeTruthy();
+    fireEvent.click(view.getByRole('button', { name: 'Appel' }));
+    expect(view.getByRole('button', { name: 'Raccrocher' })).toBeTruthy();
+    expect(view.getByRole('button', { name: 'Réglages vocaux' })).toBeTruthy();
+    expect(view.queryByText(/modèle|fournisseur/i)).toBeNull();
+    fireEvent.click(view.getByRole('button', { name: 'Raccrocher' }));
+    fireEvent.input(view.getByLabelText('Message'), { target: { value: 'Salut' } });
+    expect(view.getByRole('button', { name: 'Envoyer' })).toBeTruthy();
   });
 });

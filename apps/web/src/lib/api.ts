@@ -1,9 +1,11 @@
 import { getToken, setToken, type Bootstrap } from './auth';
 import type {
+  AssistantFile,
   AssistantHome,
   AssistantLobby,
   AssistantPolicy,
   AssistantRun,
+  AssistantTemplate,
   AssistantWebhook,
 } from './assistant';
 
@@ -2094,11 +2096,37 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ bot_id: botId || '' }),
     }),
-  assistantSend: (threadId: string, content: string) =>
+  assistantSend: (threadId: string, content: string, attachmentIds: string[] = []) =>
     request<{ data: AssistantHome }>(`/assistant/threads/${encodeURIComponent(threadId)}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, attachment_ids: attachmentIds }),
     }),
+  assistantThread: (threadId: string) =>
+    request<{ data: AssistantHome }>(`/assistant/threads/${encodeURIComponent(threadId)}`),
+  assistantUpload: (threadId: string, body: { name: string; mime: string; data_base64: string }) =>
+    request<{ data: AssistantFile }>(`/assistant/threads/${encodeURIComponent(threadId)}/files`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  assistantLibrary: (botId: string) =>
+    request<{ data: AssistantFile[] }>(`/assistant/bots/${encodeURIComponent(botId)}/library`),
+  assistantTemplate: (botId: string) =>
+    request<{ data: AssistantTemplate }>(`/assistant/bots/${encodeURIComponent(botId)}/template`),
+  assistantDeleteBot: (botId: string) =>
+    request<{ data: AssistantLobby }>(`/assistant/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+  assistantRenameBot: (botId: string, name: string) =>
+    request<{ data: AssistantLobby }>(`/assistant/bots/${encodeURIComponent(botId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  assistantFile: async (id: string): Promise<Blob> => {
+    const token = getToken();
+    const res = await fetch(`${SERVER_BASE}/assistant/files/${encodeURIComponent(id)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error('Fichier indisponible');
+    return res.blob();
+  },
   assistantDecide: (id: string, decision: 'approve' | 'deny') =>
     request<{ data: AssistantHome }>(`/assistant/approvals/${encodeURIComponent(id)}`, {
       method: 'POST',

@@ -11,31 +11,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -43,14 +33,22 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.jeser.devforge.AppGraph
 import app.jeser.devforge.data.ApiException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.util.Base64
+import app.jeser.devforge.data.AssistantFile
 import app.jeser.devforge.data.AssistantHome
 import app.jeser.devforge.data.AssistantLobby
 import app.jeser.devforge.data.AssistantMessage
 import app.jeser.devforge.data.AssistantPolicy
 import app.jeser.devforge.data.AssistantRoutine
 import app.jeser.devforge.data.AssistantRun
+import app.jeser.devforge.data.AssistantTemplate
 import app.jeser.devforge.data.DevForgeJson
-import app.jeser.devforge.data.pendingApproval
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import java.util.concurrent.atomic.AtomicInteger
 import app.jeser.devforge.ui.components.Persona
 import app.jeser.devforge.ui.components.PersonaMessage
 import app.jeser.devforge.ui.theme.DfColors
@@ -64,8 +62,6 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-enum class AssistantSection { Chat, Routines, Policies }
-
 data class AssistantUiState(
     val pane: AssistantPane = AssistantPane.Lobby,
     val loading: Boolean = true,
@@ -78,9 +74,13 @@ data class AssistantUiState(
     val runs: List<AssistantRun> = emptyList(),
     val runsFor: String? = null,
     val notice: String? = null,
+    val pending: List<AssistantFile> = emptyList(),
+    val library: List<AssistantFile> = emptyList(),
 )
 
 class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
+    private val sends = AtomicInteger(0)
+    private var watch: Job? = null
     private val cache = graph.appContext.getSharedPreferences("assistant_lobby", Context.MODE_PRIVATE)
     private val prefsStore = AssistantPrefsStore(graph.appContext)
     private val cachedLobby = cache.getString("json", null)?.let {
@@ -113,18 +113,31 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     fun openBot(id: String) {
+        val cached = cache.getString("chat-$id", null)?.let {
+            runCatching { DevForgeJson.decodeFromString(AssistantHome.serializer(), it) }.getOrNull()
+        }
+        _state.update { cur ->
+            cur.copy(
+                pane = AssistantPane.Chat,
+                busy = false,
+                home = cached ?: cur.home?.takeIf { it.bot?.id == id },
+                pending = emptyList(),
+                library = emptyList(),
+                notice = null,
+            )
+        }
         viewModelScope.launch {
-            _state.update { cur ->
-                cur.copy(
-                    pane = AssistantPane.Chat,
-                    busy = true,
-                    home = cur.home?.takeIf { it.bot?.id == id },
-                    notice = null,
-                )
-            }
             runCatching { graph.api.assistantOpenBot(id) }
-                .onSuccess { home -> _state.update { it.copy(busy = false, home = home, error = null) } }
-                .onFailure { e -> _state.update { it.copy(busy = false, pane = AssistantPane.Lobby, notice = assistantErrorMessage(e)) } }
+                .onSuccess { home ->
+                    rememberHome(home)
+                    _state.update { it.copy(home = home, error = null) }
+                    if (home.activity.running) watch(home.thread.id)
+                }
+                .onFailure { e ->
+                    if (_state.value.home?.bot?.id != id) {
+                        _state.update { it.copy(pane = AssistantPane.Lobby, notice = assistantErrorMessage(e)) }
+                    }
+                }
             load()
         }
     }
@@ -162,21 +175,137 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     fun send(text: String) {
+        val snapshot = _state.value
+        val thread = snapshot.home?.thread?.id ?: return
+        val files = snapshot.pending
+        val body = text.trim()
+        if (body.isEmpty() && files.isEmpty()) return
+        val localId = "local-${System.nanoTime()}"
+        val optimistic = AssistantMessage(id = localId, role = "user", content = body, attachments = files)
+        sends.incrementAndGet()
+        _state.update { cur ->
+            val home = cur.home ?: return@update cur
+            cur.copy(
+                pending = emptyList(),
+                notice = null,
+                home = home.copy(
+                    messages = home.messages + optimistic,
+                    activity = home.activity.copy(running = true),
+                ),
+            )
+        }
         viewModelScope.launch {
-            val thread = _state.value.home?.thread?.id ?: return@launch
-            _state.update { it.copy(busy = true, notice = null) }
-            runCatching { graph.api.assistantSend(thread, text) }
-                .onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
-                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Message non envoyé.")) } }
+            runCatching { graph.api.assistantSend(thread, body, files.map { it.id }) }
+                .onSuccess { next ->
+                    sends.decrementAndGet()
+                    adopt(next)
+                    if (next.activity.running) watch(thread)
+                }
+                .onFailure { e ->
+                    sends.decrementAndGet()
+                    _state.update { cur ->
+                        val home = cur.home
+                        cur.copy(
+                            notice = assistantErrorMessage(e, "Message non envoyé."),
+                            pending = files,
+                            home = home?.copy(
+                                messages = home.messages.filter { it.id != localId },
+                                activity = home.activity.copy(
+                                    running = home.activity.turns.any { turn -> turn.status == "queued" || turn.status == "running" },
+                                ),
+                            ),
+                        )
+                    }
+                }
         }
     }
 
-    fun decide(id: String, approve: Boolean) {
+    fun upload(name: String, mime: String, bytes: ByteArray) {
+        val thread = _state.value.home?.thread?.id ?: return
+        if (bytes.size > MAX_ASSISTANT_FILE) {
+            _state.update { it.copy(notice = "Trop lourd") }
+            return
+        }
         viewModelScope.launch {
-            _state.update { it.copy(busy = true, notice = null) }
+            val encoded = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            runCatching { graph.api.assistantUpload(thread, name, mime, encoded) }
+                .onSuccess { file -> _state.update { it.copy(pending = it.pending + file, notice = null) } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Fichier refusé.")) } }
+        }
+    }
+
+    fun removePending(id: String) {
+        _state.update { it.copy(pending = it.pending.filter { file -> file.id != id }) }
+    }
+
+    fun loadLibrary() {
+        val bot = _state.value.home?.bot?.id ?: return
+        viewModelScope.launch {
+            runCatching { graph.api.assistantLibrary(bot) }
+                .onSuccess { files -> _state.update { it.copy(library = files) } }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Bibliothèque indisponible.")) } }
+        }
+    }
+
+    fun shareTemplate() {
+        val bot = _state.value.home?.bot?.id ?: return
+        viewModelScope.launch {
+            runCatching { graph.api.assistantTemplate(bot) }
+                .onSuccess { template ->
+                    val json = DevForgeJson.encodeToString(AssistantTemplate.serializer(), template)
+                    val clipboard = graph.appContext.getSystemService(ClipboardManager::class.java)
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("modèle", json))
+                    _state.update { it.copy(notice = "Copié") }
+                }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Modèle indisponible.")) } }
+        }
+    }
+
+    fun renameBot(name: String) {
+        val bot = _state.value.home?.bot ?: return
+        val next = name.trim()
+        if (next.isEmpty()) return
+        viewModelScope.launch {
+            runCatching { graph.api.assistantRenameBot(bot.id, next) }
+                .onSuccess { lobby ->
+                    cache.edit().putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
+                    val renamed = _state.value.home?.copy(bot = _state.value.home?.bot?.copy(name = next))
+                    if (renamed != null) rememberHome(renamed)
+                    _state.update { cur ->
+                        cur.copy(lobby = lobby, home = cur.home?.copy(bot = cur.home.bot?.copy(name = next)))
+                    }
+                }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Nom refusé.")) } }
+        }
+    }
+
+    fun deleteBot() {
+        val bot = _state.value.home?.bot?.id ?: return
+        viewModelScope.launch {
+            runCatching { graph.api.assistantDeleteBot(bot) }
+                .onSuccess { lobby ->
+                    cache.edit().remove("chat-$bot").putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
+                    _state.update { it.copy(lobby = lobby, pane = AssistantPane.Lobby, home = null, pending = emptyList(), library = emptyList()) }
+                }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Suppression impossible.")) } }
+        }
+    }
+
+    fun setVoiceRate(rate: Float) {
+        setPrefs(_state.value.prefs.copy(voiceRate = rate))
+    }
+
+    suspend fun fileBytes(id: String): ByteArray = graph.api.assistantFile(id)
+
+    fun decide(id: String, approve: Boolean) {
+        val thread = _state.value.home?.thread?.id
+        viewModelScope.launch {
             runCatching { graph.api.assistantDecide(id, if (approve) "approve" else "deny") }
-                .onSuccess { next -> _state.update { it.copy(busy = false, home = next, error = null) } }
-                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Accord impossible.")) } }
+                .onSuccess { next ->
+                    adopt(next)
+                    if (thread != null && next.activity.running) watch(thread)
+                }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Accord impossible.")) } }
         }
     }
 
@@ -271,10 +400,47 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
 
     fun noticeShown() { _state.update { it.copy(notice = null) } }
 
+    private fun rememberHome(home: AssistantHome) {
+        val bot = home.bot?.id ?: return
+        cache.edit().putString("chat-$bot", DevForgeJson.encodeToString(AssistantHome.serializer(), home)).apply()
+    }
+
+    /** Garde les bulles locales encore en vol quand une réponse plus ancienne arrive. */
+    private fun adopt(next: AssistantHome) {
+        rememberHome(next)
+        _state.update { cur ->
+            val local = if (sends.get() > 0) {
+                cur.home?.messages?.filter { it.id.startsWith("local-") }.orEmpty()
+            } else {
+                emptyList()
+            }
+            val known = next.messages.map { it.id }.toSet()
+            cur.copy(home = next.copy(messages = next.messages + local.filter { it.id !in known }), error = null)
+        }
+    }
+
+    private fun watch(threadId: String) {
+        if (watch?.isActive == true) return
+        watch = viewModelScope.launch {
+            while (isActive) {
+                delay(1200)
+                val current = _state.value.home
+                if (current?.thread?.id != threadId || !current.activity.running) break
+                runCatching { graph.api.assistantThread(threadId) }
+                    .onSuccess { next ->
+                        adopt(next)
+                        if (!next.activity.running) return@launch
+                    }
+            }
+            watch = null
+        }
+    }
+
     private suspend fun refresh() {
         val botId = _state.value.home?.bot?.id
         val refresh = if (botId.isNullOrBlank()) null else runCatching { graph.api.assistantOpenBot(botId) }.getOrNull()
         if (refresh != null) {
+            rememberHome(refresh)
             _state.update { it.copy(busy = false, home = refresh, loading = false) }
         } else {
             _state.update { it.copy(busy = false) }
@@ -331,6 +497,14 @@ fun AssistantScreen(
     onBack: () -> Unit,
     onSubmitBot: (String, String, String) -> Unit,
     onPrefs: (AssistantPrefs) -> Unit,
+    onUpload: (String, String, ByteArray) -> Unit = { _, _, _ -> },
+    onRemovePending: (String) -> Unit = {},
+    onRename: (String) -> Unit = {},
+    onDeleteBot: () -> Unit = {},
+    onLibrary: () -> Unit = {},
+    onShare: () -> Unit = {},
+    onVoiceRate: (Float) -> Unit = {},
+    onFile: suspend (String) -> ByteArray = { ByteArray(0) },
     modifier: Modifier = Modifier,
 ) {
     AssistantShell(state.prefs.appearance, state.pane, modifier) { pane ->
@@ -378,154 +552,27 @@ fun AssistantScreen(
                 onClose = onBack,
                 onChange = onPrefs,
             )
-            AssistantPane.Chat -> ChatShell(
-                state, onSend, onDecide, onNewThread, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, onPolicy, onOpenMemory, onBack,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ChatShell(
-    state: AssistantUiState,
-    onSend: (String) -> Unit,
-    onDecide: (String, Boolean) -> Unit,
-    onNewThread: () -> Unit,
-    onSaveRoutine: (String?, String, String, String, String) -> Unit,
-    onEnabled: (AssistantRoutine, Boolean) -> Unit,
-    onTrigger: (String) -> Unit,
-    onRotate: (AssistantRoutine) -> Unit,
-    onDelete: (String) -> Unit,
-    onRuns: (String) -> Unit,
-    onPolicy: (String, Boolean) -> Unit,
-    onOpenMemory: () -> Unit,
-    onBack: () -> Unit,
-) {
-    var section by rememberSaveable { mutableStateOf(AssistantSection.Chat) }
-    val palette = LocalAssistantPalette.current
-    val bot = state.home?.bot
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Retour", tint = palette.ink)
-            }
-            if (bot != null) BotGlyph(bot.shape, bot.color, 32.dp)
-            Text(bot?.name ?: "Discussion", color = palette.ink, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
-            TextButton(onClick = onNewThread, enabled = !state.busy) { Text("Nouveau") }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-            FilterChip(selected = section == AssistantSection.Chat, onClick = { section = AssistantSection.Chat }, label = { Text("Discussion") })
-            FilterChip(selected = section == AssistantSection.Routines, onClick = { section = AssistantSection.Routines }, label = { Text("Routines") })
-            FilterChip(selected = section == AssistantSection.Policies, onClick = { section = AssistantSection.Policies }, label = { Text("Accords") })
-        }
-        state.notice?.let { Text(it, color = DfColors.Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp)) }
-        state.webhookOnce?.let { link ->
-            Text(link, color = DfColors.Warn, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
-        }
-        when {
-            state.home == null -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = DfColors.Accent)
-            }
-            section == AssistantSection.Chat -> ChatPane(state, onSend, onDecide, Modifier.weight(1f))
-            section == AssistantSection.Routines -> RoutinesPane(
-                state, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, Modifier.weight(1f),
-            )
-            else -> PoliciesPane(state.home.policies, state.busy, onPolicy, onOpenMemory, Modifier.weight(1f))
-        }
-    }
-}
-
-@Composable
-private fun ChatPane(
-    state: AssistantUiState,
-    onSend: (String) -> Unit,
-    onDecide: (String, Boolean) -> Unit,
-    modifier: Modifier,
-) {
-    val messages = state.home?.messages.orEmpty()
-    val list = rememberLazyListState()
-    LaunchedEffect(messages.size, state.busy) {
-        if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex)
-    }
-    var draft by rememberSaveable { mutableStateOf("") }
-    Column(modifier) {
-        LazyColumn(state = list, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 8.dp)) {
-            if (messages.isEmpty()) {
-                item {
-                    Text(
-                        "Aucun message.",
-                        color = DfColors.InkMuted,
-                        fontSize = 14.sp,
-                    )
-                }
-            }
-            items(messages, key = { it.id }) { message -> MessageBubble(message) }
-            val pending = messages.lastOrNull()?.takeIf { it.role == "assistant" }?.let { pendingApproval(it.toolCalls) }
-            if (pending != null) {
-                item {
-                    Surface(color = DfColors.Surface, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("Ton accord est nécessaire", color = DfColors.Ink, fontWeight = FontWeight.Medium)
-                            Text(pending.result?.messageFr ?: "Cette action attend ton accord.", color = DfColors.InkMuted, fontSize = 14.sp)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = { pending.result?.approvalId?.let { onDecide(it, true) } }, enabled = !state.busy) { Text("Approuver") }
-                                OutlinedButton(onClick = { pending.result?.approvalId?.let { onDecide(it, false) } }, enabled = !state.busy) { Text("Refuser") }
-                            }
-                        }
-                    }
-                }
-            }
-            if (state.busy) item { Text("L’assistant réfléchit…", color = DfColors.InkFaint, fontSize = 12.sp) }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Message") },
-                enabled = !state.busy,
-                singleLine = true,
-            )
-            Button(
-                onClick = {
-                    val text = draft.trim()
-                    if (text.isNotEmpty()) {
-                        draft = ""
-                        onSend(text)
-                    }
+            AssistantPane.Chat -> AssistantConversation(
+                state = state,
+                onSend = onSend,
+                onDecide = onDecide,
+                onUpload = onUpload,
+                onRemovePending = onRemovePending,
+                onRename = onRename,
+                onDeleteBot = onDeleteBot,
+                onLibrary = onLibrary,
+                onShare = onShare,
+                onVoiceRate = onVoiceRate,
+                onFile = onFile,
+                routines = {
+                    RoutinesPane(state, onSaveRoutine, onEnabled, onTrigger, onRotate, onDelete, onRuns, Modifier.fillMaxSize())
                 },
-                enabled = !state.busy && draft.isNotBlank(),
-                modifier = Modifier.padding(start = 8.dp),
-            ) { Text("Envoyer") }
-        }
-    }
-}
-
-@Composable
-private fun MessageBubble(message: AssistantMessage) {
-    val mine = message.role == "user"
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
-        Surface(
-            color = if (mine) DfColors.Accent else DfColors.Surface,
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(0.92f),
-        ) {
-            Text(
-                message.content,
-                color = if (mine) DfColors.OnAccent else DfColors.Ink,
-                modifier = Modifier.padding(12.dp),
-                fontSize = 14.sp,
-            )
-        }
-        for (call in message.toolCalls) {
-            if (call.result?.kind == "tool_approval" && call.result.needsUserAction) continue
-            val summary = call.result?.summary.orEmpty()
-            Text(
-                "${if (call.result?.ok == false) "Échec" else "Fait"} · ${call.name}${if (summary.isBlank()) "" else " — $summary"}",
-                color = DfColors.InkFaint,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(top = 2.dp),
+                policies = {
+                    PoliciesPane(state.home?.policies.orEmpty(), state.busy, onPolicy, onOpenMemory, Modifier.fillMaxSize())
+                },
+                onOpenMemory = onOpenMemory,
+                onNewThread = onNewThread,
+                onBack = onBack,
             )
         }
     }
@@ -550,6 +597,8 @@ private fun RoutinesPane(
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Text("Cron à cinq champs, au moins 5 minutes d’écart. Le silence est le défaut.", color = DfColors.InkMuted, fontSize = 13.sp)
+            state.webhookOnce?.let { Text(it, color = DfColors.Warn, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
+            state.notice?.let { Text(it, color = DfColors.Warn, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

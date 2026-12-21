@@ -351,6 +351,14 @@ private fun AssistantRoute(graph: AppGraph, onOpenMemory: () -> Unit, modifier: 
         onBack = vm::back,
         onSubmitBot = vm::createBot,
         onPrefs = vm::setPrefs,
+        onUpload = vm::upload,
+        onRemovePending = vm::removePending,
+        onRename = vm::renameBot,
+        onDeleteBot = vm::deleteBot,
+        onLibrary = vm::loadLibrary,
+        onShare = vm::shareTemplate,
+        onVoiceRate = vm::setVoiceRate,
+        onFile = vm::fileBytes,
         modifier = modifier,
     )
 }

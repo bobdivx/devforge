@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
+    body::Body,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -35,13 +37,18 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/assistant/bots", post(create_bot))
         .route(
             "/api/v1/assistant/bots/{id}",
-            get(open_bot).patch(update_bot),
+            get(open_bot).patch(update_bot).delete(delete_bot),
         )
+        .route("/api/v1/assistant/bots/{id}/library", get(library))
+        .route("/api/v1/assistant/bots/{id}/template", get(template))
         .route("/api/v1/assistant/threads", post(new_thread))
+        .route("/api/v1/assistant/threads/{id}", get(thread_state))
         .route(
             "/api/v1/assistant/threads/{id}/messages",
             post(post_message),
         )
+        .route("/api/v1/assistant/threads/{id}/files", post(upload_file))
+        .route("/api/v1/assistant/files/{id}", get(download_file))
         .route("/api/v1/assistant/approvals/{id}", post(decide))
         .route(
             "/api/v1/assistant/routines",
@@ -244,6 +251,70 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "ALTER TABLE assistant_messages ADD COLUMN IF NOT EXISTS attachments_json TEXT NOT NULL DEFAULT '[]'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "ALTER TABLE assistant_messages ADD COLUMN IF NOT EXISTS cards_json TEXT NOT NULL DEFAULT '[]'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_attachments (
+            id TEXT PRIMARY KEY,
+            user_uuid TEXT NOT NULL,
+            workspace_uuid TEXT NOT NULL DEFAULT '',
+            bot_id TEXT NOT NULL DEFAULT '',
+            thread_id TEXT NOT NULL DEFAULT '',
+            message_id TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+            size_bytes BIGINT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_attachments_bot ON assistant_attachments (bot_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_attachments_thread ON assistant_attachments (thread_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_turns (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            user_uuid TEXT NOT NULL,
+            bot_id TEXT NOT NULL DEFAULT '',
+            user_message_id TEXT NOT NULL DEFAULT '',
+            approval_id TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'chat',
+            status TEXT NOT NULL DEFAULT 'queued',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_turns_thread ON assistant_turns (thread_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_turns_open ON assistant_turns (status, created_at)",
+    )
+    .execute(pool)
+    .await?;
     backfill_bots(pool).await?;
     Ok(())
 }
@@ -295,6 +366,7 @@ async fn backfill_bots(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 }
 
 pub async fn run_loop(state: AppState) {
+    kick(state.clone());
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -302,6 +374,8 @@ pub async fn run_loop(state: AppState) {
         if let Err(e) = tick(&state).await {
             tracing::warn!(error = %e, "routines de l'assistant");
         }
+        // Un tour resté en file après un redémarrage reprend ici, sans bloquer le tick suivant.
+        kick(state.clone());
     }
 }
 
@@ -466,16 +540,32 @@ async fn save_message(
     content: &str,
     tools: &Value,
 ) -> Result<String, ApiError> {
+    save_message_rich(state, thread_id, role, content, tools, &json!([]), &json!([])).await
+}
+
+async fn save_message_rich(
+    state: &AppState,
+    thread_id: &str,
+    role: &str,
+    content: &str,
+    tools: &Value,
+    attachments: &Value,
+    cards: &Value,
+) -> Result<String, ApiError> {
     let id = Uuid::new_v4().to_string();
     let tools = tools.to_string();
     sqlx::query(
-        "INSERT INTO assistant_messages (id, thread_id, role, content, tool_calls_json) VALUES ($1, $2, $3, $4, $5)",
+        r#"INSERT INTO assistant_messages
+           (id, thread_id, role, content, tool_calls_json, attachments_json, cards_json)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
     )
     .bind(&id)
     .bind(thread_id)
     .bind(role)
     .bind(content)
     .bind(&tools)
+    .bind(attachments.to_string())
+    .bind(cards.to_string())
     .execute(&state.pool)
     .await
     .map_err(ApiError::from)?;
@@ -487,14 +577,17 @@ struct MsgRow {
     role: String,
     content: String,
     tool_calls_json: String,
+    attachments_json: String,
+    cards_json: String,
     created_at: String,
 }
 
 async fn load_messages(state: &AppState, thread_id: &str, limit: i64) -> Result<Vec<MsgRow>, ApiError> {
-    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
-        r#"SELECT id, role, content, tool_calls_json, created_at::text
+    let rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT id, role, content, tool_calls_json,
+                  COALESCE(attachments_json, '[]'), COALESCE(cards_json, '[]'), created_at::text
            FROM (
-             SELECT id, role, content, tool_calls_json, created_at
+             SELECT id, role, content, tool_calls_json, attachments_json, cards_json, created_at
              FROM assistant_messages WHERE thread_id = $1
              ORDER BY created_at DESC LIMIT $2
            ) recent ORDER BY created_at ASC"#,
@@ -506,11 +599,13 @@ async fn load_messages(state: &AppState, thread_id: &str, limit: i64) -> Result<
     .map_err(ApiError::from)?;
     Ok(rows
         .into_iter()
-        .map(|(id, role, content, tool_calls_json, created_at)| MsgRow {
+        .map(|(id, role, content, tool_calls_json, attachments_json, cards_json, created_at)| MsgRow {
             id,
             role,
             content,
             tool_calls_json,
+            attachments_json,
+            cards_json,
             created_at,
         })
         .collect())
@@ -536,11 +631,15 @@ fn public_tools(raw: &str) -> Value {
 }
 
 fn message_json(m: &MsgRow) -> Value {
+    let attachments: Value = serde_json::from_str(&m.attachments_json).unwrap_or_else(|_| json!([]));
+    let cards: Value = serde_json::from_str(&m.cards_json).unwrap_or_else(|_| json!([]));
     json!({
         "id": m.id,
         "role": m.role,
         "content": m.content,
         "tool_calls": public_tools(&m.tool_calls_json),
+        "attachments": attachments,
+        "cards": cards,
         "created_at": m.created_at,
     })
 }
@@ -549,8 +648,20 @@ fn history_from(rows: &[MsgRow]) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(system_prompt())];
     for row in rows {
         match row.role.as_str() {
-            "assistant" => messages.push(ChatMessage::assistant(row.content.clone())),
-            "user" => messages.push(ChatMessage::user(row.content.clone())),
+            "assistant" => {
+                let mut text = row.content.clone();
+                for prompt in crate::assistant_live::card_prompts(&row.cards_json) {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&prompt);
+                }
+                messages.push(ChatMessage::assistant(text));
+            }
+            "user" => {
+                let names = crate::assistant_live::attachment_names(&row.attachments_json);
+                messages.push(ChatMessage::user(crate::assistant_live::model_user_text(&row.content, &names)));
+            }
             _ => {}
         }
     }
@@ -831,10 +942,19 @@ async fn execute_routine(
         .map_err(|e| friendly_llm_error(&e))?;
     let end = match outcome {
         LoopOutcome::Done { reply, traces } => {
-            let summary = clip(&reply, 500);
-            save_message(state, &routine.thread_id, "assistant", &reply, &traces_json(&traces))
-                .await
-                .map_err(|e| e.message)?;
+            let (visible, cards) = crate::assistant_live::split_cards(&reply);
+            let summary = clip(&visible, 500);
+            save_message_rich(
+                state,
+                &routine.thread_id,
+                "assistant",
+                &visible,
+                &traces_json(&traces),
+                &json!([]),
+                &cards,
+            )
+            .await
+            .map_err(|e| e.message)?;
             RunEnd {
                 status: "ok".into(),
                 summary,
@@ -1365,69 +1485,95 @@ async fn delete_routine_row(state: &AppState, user: &str, id: &str) -> Result<()
     Ok(())
 }
 
-async fn run_chat(
-    state: &AppState,
-    idn: &Identity,
-    thread: &ThreadRow,
-    content: &str,
-) -> Result<Value, ApiError> {
-    let content = content.trim();
-    if content.is_empty() || content.chars().count() > 8000 {
-        return Err(bad("Écris un message (8 000 caractères au plus)."));
-    }
-    let prior = load_messages(state, &thread.id, 24).await?;
-    let title = if thread.title == "Assistant" && prior.iter().all(|m| m.role != "user") {
-        Some(clip(content, 60))
-    } else {
-        None
+fn assistant_after(rows: &[MsgRow], user_message_id: &str) -> bool {
+    let Some(i) = rows.iter().position(|m| m.id == user_message_id) else {
+        return false;
     };
-    save_message(state, &thread.id, "user", content, &json!([])).await?;
-    let mut messages = history_from(&prior);
-    messages.push(ChatMessage::user(content.to_string()));
-    attach_memory(state, &idn.user, &thread.bot_id, content, &mut messages).await;
-    let policies = load_policies(state, &idn.user).await;
+    rows[i + 1..].iter().any(|m| m.role == "assistant")
+}
+
+async fn workspace_of_thread(state: &AppState, thread_id: &str) -> Result<String, String> {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT workspace_uuid FROM assistant_threads WHERE id = $1",
+    )
+    .bind(thread_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.map(|(w,)| w).ok_or_else(|| "Discussion introuvable.".into())
+}
+
+/// Génère la réponse d'un tour déjà enregistré. Le message utilisateur est déjà en base.
+async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String> {
+    let row: Option<(String, String, String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT thread_id, user_uuid, bot_id, user_message_id, approval_id, kind, payload_json
+           FROM assistant_turns WHERE id = $1"#,
+    )
+    .bind(turn_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((thread_id, user, bot_id, user_message_id, approval_id, kind, payload_json)) = row else {
+        return Ok(());
+    };
+    if kind == "decision" {
+        return apply_decision(state, &user, &thread_id, &bot_id, &approval_id, &payload_json).await;
+    }
+    let workspace = workspace_of_thread(state, &thread_id).await?;
+    let rows = load_messages(state, &thread_id, 40).await.map_err(|e| e.message)?;
+    if assistant_after(&rows, &user_message_id) {
+        return Ok(());
+    }
+    let Some(pos) = rows.iter().position(|m| m.id == user_message_id) else {
+        return Err("Message introuvable.".into());
+    };
+    let spoken = crate::assistant_live::model_user_text(
+        &rows[pos].content,
+        &crate::assistant_live::attachment_names(&rows[pos].attachments_json),
+    );
+    let mut messages = history_from(&rows[..pos]);
+    messages.push(ChatMessage::user(spoken.clone()));
+    attach_memory(state, &user, &bot_id, &spoken, &mut messages).await;
+    let policies = load_policies(state, &user).await;
     let host = LiveHost {
         state: state.clone(),
-        user: idn.user.clone(),
-        workspace: idn.workspace.clone(),
-        thread_id: thread.id.clone(),
-        bot_id: thread.bot_id.clone(),
+        user: user.clone(),
+        workspace,
+        thread_id: thread_id.clone(),
+        bot_id: bot_id.clone(),
         depth: 0,
         policies,
     };
     // Le client n'envoie jamais de modèle : la chaîne du compte est choisie ici.
-    let (llm, _mode) = state.llm_for_user(&idn.user).await;
+    let (llm, _mode) = state.llm_for_user(&user).await;
     match Engine::default().run(llm.as_ref(), &host, messages).await {
         Ok(LoopOutcome::Done { reply, traces }) => {
-            save_message(state, &thread.id, "assistant", &reply, &traces_json(&traces)).await?;
-            touch_thread(state, &thread.id, title.as_deref()).await;
-            mark_bot_read(state, &thread.bot_id).await;
-            Ok(payload(state, idn, &thread.id).await?)
+            let (visible, cards) = crate::assistant_live::split_cards(&reply);
+            save_message_rich(state, &thread_id, "assistant", &visible, &traces_json(&traces), &json!([]), &cards)
+                .await
+                .map_err(|e| e.message)?;
         }
         Ok(LoopOutcome::Paused { pending, messages, traces }) => {
-            persist_pause(state, &idn.user, &thread.id, &pending, &messages, &traces)
-                .await
-                .map_err(|e| bad(e))?;
-            touch_thread(state, &thread.id, title.as_deref()).await;
-            mark_bot_read(state, &thread.bot_id).await;
+            persist_pause(state, &user, &thread_id, &pending, &messages, &traces).await?;
             let _ = insert_notice(
                 state,
-                &idn.user,
+                &user,
                 "assistant_decision",
                 "Ton accord est nécessaire",
                 &clip(&pending.message_fr, 180),
             )
             .await;
-            Ok(payload(state, idn, &thread.id).await?)
         }
         Err(e) => {
             let msg = friendly_llm_error(&e);
-            save_message(state, &thread.id, "assistant", &msg, &json!([])).await?;
-            touch_thread(state, &thread.id, title.as_deref()).await;
-            mark_bot_read(state, &thread.bot_id).await;
-            Ok(payload(state, idn, &thread.id).await?)
+            save_message(state, &thread_id, "assistant", &msg, &json!([]))
+                .await
+                .map_err(|e| e.message)?;
         }
     }
+    touch_thread(state, &thread_id, None).await;
+    mark_bot_read(state, &bot_id).await;
+    Ok(())
 }
 
 async fn payload(state: &AppState, idn: &Identity, thread_id: &str) -> Result<Value, ApiError> {
@@ -1454,6 +1600,7 @@ async fn payload(state: &AppState, idn: &Identity, thread_id: &str) -> Result<Va
         })).collect::<Vec<_>>(),
         "unread": unread,
         "policies": policies_json(&load_policies(state, &idn.user).await),
+        "activity": load_activity(state, thread_id).await,
     }))
 }
 
@@ -1498,7 +1645,20 @@ fn policies_json(policies: &[ToolPolicy]) -> Value {
 
 #[derive(Deserialize)]
 struct MessageBody {
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    attachment_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct UploadBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    mime: String,
+    #[serde(default)]
+    data_base64: String,
 }
 
 #[derive(Deserialize)]
@@ -1597,8 +1757,9 @@ async fn post_message(
 ) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
     let thread = require_thread(&state, &idn, &id).await?;
-    let data = run_chat(&state, &idn, &thread, &body.content).await?;
-    Ok(Json(json!({"data": data})))
+    enqueue_chat(&state, &idn, &thread, &body.content, &body.attachment_ids).await?;
+    kick(state.clone());
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
 }
 
 async fn decide(
@@ -1612,29 +1773,266 @@ async fn decide(
     if decision != "approve" && decision != "deny" {
         return Err(bad("Choisis Approuver ou Refuser."));
     }
-    let row: Option<(String, String, String, String, String, String, String)> = sqlx::query_as(
-        r#"SELECT thread_id, message_id, call_id, tool_name, arguments_json, context_json, message_fr
-           FROM assistant_approvals WHERE id = $1 AND user_uuid = $2 AND status = 'pending'"#,
+    let row: Option<(String,)> = sqlx::query_as(
+        r#"SELECT thread_id FROM assistant_approvals
+           WHERE id = $1 AND user_uuid = $2 AND status = 'pending'"#,
     )
     .bind(&id)
     .bind(&idn.user)
     .fetch_optional(&state.pool)
     .await
     .map_err(ApiError::from)?;
-    let Some((thread_id, message_id, call_id, tool_name, arguments_json, context_json, message_fr)) = row else {
+    let Some((thread_id,)) = row else {
         return Err(not_found("Cette demande n'est plus en attente."));
     };
     let thread = require_thread(&state, &idn, &thread_id).await?;
+    let existing: Option<(String,)> = sqlx::query_as(
+        r#"SELECT id FROM assistant_turns
+           WHERE approval_id = $1 AND status IN ('queued', 'running') LIMIT 1"#,
+    )
+    .bind(&id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    if existing.is_none() {
+        insert_turn(
+            &state,
+            &idn.user,
+            &thread,
+            "",
+            &id,
+            "decision",
+            &json!({"decision": decision}).to_string(),
+        )
+        .await?;
+    }
+    kick(state.clone());
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
+}
+
+async fn enqueue_chat(
+    state: &AppState,
+    idn: &Identity,
+    thread: &ThreadRow,
+    content: &str,
+    attachment_ids: &[String],
+) -> Result<(), ApiError> {
+    let content = content.trim();
+    if content.chars().count() > 8000 {
+        return Err(bad("Écris un message (8 000 caractères au plus)."));
+    }
+    if content.is_empty() && attachment_ids.is_empty() {
+        return Err(bad("Écris un message (8 000 caractères au plus)."));
+    }
+    let files = load_owned_files(state, &idn.user, &thread.id, attachment_ids).await?;
+    let prior = load_messages(state, &thread.id, 24).await?;
+    let title_source = if content.is_empty() {
+        files.first().map(|f| f.1.as_str()).unwrap_or("Fichier")
+    } else {
+        content
+    };
+    let title = if thread.title == "Assistant" && prior.iter().all(|m| m.role != "user") {
+        Some(clip(title_source, 60))
+    } else {
+        None
+    };
+    let attachments = Value::Array(files.iter().map(|(id, name, mime, size)| {
+        json!({"id": id, "name": name, "mime": mime, "size_bytes": size})
+    }).collect());
+    let message_id = save_message_rich(state, &thread.id, "user", content, &json!([]), &attachments, &json!([])).await?;
+    for (id, _, _, _) in &files {
+        sqlx::query(
+            r#"UPDATE assistant_attachments SET message_id = $1
+               WHERE id = $2 AND user_uuid = $3 AND thread_id = $4 AND message_id = ''"#,
+        )
+        .bind(&message_id)
+        .bind(id)
+        .bind(&idn.user)
+        .bind(&thread.id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    }
+    touch_thread(state, &thread.id, title.as_deref()).await;
+    insert_turn(state, &idn.user, thread, &message_id, "", "chat", "{}").await?;
+    Ok(())
+}
+
+async fn load_owned_files(
+    state: &AppState,
+    user: &str,
+    thread_id: &str,
+    ids: &[String],
+) -> Result<Vec<(String, String, String, i64)>, ApiError> {
+    let mut out = Vec::new();
+    for id in ids {
+        let row: Option<(String, String, String, i64)> = sqlx::query_as(
+            r#"SELECT id, name, mime, size_bytes FROM assistant_attachments
+               WHERE id = $1 AND user_uuid = $2 AND thread_id = $3 AND message_id = ''"#,
+        )
+        .bind(id)
+        .bind(user)
+        .bind(thread_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+        let Some(row) = row else {
+            return Err(bad("Pièce jointe introuvable."));
+        };
+        out.push(row);
+    }
+    Ok(out)
+}
+
+async fn insert_turn(
+    state: &AppState,
+    user: &str,
+    thread: &ThreadRow,
+    user_message_id: &str,
+    approval_id: &str,
+    kind: &str,
+    payload_json: &str,
+) -> Result<(), ApiError> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        r#"INSERT INTO assistant_turns
+           (id, thread_id, user_uuid, bot_id, user_message_id, approval_id, kind, status, payload_json)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8)"#,
+    )
+    .bind(&id)
+    .bind(&thread.id)
+    .bind(user)
+    .bind(&thread.bot_id)
+    .bind(user_message_id)
+    .bind(approval_id)
+    .bind(kind)
+    .bind(payload_json)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+fn thread_lock(id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    static LOCKS: once_cell::sync::Lazy<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
+    let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn kick(state: AppState) {
+    tokio::spawn(async move {
+        if let Err(e) = pump(&state).await {
+            tracing::warn!(error = %e, "tours de l'assistant");
+        }
+    });
+}
+
+async fn pump(state: &AppState) -> Result<(), String> {
+    let _ = sqlx::query(
+        r#"UPDATE assistant_turns SET status = 'queued', updated_at = now()
+           WHERE status = 'running' AND updated_at < now() - interval '3 minutes'"#,
+    )
+    .execute(&state.pool)
+    .await;
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT id, thread_id FROM assistant_turns
+           WHERE status = 'queued' ORDER BY created_at ASC LIMIT 16"#,
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for (id, thread) in rows {
+        groups.entry(thread).or_default().push(id);
+    }
+    let mut joins = Vec::new();
+    for (thread, turns) in groups {
+        let state = state.clone();
+        joins.push(tokio::spawn(async move {
+            let lock = thread_lock(&thread);
+            let _guard = lock.lock().await;
+            for id in turns {
+                let claimed = sqlx::query(
+                    r#"UPDATE assistant_turns SET status = 'running', updated_at = now()
+                       WHERE id = $1 AND status = 'queued'"#,
+                )
+                .bind(&id)
+                .execute(&state.pool)
+                .await;
+                let Ok(claimed) = claimed else { continue };
+                if claimed.rows_affected() == 0 {
+                    continue;
+                }
+                if let Err(e) = generate_for_turn(&state, &id).await {
+                    tracing::warn!(error = %e, turn = %id, "tour assistant");
+                    let _ = sqlx::query(
+                        r#"UPDATE assistant_turns SET status = 'failed', error = $2, updated_at = now()
+                           WHERE id = $1"#,
+                    )
+                    .bind(&id)
+                    .bind(clip(&e, 180))
+                    .execute(&state.pool)
+                    .await;
+                    continue;
+                }
+                let _ = sqlx::query(
+                    "UPDATE assistant_turns SET status = 'done', updated_at = now() WHERE id = $1",
+                )
+                .bind(&id)
+                .execute(&state.pool)
+                .await;
+            }
+        }));
+    }
+    for join in joins {
+        let _ = join.await;
+    }
+    Ok(())
+}
+
+async fn apply_decision(
+    state: &AppState,
+    user: &str,
+    thread_id: &str,
+    bot_id: &str,
+    approval_id: &str,
+    payload_json: &str,
+) -> Result<(), String> {
+    let decision = serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|v| v.get("decision").and_then(|d| d.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    if decision != "approve" && decision != "deny" {
+        return Err("Décision inconnue.".into());
+    }
+    let row: Option<(String, String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT message_id, call_id, tool_name, arguments_json, context_json, message_fr
+           FROM assistant_approvals WHERE id = $1 AND user_uuid = $2 AND status = 'pending'"#,
+    )
+    .bind(approval_id)
+    .bind(user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((message_id, call_id, tool_name, arguments_json, context_json, _message_fr)) = row else {
+        return Ok(());
+    };
+    let workspace = workspace_of_thread(state, thread_id).await?;
     let approved = decision == "approve";
     let result = if approved {
         let args: Value = serde_json::from_str(&arguments_json).unwrap_or_else(|_| json!({}));
-        let policies = load_policies(&state, &idn.user).await;
+        let policies = load_policies(state, user).await;
         let host = LiveHost {
             state: state.clone(),
-            user: idn.user.clone(),
-            workspace: idn.workspace.clone(),
-            thread_id: thread_id.clone(),
-            bot_id: thread.bot_id.clone(),
+            user: user.to_string(),
+            workspace: workspace.clone(),
+            thread_id: thread_id.to_string(),
+            bot_id: bot_id.to_string(),
             depth: 0,
             policies,
         };
@@ -1642,14 +2040,12 @@ async fn decide(
     } else {
         json!({"ok": false, "denied": true, "error": "Refusé par l'utilisateur."})
     };
-    sqlx::query(
-        "UPDATE assistant_approvals SET status = $2, resolved_at = now() WHERE id = $1",
-    )
-    .bind(&id)
-    .bind(if approved { "approved" } else { "denied" })
-    .execute(&state.pool)
-    .await
-    .map_err(ApiError::from)?;
+    sqlx::query("UPDATE assistant_approvals SET status = $2, resolved_at = now() WHERE id = $1")
+        .bind(approval_id)
+        .bind(if approved { "approved" } else { "denied" })
+        .execute(&state.pool)
+        .await
+        .map_err(|e| e.to_string())?;
     let closed = json!([{
         "name": tool_name,
         "result": {
@@ -1664,12 +2060,10 @@ async fn decide(
         .bind(closed.to_string())
         .execute(&state.pool)
         .await
-        .map_err(ApiError::from)?;
-
-    let (llm, _mode) = state.llm_for_user(&idn.user).await;
+        .map_err(|e| e.to_string())?;
+    let (llm, _mode) = state.llm_for_user(user).await;
     if approved {
-        let mut messages: Vec<ChatMessage> =
-            serde_json::from_str(&context_json).unwrap_or_default();
+        let mut messages: Vec<ChatMessage> = serde_json::from_str(&context_json).unwrap_or_default();
         if messages.is_empty() {
             messages.push(ChatMessage::system(system_prompt()));
         }
@@ -1678,27 +2072,28 @@ async fn decide(
             tool_name.clone(),
             clip(&redact_json(&result).to_string(), 4000),
         ));
-        let policies = load_policies(&state, &idn.user).await;
+        let policies = load_policies(state, user).await;
         let host = LiveHost {
             state: state.clone(),
-            user: idn.user.clone(),
-            workspace: idn.workspace.clone(),
-            thread_id: thread_id.clone(),
-            bot_id: thread.bot_id.clone(),
+            user: user.to_string(),
+            workspace,
+            thread_id: thread_id.to_string(),
+            bot_id: bot_id.to_string(),
             depth: 0,
             policies,
         };
         match Engine::default().run(llm.as_ref(), &host, messages).await {
             Ok(LoopOutcome::Done { reply, traces }) => {
-                save_message(&state, &thread_id, "assistant", &reply, &traces_json(&traces)).await?;
+                let (visible, cards) = crate::assistant_live::split_cards(&reply);
+                save_message_rich(state, thread_id, "assistant", &visible, &traces_json(&traces), &json!([]), &cards)
+                    .await
+                    .map_err(|e| e.message)?;
             }
             Ok(LoopOutcome::Paused { pending, messages, traces }) => {
-                persist_pause(&state, &idn.user, &thread_id, &pending, &messages, &traces)
-                    .await
-                    .map_err(|e| bad(e))?;
+                persist_pause(state, user, thread_id, &pending, &messages, &traces).await?;
                 let _ = insert_notice(
-                    &state,
-                    &idn.user,
+                    state,
+                    user,
                     "assistant_decision",
                     "Ton accord est nécessaire",
                     &clip(&pending.message_fr, 180),
@@ -1706,23 +2101,294 @@ async fn decide(
                 .await;
             }
             Err(e) => {
-                save_message(&state, &thread_id, "assistant", &friendly_llm_error(&e), &json!([])).await?;
+                save_message(state, thread_id, "assistant", &friendly_llm_error(&e), &json!([]))
+                    .await
+                    .map_err(|err| err.message)?;
             }
         }
     } else {
         save_message(
-            &state,
-            &thread_id,
+            state,
+            thread_id,
             "assistant",
             "D'accord, je n'ai pas exécuté cette action.",
             &json!([]),
         )
-        .await?;
-        let _ = message_fr;
+        .await
+        .map_err(|e| e.message)?;
     }
-    touch_thread(&state, &thread_id, None).await;
-    mark_bot_read(&state, &thread.bot_id).await;
-    Ok(Json(json!({"data": payload(&state, &idn, &thread_id).await?})))
+    touch_thread(state, thread_id, None).await;
+    mark_bot_read(state, bot_id).await;
+    Ok(())
+}
+
+async fn load_activity(state: &AppState, thread_id: &str) -> Value {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        r#"SELECT id, status, kind FROM assistant_turns
+           WHERE thread_id = $1 AND status IN ('queued', 'running')
+           ORDER BY created_at ASC LIMIT 8"#,
+    )
+    .bind(thread_id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+    crate::assistant_live::activity_json(&rows)
+}
+
+async fn thread_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    require_thread(&state, &idn, &id).await?;
+    Ok(Json(json!({"data": payload(&state, &idn, &id).await?})))
+}
+
+async fn upload_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UploadBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let thread = require_thread(&state, &idn, &id).await?;
+    let bytes = crate::assistant_live::decode_file(&body.data_base64).map_err(bad)?;
+    let name = crate::assistant_live::clean_file_name(&body.name);
+    let mime = crate::assistant_live::clean_mime(&body.mime);
+    let file_id = Uuid::new_v4().to_string();
+    let path = crate::assistant_live::file_path(&crate::assistant_live::files_root(), &idn.user, &file_id)
+        .ok_or_else(|| bad("Fichier refusé."))?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| bad(e.to_string()))?;
+    }
+    tokio::fs::write(&path, &bytes).await.map_err(|e| bad(e.to_string()))?;
+    let size = bytes.len() as i64;
+    sqlx::query(
+        r#"INSERT INTO assistant_attachments
+           (id, user_uuid, workspace_uuid, bot_id, thread_id, name, mime, size_bytes)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
+    )
+    .bind(&file_id)
+    .bind(&idn.user)
+    .bind(&idn.workspace)
+    .bind(&thread.bot_id)
+    .bind(&thread.id)
+    .bind(&name)
+    .bind(&mime)
+    .bind(size)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(Json(json!({"data": {"id": file_id, "name": name, "mime": mime, "size_bytes": size}})))
+}
+
+async fn download_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT name, mime FROM assistant_attachments WHERE id = $1 AND user_uuid = $2",
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let Some((name, mime)) = row else {
+        return Err(not_found("Fichier introuvable."));
+    };
+    let path = crate::assistant_live::file_path(&crate::assistant_live::files_root(), &idn.user, &id)
+        .ok_or_else(|| not_found("Fichier introuvable."))?;
+    let bytes = tokio::fs::read(&path).await.map_err(|_| not_found("Fichier introuvable."))?;
+    let disposition = format!("inline; filename=\"{}\"", crate::assistant_live::clean_file_name(&name));
+    Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .body(Body::from(bytes))
+        .map_err(|_| bad("Fichier illisible."))
+}
+
+async fn library(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    require_bot(&state, &idn.user, &id).await?;
+    let rows: Vec<(String, String, String, i64, String)> = sqlx::query_as(
+        r#"SELECT id, name, mime, size_bytes, created_at::text FROM assistant_attachments
+           WHERE user_uuid = $1 AND bot_id = $2 ORDER BY created_at DESC LIMIT 100"#,
+    )
+    .bind(&idn.user)
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let data: Vec<Value> = rows
+        .into_iter()
+        .map(|(fid, name, mime, size, created)| {
+            json!({"id": fid, "name": name, "mime": mime, "size_bytes": size, "created_at": created})
+        })
+        .collect();
+    Ok(Json(json!({"data": data})))
+}
+
+async fn template(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    require_bot(&state, &idn.user, &id).await?;
+    let bot: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT name, shape, color FROM assistant_bots WHERE id = $1 AND user_uuid = $2",
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let Some((name, shape, color)) = bot else {
+        return Err(not_found("Bot introuvable."));
+    };
+    let routines: Vec<(String, String, String, String)> = sqlx::query_as(
+        r#"SELECT name, prompt, cron_expression, timezone FROM assistant_routines
+           WHERE user_uuid = $1 AND bot_id = $2 ORDER BY created_at ASC"#,
+    )
+    .bind(&idn.user)
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(Json(json!({
+        "data": crate::assistant_live::template_body(&name, &shape, &color, &routines)
+    })))
+}
+
+async fn delete_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    require_bot(&state, &idn.user, &id).await?;
+    let is_default: (bool,) = sqlx::query_as(
+        "SELECT is_default FROM assistant_bots WHERE id = $1 AND user_uuid = $2",
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    if is_default.0 {
+        let other: Option<(String,)> = sqlx::query_as(
+            r#"SELECT id FROM assistant_bots WHERE user_uuid = $1 AND id <> $2
+               ORDER BY updated_at DESC LIMIT 1"#,
+        )
+        .bind(&idn.user)
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+        if let Some((other,)) = other {
+            sqlx::query("UPDATE assistant_bots SET is_default = TRUE, updated_at = now() WHERE id = $1")
+                .bind(&other)
+                .execute(&state.pool)
+                .await
+                .map_err(ApiError::from)?;
+        }
+    }
+    let files: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM assistant_attachments WHERE user_uuid = $1 AND bot_id = $2",
+    )
+    .bind(&idn.user)
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let root = crate::assistant_live::files_root();
+    for (fid,) in &files {
+        if let Some(path) = crate::assistant_live::file_path(&root, &idn.user, fid) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+    sqlx::query("DELETE FROM assistant_attachments WHERE user_uuid = $1 AND bot_id = $2")
+        .bind(&idn.user)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    let threads: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM assistant_threads WHERE user_uuid = $1 AND bot_id = $2",
+    )
+    .bind(&idn.user)
+    .bind(&id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    for (tid,) in &threads {
+        sqlx::query("DELETE FROM assistant_messages WHERE thread_id = $1")
+            .bind(tid)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+        sqlx::query("DELETE FROM assistant_approvals WHERE thread_id = $1")
+            .bind(tid)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+        sqlx::query("DELETE FROM assistant_turns WHERE thread_id = $1")
+            .bind(tid)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    sqlx::query(
+        r#"DELETE FROM assistant_routine_runs WHERE routine_id IN
+           (SELECT id FROM assistant_routines WHERE user_uuid = $1 AND bot_id = $2)"#,
+    )
+    .bind(&idn.user)
+    .bind(&id)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    sqlx::query("DELETE FROM assistant_routines WHERE user_uuid = $1 AND bot_id = $2")
+        .bind(&idn.user)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    sqlx::query("DELETE FROM assistant_threads WHERE user_uuid = $1 AND bot_id = $2")
+        .bind(&idn.user)
+        .bind(&id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    let _ = sqlx::query(
+        "UPDATE agent_memories SET deleted_at = now() WHERE agent_uuid = $1 AND deleted_at IS NULL",
+    )
+    .bind(&id)
+    .execute(&state.pool)
+    .await;
+    sqlx::query("DELETE FROM assistant_bots WHERE id = $1 AND user_uuid = $2")
+        .bind(&id)
+        .bind(&idn.user)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assistant_bots WHERE user_uuid = $1")
+        .bind(&idn.user)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    if left.0 == 0 {
+        ensure_user_bot(&state, &idn).await?;
+    }
+    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
 }
 
 async fn list_routines(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -2465,5 +3131,22 @@ mod due_tests {
                 .await
                 .unwrap();
         assert_eq!(count.0, 1);
+        let tables: (i64,) = sqlx::query_as(
+            r#"SELECT COUNT(*) FROM information_schema.tables
+               WHERE table_name IN ('assistant_turns', 'assistant_attachments')"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(tables.0, 2);
+        let cols: (i64,) = sqlx::query_as(
+            r#"SELECT COUNT(*) FROM information_schema.columns
+               WHERE table_name = 'assistant_messages'
+                 AND column_name IN ('attachments_json', 'cards_json')"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(cols.0, 2);
     }
 }

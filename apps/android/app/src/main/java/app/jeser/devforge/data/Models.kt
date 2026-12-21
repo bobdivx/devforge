@@ -795,11 +795,56 @@ data class AssistantToolCall(
 )
 
 @Serializable
+data class AssistantFile(
+    val id: String = "",
+    val name: String = "",
+    val mime: String = "",
+    @SerialName("size_bytes") val sizeBytes: Long = 0,
+)
+
+@Serializable
+data class AssistantChoice(val id: String = "", val label: String = "")
+
+@Serializable
+data class AssistantCard(
+    val kind: String = "",
+    val prompt: String = "",
+    val options: List<AssistantChoice> = emptyList(),
+)
+
+@Serializable
+data class AssistantTurn(val id: String = "", val status: String = "", val kind: String = "")
+
+@Serializable
+data class AssistantActivity(
+    val running: Boolean = false,
+    val turns: List<AssistantTurn> = emptyList(),
+)
+
+@Serializable
+data class AssistantTemplateRoutine(
+    val name: String = "",
+    val prompt: String = "",
+    val cron: String = "",
+    val timezone: String = "Europe/Paris",
+)
+
+@Serializable
+data class AssistantTemplate(
+    val name: String = "",
+    val shape: String = "",
+    val color: String = "",
+    val routines: List<AssistantTemplateRoutine> = emptyList(),
+)
+
+@Serializable
 data class AssistantMessage(
     val id: String = "",
     val role: String = "",
     val content: String = "",
     @SerialName("tool_calls") val toolCalls: List<AssistantToolCall> = emptyList(),
+    val attachments: List<AssistantFile> = emptyList(),
+    val cards: List<AssistantCard> = emptyList(),
     @SerialName("created_at") val createdAt: String = "",
 )
 
@@ -844,6 +889,7 @@ data class AssistantHome(
     val unread: Int = 0,
     val provider: String = "",
     val policies: List<AssistantPolicy> = emptyList(),
+    val activity: AssistantActivity = AssistantActivity(),
 )
 
 @Serializable

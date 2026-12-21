@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clockLabel, filterBots, pendingApproval, statusLabel, toolLabel, type AssistantBot } from './assistant';
+import { clockLabel, composerSends, filterBots, filterMessages, pendingApproval, statusLabel, toolLabel, voiceSupport, type AssistantBot, type AssistantMessage } from './assistant';
 
 describe('assistant', () => {
   it('repère la dernière carte d’accord et ignore les lectures', () => {
@@ -44,5 +44,21 @@ describe('assistant', () => {
     expect(clockLabel(sameDay, now)).toMatch(/\d{2}:\d{2}/);
     expect(clockLabel(otherDay, now)).not.toBe(clockLabel(sameDay, now));
     expect(clockLabel('', now)).toBe('');
+  });
+
+  it('bascule l’appel vers envoyer et filtre le fil sans réseau', () => {
+    expect(composerSends('')).toBe(false);
+    expect(composerSends('  ')).toBe(false);
+    expect(composerSends('salut')).toBe(true);
+    const messages: AssistantMessage[] = [
+      { id: '1', role: 'user', content: 'photo du jardin', tool_calls: [], attachments: [{ id: 'f', name: 'jardin.jpg', mime: 'image/jpeg', size_bytes: 10 }], created_at: '' },
+      { id: '2', role: 'assistant', content: 'Noté.', tool_calls: [], cards: [{ kind: 'choice', prompt: 'On démarre ?', options: [{ id: 'a', label: 'Plus tard' }] }], created_at: '' },
+    ];
+    expect(filterMessages(messages, 'jardin').map((m) => m.id)).toEqual(['1']);
+    expect(filterMessages(messages, 'démarre').map((m) => m.id)).toEqual(['2']);
+    expect(filterMessages(messages, '').length).toBe(2);
+    expect(voiceSupport(null)).toEqual({ listen: false, speak: false });
+    expect(voiceSupport({ speechSynthesis: {} })).toEqual({ listen: false, speak: true });
+    expect(voiceSupport({ webkitSpeechRecognition: function Recognition() {}, speechSynthesis: {} }).listen).toBe(true);
   });
 });

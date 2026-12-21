@@ -15,11 +15,44 @@ export type AssistantToolCall = {
   result?: AssistantToolResult | null;
 };
 
+export type AssistantFile = {
+  id: string;
+  name: string;
+  mime: string;
+  size_bytes: number;
+  created_at?: string;
+};
+
+export type AssistantChoice = {
+  id: string;
+  label: string;
+};
+
+export type AssistantCard = {
+  kind: string;
+  prompt: string;
+  options: AssistantChoice[];
+};
+
+export type AssistantActivity = {
+  running: boolean;
+  turns: { id: string; status: string; kind: string }[];
+};
+
+export type AssistantTemplate = {
+  name: string;
+  shape: string;
+  color: string;
+  routines: { name: string; prompt: string; cron: string; timezone: string }[];
+};
+
 export type AssistantMessage = {
   id: string;
   role: string;
   content: string;
   tool_calls: AssistantToolCall[];
+  attachments?: AssistantFile[];
+  cards?: AssistantCard[];
   created_at: string;
 };
 
@@ -82,6 +115,7 @@ export type AssistantHome = {
   notices: AssistantNotice[];
   unread: number;
   policies: AssistantPolicy[];
+  activity?: AssistantActivity;
 };
 
 export const BOT_SHAPES = [
@@ -205,6 +239,39 @@ export function accountInitials(name: string, email: string): string {
   const letters =
     parts.length >= 2 ? `${parts[0][0]}${parts[1][0]}` : source.slice(0, 2);
   return letters.toUpperCase();
+}
+
+/** Le bouton d'appel devient Envoyer dès qu'il y a du texte. */
+export function composerSends(draft: string): boolean {
+  return draft.trim().length > 0;
+}
+
+/** Recherche locale dans le fil déjà chargé. */
+export function filterMessages(messages: AssistantMessage[], query: string): AssistantMessage[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return messages;
+  return messages.filter((message) => {
+    if (message.content.toLowerCase().includes(q)) return true;
+    if (message.attachments?.some((file) => file.name.toLowerCase().includes(q))) return true;
+    return Boolean(
+      message.cards?.some(
+        (card) =>
+          card.prompt.toLowerCase().includes(q) ||
+          card.options.some((option) => option.label.toLowerCase().includes(q)),
+      ),
+    );
+  });
+}
+
+/** Reconnaissance et synthèse, sans supposer un navigateur précis. */
+export function voiceSupport(
+  win: { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown; speechSynthesis?: unknown } | null | undefined,
+): { listen: boolean; speak: boolean } {
+  if (!win) return { listen: false, speak: false };
+  return {
+    listen: Boolean(win.SpeechRecognition || win.webkitSpeechRecognition),
+    speak: Boolean(win.speechSynthesis),
+  };
 }
 
 export function statusLabel(status: string | null | undefined): string {
