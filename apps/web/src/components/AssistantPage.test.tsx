@@ -127,7 +127,30 @@ describe('AssistantPage', () => {
 
   it('crée un bot depuis un seul écran, sans choix de modèle', async () => {
     api.assistantHome.mockResolvedValue({ data: lobby });
-    api.assistantCreateBot.mockResolvedValue({ data: lobby });
+    api.assistantCreateBot.mockResolvedValue({
+      data: {
+        ...lobby,
+        opened: {
+          thread: { id: 'th-nova', title: 'Assistant', bot_id: 'bot-nova' },
+          bot: {
+            id: 'bot-nova',
+            name: 'Nova',
+            shape: 'heart',
+            color: 'teal',
+            pinned: false,
+            unread: false,
+            preview: '',
+            updated_at: '2026-12-21T19:00:00Z',
+          },
+          messages: [],
+          routines: [],
+          notices: [],
+          unread: 0,
+          policies: [],
+          activity: { running: true, turns: [{ id: 'turn-1', status: 'queued', kind: 'intro' }] },
+        },
+      },
+    });
     const view = render(<AssistantPage />);
     fireEvent.click(await view.findByRole('button', { name: 'Créer un bot' }));
     expect(view.getByText('Créer un nouveau Bot')).toBeTruthy();
@@ -139,6 +162,32 @@ describe('AssistantPage', () => {
     await waitFor(() =>
       expect(api.assistantCreateBot).toHaveBeenCalledWith({ name: 'Nova', shape: 'heart', color: 'teal' }),
     );
+    expect(await view.findByLabelText('En cours')).toBeTruthy();
+    expect(view.getByPlaceholderText('Demander à Nova')).toBeTruthy();
+    expect(view.queryByText(/modèle/i)).toBeNull();
+  });
+
+  it('rend le gras du message sans astérisques', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    api.assistantOpenBot.mockResolvedValue({
+      data: {
+        ...home,
+        messages: [
+          {
+            id: 'm-md',
+            role: 'assistant',
+            content: '1. **Que signifie TAD ?**',
+            created_at: '2026-12-19T08:00:00Z',
+            tool_calls: [],
+          },
+        ],
+      },
+    });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Brise' }));
+    expect(await view.findByText('Que signifie TAD ?')).toBeTruthy();
+    expect(view.container.querySelector('strong')?.textContent).toContain('Que signifie TAD ?');
+    expect(view.container.textContent).not.toContain('**');
   });
 
   it('ouvre les réglages en cartes courtes', async () => {

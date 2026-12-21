@@ -170,7 +170,23 @@ function AssistantBody() {
       setLobby(r.data);
       writeJson(LOBBY_KEY, r.data);
       setName('');
-      setView('lobby');
+      const opened = r.data.opened;
+      if (opened?.thread?.id) {
+        const waiting = !(opened.messages || []).some((message) => message.role === 'assistant');
+        const home = {
+          ...opened,
+          // Tant que l'accueil n'est pas là, on affiche les points et on relit le fil.
+          activity: waiting
+            ? { running: true, turns: opened.activity?.turns ?? [] }
+            : (opened.activity ?? { running: false, turns: [] }),
+        };
+        setHome(home);
+        const id = opened.bot?.id || opened.thread.bot_id || opened.thread.id;
+        writeJson(chatKey(id), home);
+        setView('chat');
+      } else {
+        setView('lobby');
+      }
     } catch (err) {
       toast.push({ title: 'Création impossible', detail: (err as Error).message, tone: 'danger' });
     } finally {

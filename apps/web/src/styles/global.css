@@ -61,6 +61,13 @@ a {
   text-decoration: revert-layer;
 }
 
+/* Bulles de l'assistant : un lien doit se voir, malgré la règle `a` ci-dessus. */
+.df-md a {
+  color: #075985;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 code,
 pre {
   font-family: var(--font-mono);

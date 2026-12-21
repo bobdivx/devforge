@@ -13,6 +13,7 @@ import {
 } from '../../lib/assistant';
 import { copyText } from '../../lib/clipboard';
 import { cn } from '../../lib/cn';
+import { Markdown } from '../../lib/markdown';
 import { useToast } from '../ui';
 import { BotGlyph } from './BotGlyph';
 
@@ -130,6 +131,11 @@ export function ChatView({
 
   function adopt(next: typeof home) {
     const known = new Set(next.messages.map((message) => message.id));
+    const before = new Set(
+      homeRef.current.messages.filter((message) => message.role === 'assistant').map((message) => message.id),
+    );
+    const arrived = next.messages.some((message) => message.role === 'assistant' && !before.has(message.id));
+    if (arrived && homeRef.current.activity?.running) buzz();
     const local = inflight.current > 0
       ? homeRef.current.messages.filter((message) => message.id.startsWith('local-') && !known.has(message.id))
       : [];
@@ -149,12 +155,12 @@ export function ChatView({
   useEffect(() => {
     const el = scroller.current;
     if (el && sheet !== 'search') el.scrollTop = el.scrollHeight;
-  }, [home.messages.length, running, sheet]);
+  }, [home.messages.length, home.messages.at(-1)?.id, home.messages.at(-1)?.content.length, running, sheet]);
 
   useEffect(() => {
     if (!running) return;
     let alive = true;
-    const timer = window.setInterval(async () => {
+    const pull = async () => {
       try {
         const current = homeRef.current;
         const r = await api.assistantThread(current.thread.id);
@@ -163,7 +169,9 @@ export function ChatView({
       } catch {
         /* le tour suivant reprend */
       }
-    }, 1200);
+    };
+    void pull();
+    const timer = window.setInterval(() => void pull(), 1200);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -408,7 +416,7 @@ export function ChatView({
   return (
     <div class="relative flex min-h-[78vh] flex-1 flex-col">
       <style>{CSS}</style>
-      <div ref={scroller} class="flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-28 pt-20">
+      <div ref={scroller} class="flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-40 pt-20">
         {shown.map((message) => (
           <MessageBubble key={message.id} message={message} onChoose={(label) => void sendText(label, [])} onDecide={decide} />
         ))}
@@ -650,8 +658,13 @@ function MessageBubble({
   return (
     <div class={cn('df-bubble max-w-[92%]', mine ? 'self-end' : 'self-start')}>
       {(message.content || (message.attachments && message.attachments.length > 0)) && (
-        <div class={cn('rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap', mine ? 'bg-zinc-200 text-zinc-900' : 'bg-[var(--ab-card)]')}>
-          {message.content}
+        <div class={cn('rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed', mine ? 'bg-zinc-200 text-zinc-900' : 'bg-[var(--ab-card)]')}>
+          {message.content ? (
+            <Markdown
+              text={message.content}
+              class="df-md min-w-0 space-y-2 break-words text-sm leading-relaxed [&_a]:font-medium [&_a]:text-sky-800 [&_a]:underline [&_code]:rounded [&_code]:bg-black/10 [&_code]:px-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-x-auto [&_ul]:list-disc [&_ul]:pl-5"
+            />
+          ) : null}
           {message.attachments?.map((file) => <AttachmentView key={file.id} file={file} />)}
         </div>
       )}

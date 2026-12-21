@@ -21,14 +21,13 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -58,7 +57,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -113,12 +111,9 @@ fun assistantPalette(appearance: String): AssistantPalette {
 }
 
 @Composable
-fun Modifier.assistantInsets(): Modifier {
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    return this
-        .statusBarsPadding()
-        .then(if (imeVisible) Modifier.imePadding() else Modifier.navigationBarsPadding())
-}
+fun Modifier.assistantInsets(): Modifier = this
+    .statusBarsPadding()
+    .navigationBarsPadding()
 
 @Composable
 fun AssistantShell(
@@ -309,6 +304,7 @@ fun AssistantCreateView(
             }
             Text("Créer un nouveau Bot", color = palette.ink, fontSize = 16.sp, fontWeight = FontWeight.Medium)
         }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
         Box(Modifier.fillMaxWidth().padding(top = 36.dp), contentAlignment = Alignment.Center) {
             BotGlyph(shape, color, 112.dp, selected = true)
         }
@@ -356,7 +352,7 @@ fun AssistantCreateView(
                 )
             }
         }
-        Spacer(Modifier.weight(1f))
+        }
         Box(
             Modifier
                 .fillMaxWidth()

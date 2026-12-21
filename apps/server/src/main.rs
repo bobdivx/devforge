@@ -9,6 +9,7 @@ mod agent_runs;
 mod android_routes;
 mod assistant;
 mod assistant_live;
+mod assistant_web;
 mod auth_routes;
 mod auto_deploy;
 mod auto_deploy_guard;

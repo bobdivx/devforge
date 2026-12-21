@@ -54,6 +54,23 @@ class AssistantChatTest {
     }
 
     @Test
+    fun markdownRendersBoldListsLinksAndCodeWithoutAsterisks() {
+        val blocks = parseAssistantMarkdown(
+            "1. **Que signifie TAD ?**\n\nVoir [Tesla](https://example.com/t) et `fsd`.\n\n```\n0 9 * * *\n```",
+        )
+        val numbered = blocks[0] as MdBlock.Numbered
+        assertEquals(1, numbered.n)
+        assertTrue(numbered.spans.any { it is MdSpan.Bold && (it as MdSpan.Bold).text.contains("TAD") })
+        val para = blocks[1] as MdBlock.Paragraph
+        assertTrue(para.spans.any { it is MdSpan.Link && (it as MdSpan.Link).url.startsWith("https://") })
+        assertTrue(para.spans.any { it is MdSpan.Code && (it as MdSpan.Code).text == "fsd" })
+        assertTrue(blocks.any { it is MdBlock.Code && (it as MdBlock.Code).text.contains("0 9") })
+        val flat = blocks.joinToString(" ") { it.toString() }
+        assertFalse(flat.contains("**"))
+        assertTrue(threadBottomClearanceDp() >= 140)
+    }
+
+    @Test
     fun rmsMapsToALevelBetweenZeroAndOne() {
         assertEquals(0f, levelFromRms(-8f))
         assertEquals(1f, levelFromRms(20f))

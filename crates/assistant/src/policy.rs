@@ -30,13 +30,16 @@ const LOCAL_READ: &[&str] = &[
     "mcp_list_tools",
     "routine_list",
     "routine_runs",
+    "web_search",
+    "web_fetch",
+    // Une veille se crée tout de suite : elle se modifie ou se retire ensuite.
+    "routine_upsert",
 ];
 
 /// Outils locaux qui écrivent, effacent ou lancent quelque chose.
 const LOCAL_WRITE: &[&str] = &[
     "memory_write",
     "memory_forget",
-    "routine_upsert",
     "routine_delete",
     "routine_trigger",
 ];
@@ -166,6 +169,13 @@ mod tests {
     fn local_reads_pass_and_writes_wait() {
         assert!(!requires_approval("memory_search", &json!({}), &[]));
         assert!(!requires_approval("routine_list", &json!({}), &[]));
+        assert!(!requires_approval("web_search", &json!({"query": "TAD Tesla"}), &[]));
+        assert!(!requires_approval("web_fetch", &json!({"url": "https://example.com"}), &[]));
+        assert!(!requires_approval(
+            "routine_upsert",
+            &json!({"name": "Veille", "prompt": "Dis s'il y a du nouveau.", "cron": "0 9 * * *"}),
+            &[]
+        ));
         assert!(requires_approval("memory_write", &json!({"content": "x"}), &[]));
         assert!(requires_approval("memory_forget", &json!({"uuid": "a"}), &[]));
         assert!(requires_approval("routine_delete", &json!({}), &[]));

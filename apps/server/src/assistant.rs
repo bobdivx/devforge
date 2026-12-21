@@ -20,7 +20,7 @@ use devforge_assistant::{
     new_webhook_token, requires_approval, system_prompt, token_hash, validate_routine,
     AlertKind, Engine, LoopOutcome, RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
 };
-use devforge_llm::ChatMessage;
+use devforge_llm::{ChatMessage, ChatRequest};
 use devforge_shared::log_redact::redact_log_text;
 use devforge_shared::redact::redact_json;
 use devforge_shared::ToolDefinition;
@@ -733,6 +733,8 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         "routine_runs" => routine_runs_json(&host.state, &host.user, &args).await,
         "routine_upsert" => routine_upsert_tool(host, &args).await,
         "routine_delete" => routine_delete_tool(host, &args).await,
+        "web_search" => Ok(crate::assistant_web::web_search(&arg(&args, "query")).await),
+        "web_fetch" => Ok(crate::assistant_web::web_fetch(&arg(&args, "url")).await),
         "routine_trigger" => {
             if host.depth > 0 {
                 return Ok(json!({"ok": false, "error": "Déjà dans une routine : je ne lance pas une routine depuis une routine."}));
@@ -1503,6 +1505,85 @@ async fn workspace_of_thread(state: &AppState, thread_id: &str) -> Result<String
     row.map(|(w,)| w).ok_or_else(|| "Discussion introuvable.".into())
 }
 
+/// Consigne du premier tour : le modèle se présente à partir du nom, sans texte figé.
+fn intro_instructions(name: &str) -> String {
+    format!(
+        "C'est l'ouverture du bot « {name} ». Personne n'a encore écrit. \
+Présente-toi en une phrase à partir de ce nom, propose deux ou trois idées concrètes \
+de ce que tu peux suivre ou automatiser pour ce sujet, et demande ce qu'il veut te confier en premier. \
+Si deux ou trois départs évidents existent, ajoute une carte df-card. \
+N'appelle aucun outil. Reste bref."
+    )
+}
+
+/// Une phrase si le modèle ne répond pas. Pas un pavé.
+fn intro_fallback(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "Dis-moi ce que tu veux me confier en premier.".into()
+    } else {
+        format!("Je suis {name}, dis-moi ce que tu veux me confier en premier.")
+    }
+}
+
+fn settle_intro(name: &str, raw: &str) -> (String, Value) {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.contains("Mode sans LLM") || raw.starts_with("[stub LLM]") {
+        return (intro_fallback(name), json!([]));
+    }
+    let (visible, cards) = crate::assistant_live::split_cards(raw);
+    if visible.trim().is_empty() {
+        (intro_fallback(name), cards)
+    } else {
+        (visible, cards)
+    }
+}
+
+async fn compose_intro_reply(llm: &dyn devforge_llm::LlmProvider, name: &str) -> (String, Value) {
+    let messages = vec![
+        ChatMessage::system(system_prompt()),
+        ChatMessage::system(intro_instructions(name)),
+        ChatMessage::user("Présente-toi."),
+    ];
+    match llm
+        .chat(ChatRequest {
+            messages,
+            tools: vec![],
+            temperature: 0.4,
+        })
+        .await
+    {
+        Ok(turn) => settle_intro(name, &turn.content),
+        Err(_) => (intro_fallback(name), json!([])),
+    }
+}
+
+async fn generate_intro(
+    state: &AppState,
+    user: &str,
+    thread_id: &str,
+    bot_id: &str,
+    payload_json: &str,
+) -> Result<(), String> {
+    let rows = load_messages(state, thread_id, 8).await.map_err(|e| e.message)?;
+    if rows.iter().any(|m| m.role == "assistant") {
+        return Ok(());
+    }
+    let name = serde_json::from_str::<Value>(payload_json)
+        .ok()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Assistant".into());
+    let (llm, _mode) = state.llm_for_user(user).await;
+    let (visible, cards) = compose_intro_reply(llm.as_ref(), &name).await;
+    save_message_rich(state, thread_id, "assistant", &visible, &json!([]), &json!([]), &cards)
+        .await
+        .map_err(|e| e.message)?;
+    touch_thread(state, thread_id, None).await;
+    mark_bot_read(state, bot_id).await;
+    Ok(())
+}
+
 /// Génère la réponse d'un tour déjà enregistré. Le message utilisateur est déjà en base.
 async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String> {
     let row: Option<(String, String, String, String, String, String, String)> = sqlx::query_as(
@@ -1518,6 +1599,9 @@ async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String
     };
     if kind == "decision" {
         return apply_decision(state, &user, &thread_id, &bot_id, &approval_id, &payload_json).await;
+    }
+    if kind == "intro" {
+        return generate_intro(state, &user, &thread_id, &bot_id, &payload_json).await;
     }
     let workspace = workspace_of_thread(state, &thread_id).await?;
     let rows = load_messages(state, &thread_id, 40).await.map_err(|e| e.message)?;
@@ -1617,6 +1701,8 @@ fn policies_json(policies: &[ToolPolicy]) -> Value {
         "routine_upsert",
         "routine_delete",
         "routine_trigger",
+        "web_search",
+        "web_fetch",
     ];
     Value::Array(
         tools
@@ -2935,8 +3021,59 @@ async fn create_bot(
     }
     let first = count.0 == 0;
     let id = insert_bot(&state, &idn, &name, shape, color, first, first).await?;
-    insert_thread(&state, &idn, &id).await?;
-    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
+    let thread = insert_thread(&state, &idn, &id).await?;
+    if queue_intro_turn(&state.pool, &idn.user, &thread.id, &id, &name)
+        .await
+        .map_err(ApiError::from)?
+    {
+        kick(state.clone());
+    }
+    let mut data = lobby(&state, &idn).await?;
+    data["opened"] = payload(&state, &idn, &thread.id).await?;
+    Ok(Json(json!({"data": data})))
+}
+
+/// Premier tour seulement si le fil n'a aucun message (pas le bot rétro-migré).
+async fn queue_intro_turn(
+    pool: &sqlx::PgPool,
+    user: &str,
+    thread_id: &str,
+    bot_id: &str,
+    name: &str,
+) -> Result<bool, sqlx::Error> {
+    let messages: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM assistant_messages WHERE thread_id = $1")
+            .bind(thread_id)
+            .fetch_one(pool)
+            .await?;
+    if messages.0 > 0 {
+        return Ok(false);
+    }
+    let existing: (i64,) = sqlx::query_as(
+        r#"SELECT COUNT(*) FROM assistant_turns
+           WHERE thread_id = $1 AND kind = 'intro' AND status IN ('queued', 'running', 'done')"#,
+    )
+    .bind(thread_id)
+    .fetch_one(pool)
+    .await?;
+    if existing.0 > 0 {
+        return Ok(false);
+    }
+    let id = Uuid::new_v4().to_string();
+    let payload = json!({"name": name}).to_string();
+    sqlx::query(
+        r#"INSERT INTO assistant_turns
+           (id, thread_id, user_uuid, bot_id, user_message_id, approval_id, kind, status, payload_json)
+           VALUES ($1, $2, $3, $4, '', '', 'intro', 'queued', $5)"#,
+    )
+    .bind(&id)
+    .bind(thread_id)
+    .bind(user)
+    .bind(bot_id)
+    .bind(&payload)
+    .execute(pool)
+    .await?;
+    Ok(true)
 }
 
 async fn open_bot(
@@ -3148,5 +3285,101 @@ mod due_tests {
         .await
         .unwrap();
         assert_eq!(cols.0, 2);
+        let intros: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM assistant_turns WHERE kind = 'intro'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(intros.0, 0, "un fil déjà rempli ne reçoit pas d'accueil");
+    }
+
+    #[test]
+    fn intro_prompt_uses_the_name_and_stays_short_on_failure() {
+        let prompt = super::intro_instructions("TAD tesla");
+        assert!(prompt.contains("TAD tesla"));
+        assert!(prompt.contains("df-card"));
+        assert!(!prompt.to_lowercase().contains("mémoire durable"));
+        let line = super::intro_fallback("TAD tesla");
+        assert_eq!(line.chars().filter(|c| *c == '.').count(), 1);
+        assert!(line.contains("TAD tesla"));
+        assert!(line.chars().count() < 90);
+        let (visible, cards) = super::settle_intro(
+            "TAD tesla",
+            "Je suis TAD tesla.\n```df-card\n{\"kind\":\"choice\",\"prompt\":\"On commence par quoi ?\",\"options\":[{\"id\":\"prix\",\"label\":\"Le prix\"},{\"id\":\"actu\",\"label\":\"L'actu\"}]}\n```",
+        );
+        assert!(visible.contains("TAD tesla"));
+        assert!(!visible.contains("df-card"));
+        assert_eq!(cards[0]["options"][0]["label"], "Le prix");
+        let (down, empty) = super::settle_intro("TAD tesla", "[stub LLM] Mode sans LLM actif.");
+        assert_eq!(down, super::intro_fallback("TAD tesla"));
+        assert!(empty.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_down_model_still_opens_with_one_sentence() {
+        struct Down;
+        #[async_trait::async_trait]
+        impl devforge_llm::LlmProvider for Down {
+            fn name(&self) -> &str {
+                "down"
+            }
+            async fn chat(
+                &self,
+                _: devforge_llm::ChatRequest,
+            ) -> devforge_shared::Result<devforge_llm::AssistantTurn> {
+                Err(devforge_shared::DevForgeError::Message("timeout".into()))
+            }
+        }
+        let (text, cards) = super::compose_intro_reply(&Down, "TAD tesla").await;
+        assert_eq!(text, super::intro_fallback("TAD tesla"));
+        assert!(cards.as_array().unwrap().is_empty());
+        let scripted = devforge_llm::ScriptedLlmProvider::new(vec![devforge_llm::ScriptedLlmProvider::text(
+            "Je suis TAD tesla. Je peux suivre le prix.",
+        )]);
+        let (text, _) = super::compose_intro_reply(&scripted, "TAD tesla").await;
+        assert!(text.contains("prix"));
+        let seen = scripted.requests();
+        let blob = seen[0]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(blob.contains("TAD tesla"));
+    }
+
+    #[tokio::test]
+    async fn intro_turn_is_queued_only_on_an_empty_thread() {
+        let pool = devforge_database::ephemeral_pg().await;
+        super::migrate(&pool).await.expect("schéma");
+        sqlx::query(
+            "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ('t-old', 'u1', 'w1', 'Assistant', 'b-old')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_messages (id, thread_id, role, content) VALUES ('m-old', 't-old', 'assistant', 'Déjà là')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!super::queue_intro_turn(&pool, "u1", "t-old", "b-old", "Assistant").await.unwrap());
+        sqlx::query(
+            "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ('t-new', 'u1', 'w1', 'Assistant', 'b-new')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(super::queue_intro_turn(&pool, "u1", "t-new", "b-new", "TAD tesla").await.unwrap());
+        assert!(!super::queue_intro_turn(&pool, "u1", "t-new", "b-new", "TAD tesla").await.unwrap());
+        let row: (String, String) = sqlx::query_as(
+            "SELECT kind, status FROM assistant_turns WHERE thread_id = 't-new'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("intro".into(), "queued".into()));
     }
 }

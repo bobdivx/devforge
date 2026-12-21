@@ -31,6 +31,7 @@ import app.jeser.devforge.BuildConfig
 import app.jeser.devforge.notify.Notifier
 import app.jeser.devforge.notify.PrefsNotifSettings
 import app.jeser.devforge.ui.apps.AppsScreen
+import app.jeser.devforge.ui.assistant.AssistantPane
 import app.jeser.devforge.ui.assistant.AssistantScreen
 import app.jeser.devforge.ui.assistant.AssistantViewModel
 import app.jeser.devforge.ui.apps.AppsUiState
@@ -222,6 +223,7 @@ fun HomeShell(
     /** Écran ouvert par-dessus l'onglet (page d'app, mémoire…) ; la navigation reste visible. */
     screen: (@Composable (Modifier) -> Unit)? = null,
 ) {
+    var assistantImmersive by rememberSaveable { mutableStateOf(false) }
     val badges = mapOf(
         HomeTab.Assistant to hub.alerts.count { it.kind.startsWith("assistant_") },
         HomeTab.Braise to hub.waiting.size,
@@ -239,7 +241,12 @@ fun HomeShell(
                     if (g == null) {
                         Text("Assistant", color = DfColors.InkMuted, modifier = Modifier.padding(24.dp))
                     } else {
-                        AssistantRoute(g, onOpenMemory = onOpenMemory, modifier = Modifier.fillMaxSize())
+                        AssistantRoute(
+                            g,
+                            onOpenMemory = onOpenMemory,
+                            onImmersive = { assistantImmersive = it },
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
                 }
                 HomeTab.Braise -> BraiseScreen(hub, onRefresh = onRefreshBraise, onOpen = onOpen, onOpenDraft = onOpenDraft)
@@ -250,7 +257,8 @@ fun HomeShell(
             }
         }
     }
-    MainNavFrame(tab = tab, onTab = onTab, badges = badges, content = content)
+    val immersive = tab == HomeTab.Assistant && assistantImmersive
+    MainNavFrame(tab = tab, onTab = onTab, badges = badges, hideBottomBar = immersive, content = content)
 }
 
 /**
@@ -262,9 +270,14 @@ fun MainNavFrame(
     tab: HomeTab,
     onTab: (HomeTab) -> Unit,
     badges: Map<HomeTab, Int> = emptyMap(),
+    hideBottomBar: Boolean = false,
     content: @Composable (Modifier) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().background(DfColors.Bg)) {
+        val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
+        val aboveKeyboard = Modifier.windowInsetsPadding(
+            WindowInsets.ime.union(WindowInsets.navigationBars).only(WindowInsetsSides.Bottom),
+        )
         if (maxWidth >= 600.dp) {
             Row(Modifier.fillMaxSize()) {
                 NavigationRail(
@@ -285,18 +298,21 @@ fun MainNavFrame(
                 }
                 VerticalDivider(color = DfColors.Line)
                 // Le rail gère le bord gauche : le contenu ne le réserve pas une 2e fois.
-                content(Modifier.weight(1f).fillMaxHeight().consumeWindowInsets(WindowInsets.systemBars.only(WindowInsetsSides.Start)))
+                content(
+                    Modifier.weight(1f).fillMaxHeight().then(aboveKeyboard)
+                        .consumeWindowInsets(WindowInsets.systemBars.only(WindowInsetsSides.Start)),
+                )
             }
         } else {
-            // Hauteur réelle du clavier (isImeVisible vaut vrai tant qu'aucun inset n'est reçu).
-            val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            // La barre se cache en conversation et dès que le clavier s'ouvre.
+            val showBar = !hidePhoneNav(hideBottomBar, imeBottom)
             Column(Modifier.fillMaxSize()) {
-                // La barre du bas gère l'encoche de navigation : le contenu ne la réserve pas une 2e fois.
                 content(
-                    Modifier.weight(1f).fillMaxWidth()
-                        .then(if (imeOpen) Modifier else Modifier.consumeWindowInsets(WindowInsets.navigationBars)),
+                    Modifier.weight(1f).fillMaxWidth().then(
+                        if (showBar) Modifier.consumeWindowInsets(WindowInsets.navigationBars) else aboveKeyboard,
+                    ),
                 )
-                if (!imeOpen) {
+                if (showBar) {
                     NavigationBar(containerColor = DfColors.BgElevated, tonalElevation = 0.dp, modifier = Modifier.testTag("main-nav")) {
                         HomeTab.entries.forEach { t ->
                             NavigationBarItem(
@@ -326,10 +342,18 @@ private fun TabIcon(tab: HomeTab, badge: Int) {
 }
 
 @Composable
-private fun AssistantRoute(graph: AppGraph, onOpenMemory: () -> Unit, modifier: Modifier = Modifier) {
+private fun AssistantRoute(
+    graph: AppGraph,
+    onOpenMemory: () -> Unit,
+    onImmersive: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
     val vm: AssistantViewModel = viewModel(factory = viewModelFactory { initializer { AssistantViewModel(graph) } })
     val state by vm.state.collectAsStateWithLifecycle()
     LaunchedEffect(Unit) { vm.load() }
+    LaunchedEffect(state.pane) {
+        onImmersive(state.pane == AssistantPane.Chat || state.pane == AssistantPane.Create)
+    }
     AssistantScreen(
         state = state,
         onSend = vm::send,

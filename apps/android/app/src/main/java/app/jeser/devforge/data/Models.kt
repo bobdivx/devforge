@@ -768,6 +768,7 @@ data class AssistantLobby(
     val account: AssistantAccount = AssistantAccount(),
     val featured: AssistantBot? = null,
     val bots: List<AssistantBot> = emptyList(),
+    val opened: AssistantHome? = null,
 )
 
 @Serializable

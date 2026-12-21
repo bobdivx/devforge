@@ -990,6 +990,34 @@ fn normalize_chat_base(provider: &str, base_url: &str) -> String {
 const LLM_PROBE_FRESH_SECS: i64 = 600;
 
 /// Même forme que le mode renvoyé par `resolve_llm_provider` : un nom, `chain:a>b`, ou `stub`.
+/// Plus le score est haut, plus le modèle passe devant dans la chaîne automatique.
+/// La priorité configurée ne départage que deux scores égaux.
+fn model_intelligence(name: &str, provider: &str, model: &str) -> i32 {
+    let blob = format!("{name} {provider} {model}").to_ascii_lowercase();
+    let mut score = 40i32;
+    const STRONG: &[&str] = &[
+        "grok-4", "grok-3", "gpt-5", "gpt-4", "o1", "o3", "claude-opus", "claude-sonnet",
+        "claude-4", "gemini-2", "gemini-1.5-pro", "gemini-pro", "deepseek", "mistral-large",
+        "qwen-max", "70b", ":70b",
+    ];
+    const WEAK: &[&str] = &[
+        "mini", "nano", "tiny", "haiku", "flash", ":1b", ":3b", ":7b", ":8b", "phi-",
+    ];
+    if STRONG.iter().any(|s| blob.contains(s)) {
+        score += 50;
+    }
+    if WEAK.iter().any(|s| blob.contains(s)) {
+        score -= 30;
+    }
+    if blob.contains("ollama") && score < 80 {
+        score -= 25;
+    }
+    if provider == "stub" {
+        score = 0;
+    }
+    score
+}
+
 fn llm_label_from_rows(names: &[String]) -> String {
     match names.len() {
         0 => "stub".into(),
@@ -1171,6 +1199,7 @@ async fn resolve_llm_provider(
     .await
     .unwrap_or_default();
 
+    let preferred_was_absent = preferred_id.is_none();
     let now = chrono::Utc::now();
     let now_str = now.to_rfc3339();
     let mut rows = rows;
@@ -1211,6 +1240,7 @@ async fn resolve_llm_provider(
         .collect();
 
     let mut slots: Vec<Option<devforge_llm::ChainEntry>> = Vec::with_capacity(rows.len());
+    let mut scores: Vec<i32> = Vec::with_capacity(rows.len());
     let mut pending: Vec<(usize, LlmProviderRow)> = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let cached = row.healthy != 0 && llm_probe_is_fresh(&row.last_probe_at, now);
@@ -1222,10 +1252,12 @@ async fn resolve_llm_provider(
         if cached && !model.is_empty() && model != "auto" {
             if let Some(entry) = chain_entry_for(&row, model) {
                 tracing::info!(provider = %row.name, model, "LLM sonde récente — réutilisée");
+                scores.push(model_intelligence(&row.name, &row.provider, model));
                 slots.push(Some(entry));
                 continue;
             }
         }
+        scores.push(model_intelligence(&row.name, &row.provider, model));
         slots.push(None);
         pending.push((i, row));
     }
@@ -1272,6 +1304,9 @@ async fn resolve_llm_provider(
             let Some(entry) = chain_entry_for(&row, &probe.resolved_model) else {
                 continue;
             };
+            if let Some(slot) = scores.get_mut(i) {
+                *slot = model_intelligence(&row.name, &row.provider, &probe.resolved_model);
+            }
             tracing::info!(
                 provider = %row.name,
                 model = %probe.resolved_model,
@@ -1282,9 +1317,19 @@ async fn resolve_llm_provider(
         }
     }
 
+    let mut ranked: Vec<(usize, i32, devforge_llm::ChainEntry)> = slots
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, slot)| slot.map(|entry| (i, scores.get(i).copied().unwrap_or(0), entry)))
+        .collect();
+    // Sans préférence explicite (assistant, chat) : le modèle le plus capable passe devant.
+    // Deux scores égaux gardent l'ordre de priorité configuré.
+    if preferred_was_absent && ranked.len() > 1 {
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    }
     let mut chain = Vec::new();
     let mut labels = Vec::new();
-    for entry in slots.into_iter().flatten() {
+    for (_, _, entry) in ranked {
         labels.push(entry.label.clone());
         chain.push(entry);
     }
@@ -1370,6 +1415,15 @@ mod tests {
     }
 
     #[test]
+    fn stronger_models_outrank_a_small_local_one() {
+        let strong = model_intelligence("xAI", "xai", "grok-4");
+        let mini = model_intelligence("Petit", "openai", "gpt-4o-mini");
+        let local = model_intelligence("Ollama NAS", "ollama", "llama3.2:3b");
+        assert!(strong > mini);
+        assert!(mini > local);
+        assert!(model_intelligence("Gemini", "gemini", "gemini-2.5-pro") > local);
+    }
+
     fn fresh_probe_skips_repin_within_ten_minutes() {
         let now = Utc::now();
         let recent = (now - chrono::Duration::seconds(30)).to_rfc3339();
