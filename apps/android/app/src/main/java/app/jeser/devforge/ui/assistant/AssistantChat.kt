@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -18,18 +19,29 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -58,6 +70,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -69,12 +82,15 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.text.BasicTextField
 import app.jeser.devforge.data.AssistantFile
@@ -82,7 +98,31 @@ import app.jeser.devforge.data.AssistantMessage
 import app.jeser.devforge.data.pendingApproval
 import java.io.ByteArrayOutputStream
 
-private enum class Sheet { Profile, Routines, Policies, Library, Rename, Search, Confirm }
+private enum class Sheet { Profile, Routines, Policies, Library, Rename, Search, Confirm, Share }
+
+private val Sheet.key: String
+    get() = when (this) {
+        Sheet.Profile -> "profile"
+        Sheet.Routines -> "routines"
+        Sheet.Policies -> "policies"
+        Sheet.Library -> "library"
+        Sheet.Rename -> "rename"
+        Sheet.Search -> "search"
+        Sheet.Confirm -> "confirm"
+        Sheet.Share -> "share"
+    }
+
+private val Sheet.title: String
+    get() = when (this) {
+        Sheet.Profile -> "Profil"
+        Sheet.Routines -> "Routines"
+        Sheet.Policies -> "Accords"
+        Sheet.Library -> "Bibliothèque"
+        Sheet.Rename -> "Renommer"
+        Sheet.Search -> "Rechercher"
+        Sheet.Confirm -> "Supprimer"
+        Sheet.Share -> "Partager"
+    }
 
 @Composable
 internal fun AssistantConversation(
@@ -180,12 +220,13 @@ internal fun AssistantConversation(
         }
     }
 
-    val messages = filterThread(home?.messages.orEmpty(), if (sheet == Sheet.Search) query else "")
+    val thread = home?.messages.orEmpty()
+    val searched = filterThread(thread, query)
     val list = rememberLazyListState()
-    val lastId = messages.lastOrNull()?.id
-    val lastLen = messages.lastOrNull()?.content?.length ?: 0
+    val lastId = thread.lastOrNull()?.id
+    val lastLen = thread.lastOrNull()?.content?.length ?: 0
     LaunchedEffect(lastId, lastLen, state.home?.activity?.running) {
-        if (messages.isNotEmpty()) list.animateScrollToItem(messages.lastIndex.coerceAtLeast(0), scrollOffset = 20_000)
+        if (thread.isNotEmpty()) list.animateScrollToItem(thread.lastIndex.coerceAtLeast(0), scrollOffset = 20_000)
     }
     var sawRunning by remember { mutableStateOf(false) }
     LaunchedEffect(home?.activity?.running, home?.messages?.lastOrNull { it.role == "assistant" }?.id) {
@@ -206,227 +247,364 @@ internal fun AssistantConversation(
     val pop = fadeIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)) +
         scaleIn(spring(dampingRatio = Spring.DampingRatioMediumBouncy), initialScale = 0.86f)
 
-    Box(modifier.fillMaxSize()) {
-        LazyColumn(
-            state = list,
-            modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 76.dp, bottom = threadBottomClearanceDp().dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            items(messages, key = { it.id }) { message ->
-                var shown by remember(message.id) { mutableStateOf(false) }
-                LaunchedEffect(message.id) { shown = true }
-                AnimatedVisibility(
-                    shown,
-                    enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 4 },
-                ) {
-                    Bubble(message, onDecide, onSend, onFile)
-                }
-            }
-            if (home?.activity?.running == true) {
-                item { Dots(Modifier.testTag("assistant-running")) }
-            }
-        }
-
-        Row(
-            Modifier.fillMaxWidth().padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            RoundButton("Retour", onClick = onBack) {
-                androidx.compose.material3.Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = palette.ink)
-            }
-            Pill(bot?.shape, bot?.color, bot?.name ?: "Bot")
-            RoundButton("Menu", onClick = { haptic(); more = !more; plus = false }) {
-                androidx.compose.material3.Icon(Icons.Filled.MoreHoriz, null, tint = palette.ink)
-            }
-        }
-
-        if (calling) {
-            VoiceBar(
-                shape = bot?.shape,
-                color = bot?.color,
-                level = level,
-                muted = muted,
-                hint = hint,
-                rates = rates,
-                rate = state.prefs.voiceRate,
-                onRates = { rates = !rates },
-                onRate = { haptic(); onVoiceRate(it); rates = false },
-                onMute = {
-                    haptic()
-                    val next = !muted
-                    muted = next
-                    if (next) voice.stopListening() else voice.listen()
-                },
-                onHang = {
-                    haptic()
-                    calling = false
-                    rates = false
-                    hint = ""
-                    voice.stopListening()
-                },
-                modifier = Modifier.padding(top = 64.dp, start = 56.dp, end = 56.dp),
-            )
-        }
-
-        AnimatedVisibility(more, enter = pop, exit = fadeOut() + scaleOut(targetScale = 0.9f), modifier = Modifier.align(Alignment.TopEnd).padding(top = 60.dp, end = 12.dp)) {
-            Menu(Modifier.width(250.dp)) {
-                MenuItem("Voir le profil") { haptic(); more = false; sheet = Sheet.Profile }
-                MenuItem("Renommer") { haptic(); more = false; rename = bot?.name.orEmpty(); sheet = Sheet.Rename }
-                MenuItem("Rechercher dans la conversation") { haptic(); more = false; sheet = Sheet.Search }
-                MenuItem("Bibliothèque") { haptic(); more = false; onLibrary(); sheet = Sheet.Library }
-                MenuItem("Partager comme modèle…") { haptic(); more = false; onShare() }
-                MenuItem("Supprimer", danger = true) { haptic(); more = false; sheet = Sheet.Confirm }
-            }
-        }
-
-        Column(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
-            if (state.pending.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
-                    state.pending.forEach { file ->
-                        Text(
-                            file.name,
-                            color = palette.ink,
-                            fontSize = 12.sp,
-                            modifier = Modifier.clip(CircleShape).background(palette.card).clickable { onRemovePending(file.id) }.padding(horizontal = 12.dp, vertical = 6.dp),
+    val screen = sheet?.takeIf { assistantOverlay(it.key) == AssistantOverlay.Screen }
+    Box(modifier.fillMaxSize().background(palette.bg)) {
+        AnimatedContent(
+            targetState = screen,
+            modifier = Modifier.fillMaxSize(),
+            transitionSpec = {
+                slideInHorizontally(tween(280)) { it / 5 } togetherWith slideOutHorizontally(tween(280)) { -it / 8 }
+            },
+            label = "assistant-cover",
+        ) { current ->
+            if (current == null) {
+                Box(Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = list,
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp).testTag("assistant-thread"),
+                        contentPadding = PaddingValues(top = threadTopClearanceDp().dp, bottom = threadBottomClearanceDp().dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(thread, key = { it.id }) { message ->
+                            var shown by remember(message.id) { mutableStateOf(false) }
+                            LaunchedEffect(message.id) { shown = true }
+                            AnimatedVisibility(
+                                shown,
+                                enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 4 },
+                            ) {
+                                Bubble(message, onDecide, onSend, onFile)
+                            }
+                        }
+                        if (home?.activity?.running == true) {
+                            item { Dots(Modifier.testTag("assistant-running")) }
+                        }
+                    }
+                    EdgeFade(top = true, Modifier.align(Alignment.TopCenter).fillMaxWidth().height(threadTopClearanceDp().dp))
+                    EdgeFade(top = false, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(threadBottomClearanceDp().dp))
+                    Row(
+                        Modifier.fillMaxWidth().padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RoundButton("Retour", onClick = onBack) {
+                            androidx.compose.material3.Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = palette.ink)
+                        }
+                        Pill(bot?.shape, bot?.color, bot?.name ?: "Bot")
+                        RoundButton("Menu", onClick = { haptic(); more = !more; plus = false }) {
+                            androidx.compose.material3.Icon(Icons.Filled.MoreHoriz, null, tint = palette.ink)
+                        }
+                    }
+                    if (calling) {
+                        VoiceBar(
+                            shape = bot?.shape,
+                            color = bot?.color,
+                            level = level,
+                            muted = muted,
+                            hint = hint,
+                            rates = rates,
+                            rate = state.prefs.voiceRate,
+                            onRates = { rates = !rates },
+                            onRate = { haptic(); onVoiceRate(it); rates = false },
+                            onMute = {
+                                haptic()
+                                val next = !muted
+                                muted = next
+                                if (next) voice.stopListening() else voice.listen()
+                            },
+                            onHang = {
+                                haptic()
+                                calling = false
+                                rates = false
+                                hint = ""
+                                voice.stopListening()
+                            },
+                            modifier = Modifier.padding(top = 64.dp, start = 56.dp, end = 56.dp),
                         )
                     }
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RoundButton("Joindre", onClick = { haptic(); plus = !plus; more = false }) {
-                    androidx.compose.material3.Icon(Icons.Filled.Add, null, tint = palette.ink)
-                }
-                Row(
-                    Modifier.weight(1f).height(48.dp).clip(CircleShape).background(palette.field).padding(start = 16.dp, end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BasicTextField(
-                        value = draft,
-                        onValueChange = { draft = it },
-                        textStyle = androidx.compose.ui.text.TextStyle(color = palette.ink, fontSize = 15.sp),
-                        modifier = Modifier.weight(1f).testTag("assistant-draft"),
-                        decorationBox = { inner ->
-                            Box(contentAlignment = Alignment.CenterStart) {
-                                if (draft.isEmpty()) Text("Demander à ${bot?.name ?: "Bot"}", color = palette.faint, fontSize = 15.sp)
-                                inner()
+                    AnimatedVisibility(more, enter = pop, exit = fadeOut() + scaleOut(targetScale = 0.9f), modifier = Modifier.align(Alignment.TopEnd).padding(top = 60.dp, end = 12.dp)) {
+                        Menu(Modifier.width(250.dp)) {
+                            MenuItem("Voir le profil") { haptic(); more = false; sheet = Sheet.Profile }
+                            MenuItem("Renommer") { haptic(); more = false; rename = bot?.name.orEmpty(); sheet = Sheet.Rename }
+                            MenuItem("Rechercher dans la conversation") { haptic(); more = false; sheet = Sheet.Search }
+                            MenuItem("Bibliothèque") { haptic(); more = false; onLibrary(); sheet = Sheet.Library }
+                            MenuItem("Partager comme modèle…") { haptic(); more = false; onShare(); sheet = Sheet.Share }
+                            MenuItem("Supprimer", danger = true) { haptic(); more = false; sheet = Sheet.Confirm }
+                        }
+                    }
+                    Column(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
+                        if (state.pending.isNotEmpty()) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 8.dp)) {
+                                state.pending.forEach { file ->
+                                    AssistantPill(
+                                        label = file.name,
+                                        background = palette.card,
+                                        color = palette.ink,
+                                        onClick = { onRemovePending(file.id) },
+                                    )
+                                }
                             }
-                        },
-                    )
-                    RoundButton("Dicter", size = 36, onClick = {
-                        haptic()
-                        afterMic = "dictate"
-                        askMic.launch(android.Manifest.permission.RECORD_AUDIO)
-                    }) {
-                        androidx.compose.material3.Icon(Icons.Filled.Mic, null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            RoundButton("Joindre", onClick = { haptic(); plus = !plus; more = false }) {
+                                androidx.compose.material3.Icon(Icons.Filled.Add, null, tint = palette.ink)
+                            }
+                            Row(
+                                Modifier.weight(1f).height(48.dp).clip(CircleShape).background(palette.field).padding(start = 16.dp, end = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                BasicTextField(
+                                    value = draft,
+                                    onValueChange = { draft = it },
+                                    textStyle = androidx.compose.ui.text.TextStyle(color = palette.ink, fontSize = 15.sp),
+                                    modifier = Modifier.weight(1f).testTag("assistant-draft"),
+                                    decorationBox = { inner ->
+                                        Box(contentAlignment = Alignment.CenterStart) {
+                                            if (draft.isEmpty()) Text("Demander à ${bot?.name ?: "Bot"}", color = palette.faint, fontSize = 15.sp)
+                                            inner()
+                                        }
+                                    },
+                                )
+                                RoundButton("Dicter", size = 36, onClick = {
+                                    haptic()
+                                    afterMic = "dictate"
+                                    askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+                                }) {
+                                    androidx.compose.material3.Icon(Icons.Filled.Mic, null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            val sends = composerSends(draft) || state.pending.isNotEmpty()
+                            RoundButton(if (sends) "Envoyer" else "Appel", tint = Color(0xFFEC4899), onClick = {
+                                haptic()
+                                if (sends) {
+                                    val text = draft.trim()
+                                    draft = ""
+                                    onSend(text)
+                                } else {
+                                    afterMic = "call"
+                                    askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+                                }
+                            }) {
+                                androidx.compose.material3.Icon(if (sends) Icons.AutoMirrored.Filled.Send else Icons.Filled.Call, null, tint = Color.White)
+                            }
+                        }
+                    }
+                    AnimatedVisibility(plus, enter = pop, exit = fadeOut() + scaleOut(targetScale = 0.92f), modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 72.dp)) {
+                        Menu(Modifier.width(220.dp)) {
+                            MenuItem("Photo ou vidéo") { plus = false; gallery.launch(arrayOf("image/*", "video/*")) }
+                            MenuItem("Prendre la photo") { plus = false; askCamera.launch(android.Manifest.permission.CAMERA) }
+                            MenuItem("Choisir un fichier") { plus = false; docs.launch(arrayOf("*/*")) }
+                        }
+                    }
+                    state.notice?.let { note ->
+                        Text(note, color = palette.muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = threadTopClearanceDp().dp))
+                    }
+                    if (hint.isNotBlank() && !calling) {
+                        Text(hint, color = palette.muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp))
                     }
                 }
-                val sends = composerSends(draft) || state.pending.isNotEmpty()
-                RoundButton(if (sends) "Envoyer" else "Appel", tint = Color(0xFFEC4899), onClick = {
-                    haptic()
-                    if (sends) {
-                        val text = draft.trim()
-                        draft = ""
-                        onSend(text)
-                    } else {
-                        afterMic = "call"
-                        askMic.launch(android.Manifest.permission.RECORD_AUDIO)
+            } else {
+                AssistantCover(
+                    title = current.title,
+                    onBack = {
+                        if (current == Sheet.Search) query = ""
+                        sheet = if (current == Sheet.Routines || current == Sheet.Policies) Sheet.Profile else null
+                    },
+                ) {
+                    if (current != Sheet.Share) {
+                        state.notice?.let { note ->
+                            Text(note, color = palette.muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                        }
                     }
-                }) {
-                    androidx.compose.material3.Icon(if (sends) Icons.AutoMirrored.Filled.Send else Icons.Filled.Call, null, tint = Color.White)
+                    when (current) {
+                        Sheet.Profile -> Menu(Modifier.padding(horizontal = 4.dp, vertical = 8.dp)) {
+                            MenuItem("Mémoire") { onOpenMemory() }
+                            MenuItem("Routines") { sheet = Sheet.Routines }
+                            MenuItem("Accords") { sheet = Sheet.Policies }
+                            MenuItem("Nouveau") { onNewThread(); sheet = null }
+                        }
+                        Sheet.Routines -> Box(Modifier.weight(1f).padding(horizontal = 4.dp)) { routines() }
+                        Sheet.Policies -> Box(Modifier.weight(1f).padding(horizontal = 4.dp)) { policies() }
+                        Sheet.Library -> Column(
+                            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (state.library.isEmpty()) Text("Vide", color = palette.muted)
+                            state.library.forEach { file -> FileRow(file, onFile) }
+                        }
+                        Sheet.Search -> {
+                            BasicTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                textStyle = androidx.compose.ui.text.TextStyle(color = palette.ink, fontSize = 14.sp),
+                                modifier = Modifier.padding(horizontal = 4.dp).fillMaxWidth().clip(CircleShape).background(palette.card).padding(horizontal = 20.dp, vertical = 14.dp).testTag("assistant-search"),
+                                decorationBox = { inner ->
+                                    Box(contentAlignment = Alignment.CenterStart) {
+                                        if (query.isEmpty()) Text("Rechercher", color = palette.faint, fontSize = 14.sp)
+                                        inner()
+                                    }
+                                },
+                            )
+                            LazyColumn(
+                                Modifier.weight(1f).padding(horizontal = 4.dp),
+                                contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                items(searched, key = { it.id }) { message -> Bubble(message, onDecide, onSend, onFile) }
+                                if (searched.isEmpty()) {
+                                    item { Text("Aucun message", color = palette.muted, modifier = Modifier.padding(top = 8.dp)) }
+                                }
+                            }
+                        }
+                        Sheet.Share -> Column(Modifier.padding(horizontal = 4.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            val line = when (state.notice) {
+                                null, "" -> "Copie du modèle…"
+                                "Copié" -> "Le modèle est dans le presse-papiers."
+                                else -> state.notice.orEmpty()
+                            }
+                            Text(line, color = palette.ink)
+                            AssistantPill(
+                                label = "Fermer",
+                                background = palette.field,
+                                color = palette.ink,
+                                onClick = { sheet = null },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        else -> Unit
+                    }
                 }
             }
         }
-
-        AnimatedVisibility(plus, enter = pop, exit = fadeOut() + scaleOut(targetScale = 0.92f), modifier = Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 72.dp)) {
-            Menu(Modifier.width(220.dp)) {
-                MenuItem("Photo ou vidéo") { plus = false; gallery.launch(arrayOf("image/*", "video/*")) }
-                MenuItem("Prendre la photo") { plus = false; askCamera.launch(android.Manifest.permission.CAMERA) }
-                MenuItem("Choisir un fichier") { plus = false; docs.launch(arrayOf("*/*")) }
-            }
-        }
-
-        if (sheet == Sheet.Search) {
-            BasicTextField(
-                value = query,
-                onValueChange = { query = it },
-                textStyle = androidx.compose.ui.text.TextStyle(color = palette.ink, fontSize = 14.sp),
-                modifier = Modifier.padding(top = 68.dp, start = 64.dp, end = 64.dp).fillMaxWidth().clip(CircleShape).background(palette.card).padding(horizontal = 16.dp, vertical = 12.dp).testTag("assistant-search"),
-                decorationBox = { inner ->
-                    Box(contentAlignment = Alignment.CenterStart) {
-                        if (query.isEmpty()) Text("Rechercher", color = palette.faint, fontSize = 14.sp)
-                        inner()
-                    }
-                },
-            )
-        }
-
-        if (sheet != null && sheet != Sheet.Search) {
-            Column(
-                Modifier.fillMaxSize().padding(12.dp).padding(top = 48.dp).clip(RoundedCornerShape(28.dp)).background(palette.bg).padding(12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RoundButton("Fermer", onClick = {
-                        sheet = if (sheet == Sheet.Routines || sheet == Sheet.Policies) Sheet.Profile else null
-                    }) {
-                        androidx.compose.material3.Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = palette.ink)
-                    }
-                    Text(
-                        when (sheet) {
-                            Sheet.Profile -> "Profil"
-                            Sheet.Rename -> "Renommer"
-                            Sheet.Library -> "Bibliothèque"
-                            Sheet.Confirm -> "Supprimer"
-                            Sheet.Routines -> "Routines"
-                            Sheet.Policies -> "Accords"
-                            else -> ""
-                        },
-                        color = palette.ink,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(start = 8.dp),
-                    )
-                }
+        if (assistantOverlay(sheet?.key) == AssistantOverlay.Modal) {
+            AssistantModal(onDismiss = { sheet = null }) {
                 when (sheet) {
-                    Sheet.Profile -> Menu(Modifier.padding(top = 12.dp)) {
-                        MenuItem("Mémoire") { onOpenMemory() }
-                        MenuItem("Routines") { sheet = Sheet.Routines }
-                        MenuItem("Accords") { sheet = Sheet.Policies }
-                        MenuItem("Nouveau") { onNewThread(); sheet = null }
+                    Sheet.Confirm -> {
+                        Text("Supprimer ${bot?.name.orEmpty()} ?", color = palette.ink, fontWeight = FontWeight.Medium)
+                        state.notice?.let { Text(it, color = palette.muted, fontSize = 13.sp) }
+                        AssistantPill(
+                            label = "Supprimer",
+                            background = Color(0xFFEF4444),
+                            color = Color.White,
+                            onClick = onDeleteBot,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        AssistantPill(
+                            label = "Annuler",
+                            background = palette.field,
+                            color = palette.ink,
+                            onClick = { sheet = null },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
-                    Sheet.Routines -> Box(Modifier.weight(1f)) { routines() }
-                    Sheet.Policies -> Box(Modifier.weight(1f)) { policies() }
-                    Sheet.Rename -> Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Sheet.Rename -> {
+                        Text("Renommer", color = palette.ink, fontWeight = FontWeight.Medium)
                         BasicTextField(
                             value = rename,
                             onValueChange = { rename = it.take(32) },
                             textStyle = androidx.compose.ui.text.TextStyle(color = palette.ink),
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.field).padding(16.dp).testTag("assistant-rename"),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(palette.field).padding(horizontal = 20.dp, vertical = 14.dp).testTag("assistant-rename"),
                         )
-                        Text("OK", color = Color(0xFF18181B), modifier = Modifier.clip(CircleShape).background(Color(0xFFE4E4E7)).clickable { onRename(rename.trim()); sheet = null }.padding(vertical = 12.dp).fillMaxWidth(), fontWeight = FontWeight.Medium)
-                    }
-                    Sheet.Library -> Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (state.library.isEmpty()) Text("Vide", color = palette.muted)
-                        state.library.forEach { file ->
-                            FileRow(file, onFile)
-                        }
-                    }
-                    Sheet.Confirm -> Column(Modifier.padding(top = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Supprimer ${bot?.name.orEmpty()} ?", color = palette.ink)
-                        Text("Supprimer", color = Color.White, modifier = Modifier.clip(CircleShape).background(Color(0xFFEF4444)).clickable { onDeleteBot() }.padding(vertical = 12.dp).fillMaxWidth())
-                        Text("Annuler", color = palette.ink, modifier = Modifier.clip(CircleShape).background(palette.field).clickable { sheet = null }.padding(vertical = 12.dp).fillMaxWidth())
+                        state.notice?.let { Text(it, color = palette.muted, fontSize = 13.sp) }
+                        AssistantPill(
+                            label = "OK",
+                            background = Color(0xFFE4E4E7),
+                            color = Color(0xFF18181B),
+                            onClick = { onRename(rename.trim()); sheet = null },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        AssistantPill(
+                            label = "Annuler",
+                            background = palette.field,
+                            color = palette.ink,
+                            onClick = { sheet = null },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                     else -> Unit
                 }
             }
         }
-        state.notice?.let { note ->
-            Text(note, color = palette.muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.TopCenter).padding(top = 62.dp))
+    }
+}
+
+@Composable
+private fun AssistantCover(
+    title: String,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val palette = LocalAssistantPalette.current
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(palette.bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp)
+            .testTag("assistant-cover"),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            RoundButton("Fermer", onClick = onBack) {
+                androidx.compose.material3.Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = palette.ink)
+            }
+            Text(title, color = palette.ink, fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 8.dp))
         }
-        if (hint.isNotBlank() && !calling) {
-            Text(hint, color = palette.muted, fontSize = 12.sp, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp))
+        content()
+    }
+}
+
+@Composable
+private fun AssistantModal(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val palette = LocalAssistantPalette.current
+    val scrim = remember { MutableInteractionSource() }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        Box(Modifier.fillMaxSize().testTag("assistant-modal")) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF000000))
+                    .clickable(interactionSource = scrim, indication = null, onClick = onDismiss),
+            )
+            Box(
+                Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding(),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    Modifier
+                        .padding(horizontal = 24.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(palette.card)
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    content = content,
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun EdgeFade(top: Boolean, modifier: Modifier = Modifier) {
+    val palette = LocalAssistantPalette.current
+    val brush = if (top) {
+        Brush.verticalGradient(0f to palette.bg, 0.62f to palette.bg, 1f to Color.Transparent)
+    } else {
+        Brush.verticalGradient(
+            0f to Color.Transparent,
+            0.42f to palette.bg.copy(alpha = 0.72f),
+            0.72f to palette.bg,
+            1f to palette.bg,
+        )
+    }
+    Box(modifier.background(brush).testTag(if (top) "assistant-fade-top" else "assistant-fade-bottom"))
 }
 
 private fun readAndUpload(context: android.content.Context, uri: Uri, onUpload: (String, String, ByteArray) -> Unit, onHeavy: () -> Unit) {
@@ -474,8 +652,18 @@ private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Uni
                 Text("Ton accord est nécessaire", color = palette.ink, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                 Text(pending.result?.messageFr.orEmpty(), color = palette.muted, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
                 Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Approuver", color = Color(0xFF18181B), modifier = Modifier.clip(CircleShape).background(Color(0xFFE4E4E7)).clickable { pending.result?.approvalId?.let { onDecide(it, true) } }.padding(horizontal = 14.dp, vertical = 8.dp))
-                    Text("Refuser", color = palette.ink, modifier = Modifier.clip(CircleShape).background(palette.field).clickable { pending.result?.approvalId?.let { onDecide(it, false) } }.padding(horizontal = 14.dp, vertical = 8.dp))
+                    AssistantPill(
+                        label = "Approuver",
+                        background = Color(0xFFE4E4E7),
+                        color = Color(0xFF18181B),
+                        onClick = { pending.result?.approvalId?.let { onDecide(it, true) } },
+                    )
+                    AssistantPill(
+                        label = "Refuser",
+                        background = palette.field,
+                        color = palette.ink,
+                        onClick = { pending.result?.approvalId?.let { onDecide(it, false) } },
+                    )
                 }
             }
         }
@@ -577,11 +765,11 @@ private fun VoiceBar(
         if (rates) {
             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(0.85f to "Lent", 1f to "Normal", 1.15f to "Rapide").forEach { (value, label) ->
-                    Text(
-                        label,
+                    AssistantPill(
+                        label = label,
+                        background = if (rate == value) Color(0xFFE4E4E7) else palette.field,
                         color = if (rate == value) Color(0xFF18181B) else palette.ink,
-                        fontSize = 12.sp,
-                        modifier = Modifier.clip(CircleShape).background(if (rate == value) Color(0xFFE4E4E7) else palette.field).clickable { onRate(value) }.padding(horizontal = 12.dp, vertical = 8.dp),
+                        onClick = { onRate(value) },
                     )
                 }
             }

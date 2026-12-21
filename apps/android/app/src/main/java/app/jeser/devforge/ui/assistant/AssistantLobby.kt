@@ -4,8 +4,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -135,8 +133,8 @@ fun AssistantShell(
                 targetState = pane,
                 transitionSpec = {
                     val forward = targetState.ordinal >= initialState.ordinal
-                    (fadeIn() + slideInHorizontally { if (forward) it / 5 else -it / 5 })
-                        .togetherWith(fadeOut() + slideOutHorizontally { if (forward) -it / 6 else it / 6 })
+                    slideInHorizontally { if (forward) it / 5 else -it / 5 }
+                        .togetherWith(slideOutHorizontally { if (forward) -it / 6 else it / 6 })
                 },
                 label = "assistant-pane",
             ) { current ->
@@ -162,7 +160,7 @@ fun AssistantLobbyView(
     var grid by rememberSaveable { mutableStateOf(false) }
     val featured = lobby?.featured?.takeIf { filterBots(listOf(it), query).isNotEmpty() }
     val rows = filterBots(lobby?.bots.orEmpty(), query)
-    Box(modifier.fillMaxSize().testTag("assistant-lobby")) {
+    Box(modifier.fillMaxSize().background(palette.bg).testTag("assistant-lobby")) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -295,7 +293,7 @@ fun AssistantCreateView(
     var name by rememberSaveable { mutableStateOf("") }
     var shape by rememberSaveable { mutableStateOf("heart") }
     var color by rememberSaveable { mutableStateOf("teal") }
-    Column(modifier.fillMaxSize().padding(horizontal = 16.dp).testTag("assistant-create-screen")) {
+    Column(modifier.fillMaxSize().background(palette.bg).padding(horizontal = 16.dp).testTag("assistant-create-screen")) {
         Box(Modifier.fillMaxWidth().padding(top = 4.dp), contentAlignment = Alignment.Center) {
             IconButton(onClick = onClose, modifier = Modifier.align(Alignment.CenterStart)) {
                 Box(Modifier.size(40.dp).clip(CircleShape).background(palette.field), contentAlignment = Alignment.Center) {
@@ -353,21 +351,17 @@ fun AssistantCreateView(
             }
         }
         }
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp)
-                .height(52.dp)
-                .clip(CircleShape)
-                .background(Color(0xFFE4E4E7).copy(alpha = if (name.isBlank() || busy) 0.45f else 1f))
-                .clickable(enabled = name.isNotBlank() && !busy) {
-                    buzz()
-                    onCreate(name.trim(), shape, color)
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("Créer", color = Color(0xFF18181B), fontSize = 16.sp, fontWeight = FontWeight.Medium)
-        }
+        AssistantPill(
+            label = "Créer",
+            background = Color(0xFFE4E4E7),
+            color = Color(0xFF18181B),
+            enabled = name.isNotBlank() && !busy,
+            onClick = {
+                buzz()
+                onCreate(name.trim(), shape, color)
+            },
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+        )
     }
 }
 
@@ -387,7 +381,7 @@ fun AssistantSettingsView(
         else -> "Système"
     }
     val language = if (prefs.language == "fr") "Français" else "Système"
-    Column(modifier.fillMaxSize().padding(horizontal = 16.dp).testTag("assistant-settings")) {
+    Column(modifier.fillMaxSize().background(palette.bg).padding(horizontal = 16.dp).testTag("assistant-settings")) {
         IconButton(onClick = onClose) {
             Box(Modifier.size(40.dp).clip(CircleShape).background(palette.field), contentAlignment = Alignment.Center) {
                 Icon(Icons.Filled.Close, contentDescription = "Fermer", tint = palette.ink)
@@ -456,6 +450,29 @@ private fun AccountMark(letters: String, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         Text(letters, color = Color(0xFFF5D76E), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+/** Pilule d'action : le libellé est centré, jamais collé au bord. */
+@Composable
+internal fun AssistantPill(
+    label: String,
+    background: Color,
+    color: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    Box(
+        modifier
+            .clip(CircleShape)
+            .background(if (enabled) background else background.copy(alpha = 0.45f))
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+            .testTag("pill-$label"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = if (enabled) color else color.copy(alpha = 0.55f), fontWeight = FontWeight.Medium, textAlign = TextAlign.Center)
     }
 }
 

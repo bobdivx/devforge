@@ -225,7 +225,7 @@ function AssistantBody() {
         {loading && !lobby ? (
           <div class="flex flex-1 items-center justify-center text-sm text-[var(--ab-muted)]">…</div>
         ) : view === 'create' ? (
-          <form class="df-in flex min-h-[78vh] flex-col px-4 pb-4 pt-3" onSubmit={createBot}>
+          <form class="df-in flex min-h-[78vh] flex-1 flex-col bg-[var(--ab-bg)] px-4 pb-4 pt-3" onSubmit={createBot}>
             <div class="relative flex h-11 items-center justify-center">
               <button type="button" aria-label="Fermer" class="absolute left-0 grid h-10 w-10 place-items-center rounded-full bg-[var(--ab-field)]" onClick={() => setView('lobby')}>
                 ×
@@ -281,7 +281,7 @@ function AssistantBody() {
             <button
               type="submit"
               disabled={busy || !name.trim()}
-              class="mt-auto h-12 w-full rounded-full bg-zinc-200 text-base font-medium text-zinc-900 transition-opacity disabled:opacity-40"
+              class="mt-auto inline-flex min-h-12 w-full items-center justify-center rounded-full bg-zinc-200 px-5 py-3.5 text-center text-base font-medium text-zinc-900 transition-opacity disabled:opacity-40"
             >
               Créer
             </button>
@@ -462,7 +462,7 @@ function Settings({
     onChange({ ...prefs, language: prefs.language === 'system' ? 'fr' : 'system' });
   }
   return (
-    <div class="df-in flex flex-col gap-4 px-4 py-4">
+    <div class="df-in flex min-h-[78vh] flex-1 flex-col gap-4 bg-[var(--ab-bg)] px-4 py-4">
       <button type="button" aria-label="Fermer" class="grid h-10 w-10 place-items-center rounded-full bg-[var(--ab-field)]" onClick={onClose}>
         ×
       </button>
@@ -786,7 +786,7 @@ function Policies({ home, onChanged }: { home: AssistantHome; onChanged: (h: Ass
               disabled={busy}
               aria-pressed={p.requires_approval}
               class={cn(
-                'min-h-11 rounded-full px-3 text-xs font-medium',
+                'inline-flex min-h-11 items-center justify-center rounded-full px-5 py-3.5 text-center text-xs font-medium',
                 p.requires_approval ? 'bg-amber-400/20 text-amber-300' : 'text-[var(--ab-muted)]',
               )}
               onClick={() => setPolicy(p.key, !p.requires_approval)}

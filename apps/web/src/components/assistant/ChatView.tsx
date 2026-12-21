@@ -2,6 +2,8 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../lib/api';
 import {
+  THREAD_TOP_CLEARANCE_PX,
+  assistantOverlay,
   composerSends,
   filterMessages,
   pendingApproval,
@@ -14,10 +16,13 @@ import {
 import { copyText } from '../../lib/clipboard';
 import { cn } from '../../lib/cn';
 import { Markdown } from '../../lib/markdown';
-import { useToast } from '../ui';
+import { Portal, useToast } from '../ui';
 import { BotGlyph } from './BotGlyph';
 
-type Sheet = 'profile' | 'memory' | 'routines' | 'policies' | 'library' | 'rename' | 'search' | 'confirm' | null;
+type Sheet = 'profile' | 'memory' | 'routines' | 'policies' | 'library' | 'rename' | 'search' | 'confirm' | 'share' | null;
+
+const PILL = 'inline-flex w-full items-center justify-center rounded-full px-5 py-3.5 text-center text-sm font-medium';
+const CHIP = 'inline-flex items-center justify-center rounded-full px-5 py-3.5 text-center text-sm font-medium';
 
 const CSS = `
 @keyframes df-pop { from { opacity: 0; transform: scale(.86); } to { opacity: 1; transform: none; } }
@@ -35,6 +40,10 @@ const CSS = `
 .df-dots i { display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 99px; background: currentColor; animation: df-blink 1s ease-in-out infinite; }
 .df-dots i:nth-child(2) { animation-delay: .15s; }
 .df-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes df-screen { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
+.df-screen { animation: df-screen .28s cubic-bezier(.2,.8,.2,1); }
+.df-fade-top { background: linear-gradient(to bottom, var(--ab-bg) 0%, var(--ab-bg) 58%, transparent 100%); }
+.df-fade-bottom { background: linear-gradient(to top, var(--ab-bg) 0%, var(--ab-bg) 46%, transparent 100%); }
 `;
 
 function fileToBase64(file: File): Promise<string> {
@@ -114,6 +123,7 @@ export function ChatView({
   const [rename, setRename] = useState(home.bot?.name || '');
   const [library, setLibrary] = useState<AssistantFile[]>([]);
   const [calling, setCalling] = useState(false);
+  const [shareNote, setShareNote] = useState('');
   const [muted, setMuted] = useState(false);
   const [voiceHint, setVoiceHint] = useState('');
   const [ratesOpen, setRatesOpen] = useState(false);
@@ -379,12 +389,14 @@ export function ChatView({
     if (!home.bot?.id) return;
     buzz();
     setMore(false);
+    setShareNote('Copie du modèle…');
+    setSheet('share');
     try {
       const r = await api.assistantTemplate(home.bot.id);
-      await copyText(JSON.stringify(r.data, null, 2));
-      toast.push({ title: 'Copié', tone: 'ok' });
+      const ok = await copyText(JSON.stringify(r.data, null, 2));
+      setShareNote(ok ? 'Le modèle est dans le presse-papiers.' : 'Copie impossible');
     } catch (err) {
-      toast.push({ title: 'Partage impossible', detail: (err as Error).message, tone: 'danger' });
+      setShareNote((err as Error).message || 'Partage impossible');
     }
   }
 
@@ -413,10 +425,45 @@ export function ChatView({
     }
   }
 
+  const overlay = assistantOverlay(sheet);
+  const chatRoot = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const node = chatRoot.current;
+    if (!node) return;
+    if (overlay === 'modal') node.setAttribute('inert', '');
+    else node.removeAttribute('inert');
+  }, [overlay]);
+
+  function closeCover() {
+    if (sheet === 'memory' || sheet === 'routines' || sheet === 'policies') {
+      setSheet('profile');
+      return;
+    }
+    if (sheet === 'search') setQuery('');
+    setSheet(null);
+  }
+
+  const coverTitle =
+    sheet === 'profile' ? 'Profil'
+    : sheet === 'memory' ? 'Mémoire'
+    : sheet === 'routines' ? 'Routines'
+    : sheet === 'policies' ? 'Accords'
+    : sheet === 'library' ? 'Bibliothèque'
+    : sheet === 'search' ? 'Rechercher'
+    : sheet === 'share' ? 'Partager'
+    : '';
+
   return (
-    <div class="relative flex min-h-[78vh] flex-1 flex-col">
+    <div class="relative flex min-h-[78vh] flex-1 flex-col bg-[var(--ab-bg)]">
       <style>{CSS}</style>
-      <div ref={scroller} class="flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-40 pt-20">
+      {overlay !== 'screen' && (
+      <div ref={chatRoot} class="relative flex min-h-0 flex-1 flex-col" aria-hidden={overlay === 'modal' ? 'true' : undefined}>
+      <div
+        ref={scroller}
+        class="flex flex-1 flex-col gap-3 overflow-y-auto px-4"
+        style={{ paddingTop: THREAD_TOP_CLEARANCE_PX, paddingBottom: 160 }}
+        data-testid="assistant-thread"
+      >
         {shown.map((message) => (
           <MessageBubble key={message.id} message={message} onChoose={(label) => void sendText(label, [])} onDecide={decide} />
         ))}
@@ -426,6 +473,8 @@ export function ChatView({
           </div>
         )}
       </div>
+      <div class="df-fade-top pointer-events-none absolute inset-x-0 top-0 z-10" style={{ height: THREAD_TOP_CLEARANCE_PX }} data-testid="assistant-fade-top" />
+      <div class="df-fade-bottom pointer-events-none absolute inset-x-0 bottom-0 z-10 h-40" data-testid="assistant-fade-bottom" />
 
       <header class="pointer-events-none absolute inset-x-0 top-3 z-20 flex items-start justify-between px-3">
         <button type="button" aria-label="Retour" class="pointer-events-auto grid h-11 w-11 place-items-center rounded-full bg-[var(--ab-field)] text-lg" onClick={onBack}>
@@ -473,7 +522,7 @@ export function ChatView({
                 <button
                   key={label}
                   type="button"
-                  class={cn('rounded-full px-3 py-1.5 text-xs', voiceRate === rate ? 'bg-zinc-200 text-zinc-900' : 'bg-[var(--ab-field)]')}
+                  class={cn(CHIP, voiceRate === rate ? 'bg-zinc-200 text-zinc-900' : 'bg-[var(--ab-field)] text-[var(--ab-ink)]')}
                   onClick={() => {
                     buzz();
                     onVoiceRate(Number(rate));
@@ -497,18 +546,6 @@ export function ChatView({
           <MenuRow label="Partager comme modèle…" icon="share" onClick={() => void share()} />
           <MenuRow label="Supprimer" icon="trash" danger onClick={() => { buzz(); setMore(false); setSheet('confirm'); }} />
         </div>
-      )}
-
-      {sheet === 'search' && (
-        <label class="absolute inset-x-16 top-16 z-30 flex h-11 items-center rounded-full bg-[var(--ab-card)] px-4 shadow-xl">
-          <input
-            value={query}
-            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-            placeholder="Rechercher"
-            aria-label="Rechercher dans la conversation"
-            class="w-full bg-transparent text-sm outline-none"
-          />
-        </label>
       )}
 
       <form
@@ -535,7 +572,7 @@ export function ChatView({
           {pending.length > 0 && (
             <ul class="flex gap-2 overflow-x-auto">
               {pending.map((file) => (
-                <li key={file.id} class="flex items-center gap-2 rounded-full bg-[var(--ab-card)] px-3 py-1 text-xs">
+                <li key={file.id} class="flex items-center gap-2 rounded-full bg-[var(--ab-card)] px-5 py-3.5 text-xs">
                   <span class="max-w-[8rem] truncate">{file.name}</span>
                   <button type="button" aria-label={`Retirer ${file.name}`} onClick={() => setPending((current) => current.filter((item) => item.id !== file.id))}>×</button>
                 </li>
@@ -575,58 +612,103 @@ export function ChatView({
       <input ref={cameraRef} type="file" accept="image/*" capture="environment" class="hidden" aria-label="Prendre la photo" onChange={(e) => void uploadList((e.target as HTMLInputElement).files)} />
       <input ref={fileRef} type="file" class="hidden" aria-label="Choisir un fichier" onChange={(e) => void uploadList((e.target as HTMLInputElement).files)} />
 
-      {sheet && sheet !== 'search' && (
-        <div class="df-pop absolute inset-x-3 bottom-3 top-16 z-40 flex flex-col overflow-hidden rounded-3xl bg-[var(--ab-bg)] shadow-2xl">
+      </div>
+      )}
+
+      {overlay === 'screen' && sheet && (
+        <div
+          key={sheet}
+          class="df-screen flex min-h-[78vh] flex-1 flex-col bg-[var(--ab-bg)]"
+          data-testid="assistant-screen"
+          style={{ paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' }}
+        >
           <div class="flex items-center gap-2 px-3 py-3">
-            <button type="button" aria-label="Fermer" class="grid h-10 w-10 place-items-center rounded-full bg-[var(--ab-field)]" onClick={() => setSheet(sheet === 'memory' || sheet === 'routines' || sheet === 'policies' ? 'profile' : null)}>
+            <button type="button" aria-label="Fermer" class="grid h-10 w-10 place-items-center rounded-full bg-[var(--ab-field)]" onClick={closeCover}>
               ‹
             </button>
-            <p class="text-sm font-medium">
-              {sheet === 'profile' && 'Profil'}
-              {sheet === 'rename' && 'Renommer'}
-              {sheet === 'library' && 'Bibliothèque'}
-              {sheet === 'confirm' && 'Supprimer'}
-              {sheet === 'memory' && 'Mémoire'}
-              {sheet === 'routines' && 'Routines'}
-              {sheet === 'policies' && 'Accords'}
-            </p>
+            <p class="text-sm font-medium">{coverTitle}</p>
           </div>
-          <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-            {sheet === 'profile' && (
-              <div class="overflow-hidden rounded-2xl bg-[var(--ab-card)]">
-                <MenuRow label="Mémoire" icon="user" onClick={() => setSheet('memory')} />
-                <MenuRow label="Routines" icon="clock" onClick={() => setSheet('routines')} />
-                <MenuRow label="Accords" icon="check" onClick={() => setSheet('policies')} />
+          {sheet === 'search' ? (
+            <>
+              <label class="mx-3 mb-2 flex h-12 items-center rounded-full bg-[var(--ab-card)] px-5">
+                <input
+                  value={query}
+                  onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+                  placeholder="Rechercher"
+                  aria-label="Rechercher dans la conversation"
+                  class="w-full bg-transparent text-sm outline-none"
+                />
+              </label>
+              <div class="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3 pb-4">
+                {shown.map((message) => (
+                  <MessageBubble key={message.id} message={message} onChoose={(label) => void sendText(label, [])} onDecide={decide} />
+                ))}
+                {shown.length === 0 && <p class="px-2 text-sm text-[var(--ab-muted)]">Aucun message</p>}
               </div>
+            </>
+          ) : (
+            <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+              {sheet === 'profile' && (
+                <div class="overflow-hidden rounded-2xl bg-[var(--ab-card)]">
+                  <MenuRow label="Mémoire" icon="user" onClick={() => setSheet('memory')} />
+                  <MenuRow label="Routines" icon="clock" onClick={() => setSheet('routines')} />
+                  <MenuRow label="Accords" icon="check" onClick={() => setSheet('policies')} />
+                </div>
+              )}
+              {sheet === 'memory' && memory}
+              {sheet === 'routines' && routines}
+              {sheet === 'policies' && policies}
+              {sheet === 'library' && (
+                <ul class="space-y-2">
+                  {library.map((file) => (
+                    <li key={file.id} class="rounded-2xl bg-[var(--ab-card)] px-3 py-2">
+                      <AttachmentView file={file} />
+                    </li>
+                  ))}
+                  {library.length === 0 && <li class="px-2 text-sm text-[var(--ab-muted)]">Vide</li>}
+                </ul>
+              )}
+              {sheet === 'share' && (
+                <div class="flex flex-col gap-3">
+                  <p class="text-sm">{shareNote}</p>
+                  <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => setSheet(null)}>Fermer</button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {overlay === 'modal' && (
+        <Portal>
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black px-6"
+          data-testid="assistant-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-label={sheet === 'rename' ? 'Renommer' : 'Supprimer'}
+          onClick={() => setSheet(null)}
+          style={{ paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' }}
+        >
+          <div class="flex w-full max-w-sm flex-col gap-3 rounded-3xl bg-[var(--ab-card)] p-5 text-[var(--ab-ink)]" onClick={(e) => e.stopPropagation()}>
+            {sheet === 'confirm' && (
+              <>
+                <p class="text-sm font-medium">{`Supprimer ${botName} ?`}</p>
+                <button type="button" class={cn(PILL, 'bg-red-500 text-white')} onClick={() => void removeBot()}>Supprimer</button>
+                <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => setSheet(null)}>Annuler</button>
+              </>
             )}
-            {sheet === 'memory' && memory}
-            {sheet === 'routines' && routines}
-            {sheet === 'policies' && policies}
             {sheet === 'rename' && (
               <form onSubmit={saveName} class="flex flex-col gap-3">
-                <input value={rename} onInput={(e) => setRename((e.target as HTMLInputElement).value)} aria-label="Nom" maxLength={32} class="h-12 rounded-2xl bg-[var(--ab-field)] px-4 outline-none" />
-                <button type="submit" class="h-12 rounded-full bg-zinc-200 font-medium text-zinc-900">OK</button>
+                <p class="text-sm font-medium">Renommer</p>
+                <input value={rename} onInput={(e) => setRename((e.target as HTMLInputElement).value)} aria-label="Nom" maxLength={32} class="h-12 rounded-2xl bg-[var(--ab-field)] px-5 outline-none" />
+                <button type="submit" class={cn(PILL, 'bg-zinc-200 text-zinc-900')}>OK</button>
+                <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => setSheet(null)}>Annuler</button>
               </form>
-            )}
-            {sheet === 'library' && (
-              <ul class="space-y-2">
-                {library.map((file) => (
-                  <li key={file.id} class="rounded-2xl bg-[var(--ab-card)] px-3 py-2">
-                    <AttachmentView file={file} />
-                  </li>
-                ))}
-                {library.length === 0 && <li class="px-2 text-sm text-[var(--ab-muted)]">Vide</li>}
-              </ul>
-            )}
-            {sheet === 'confirm' && (
-              <div class="flex flex-col gap-3">
-                <p class="text-sm">{`Supprimer ${botName} ?`}</p>
-                <button type="button" class="h-12 rounded-full bg-red-500 font-medium text-white" onClick={() => void removeBot()}>Supprimer</button>
-                <button type="button" class="h-12 rounded-full bg-[var(--ab-field)]" onClick={() => setSheet(null)}>Annuler</button>
-              </div>
             )}
           </div>
         </div>
+        </Portal>
       )}
     </div>
   );
@@ -686,8 +768,8 @@ function MessageBubble({
           <p class="text-sm font-medium">Ton accord est nécessaire</p>
           <p class="mt-1 text-sm text-[var(--ab-muted)]">{pending.message}</p>
           <div class="mt-3 flex gap-2">
-            <button type="button" class="h-9 rounded-full bg-zinc-200 px-4 text-sm font-medium text-zinc-900" onClick={() => onDecide(pending.approvalId, 'approve')}>Approuver</button>
-            <button type="button" class="h-9 rounded-full bg-[var(--ab-field)] px-4 text-sm" onClick={() => onDecide(pending.approvalId, 'deny')}>Refuser</button>
+            <button type="button" class={cn(CHIP, 'bg-zinc-200 text-zinc-900')} onClick={() => onDecide(pending.approvalId, 'approve')}>Approuver</button>
+            <button type="button" class={cn(CHIP, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => onDecide(pending.approvalId, 'deny')}>Refuser</button>
           </div>
         </div>
       )}
