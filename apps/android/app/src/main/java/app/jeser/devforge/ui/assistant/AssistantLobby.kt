@@ -464,7 +464,7 @@ private fun AccountMark(letters: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun buzz(enabled: Boolean): () -> Unit {
+internal fun buzz(enabled: Boolean): () -> Unit {
     val haptic = LocalHapticFeedback.current
     return {
         if (enabled) haptic.performHapticFeedback(HapticFeedbackType.LongPress)

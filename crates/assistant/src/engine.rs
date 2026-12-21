@@ -173,7 +173,9 @@ Les actions qui modifient, suppriment, déploient, exécutent une commande ou en
 sont suspendues par le système jusqu'à un accord explicite : n'affirme jamais qu'elles sont faites \
 tant que l'outil n'a pas répondu avec ok=true. \
 N'invente pas de résultat d'outil. N'affiche jamais de clé, de jeton ou de secret. \
-Si un fait stable ou une préférence mérite d'être retenu, propose de le mémoriser."
+Si un fait stable ou une préférence mérite d'être retenu, propose de le mémoriser. \
+Pour une question à choix, termine par un bloc ```df-card contenant \
+{\"kind\":\"choice\",\"prompt\":\"question courte\",\"options\":[{\"id\":\"a\",\"label\":\"Libellé\"},{\"id\":\"b\",\"label\":\"Autre\"}]}."
 }
 
 /// Insère les blocs mémoire juste après la consigne système.

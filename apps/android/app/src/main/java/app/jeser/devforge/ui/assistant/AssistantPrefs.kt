@@ -9,6 +9,7 @@ data class AssistantPrefs(
     val appearance: String = "system",
     val language: String = "system",
     val haptic: Boolean = true,
+    val voiceRate: Float = 1f,
 )
 
 class AssistantPrefsStore(context: Context) {
@@ -21,6 +22,7 @@ class AssistantPrefsStore(context: Context) {
         appearance = prefs.getString("appearance", "system") ?: "system",
         language = prefs.getString("language", "system") ?: "system",
         haptic = prefs.getBoolean("haptic", true),
+        voiceRate = prefs.getFloat("voice_rate", 1f),
     )
 
     fun save(next: AssistantPrefs) {
@@ -28,6 +30,7 @@ class AssistantPrefsStore(context: Context) {
             .putString("appearance", next.appearance)
             .putString("language", next.language)
             .putBoolean("haptic", next.haptic)
+            .putFloat("voice_rate", next.voiceRate)
             .apply()
         notifs.set(NotifKind.Assistant.key, next.notifications)
     }

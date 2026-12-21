@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { api } from '../lib/api';
 import {
   accountInitials,
@@ -7,7 +7,6 @@ import {
   BOT_SHAPES,
   clockLabel,
   filterBots,
-  pendingApproval,
   statusLabel,
   toolLabel,
   type AssistantBot,
@@ -20,12 +19,12 @@ import {
 import { copyText } from '../lib/clipboard';
 import { cn } from '../lib/cn';
 import { BotGlyph } from './assistant/BotGlyph';
+import { ChatView } from './assistant/ChatView';
 import { AppShell } from './AppShell';
 import { MemorySettingsPanel } from './MemorySettingsPanel';
 import { Alert, Badge, Button, Input, ToastProvider, useToast } from './ui';
 
 type View = 'lobby' | 'create' | 'settings' | 'chat';
-type ChatTab = 'chat' | 'routines' | 'memory' | 'policies';
 type Appearance = 'system' | 'dark' | 'light';
 type Language = 'system' | 'fr';
 
@@ -34,6 +33,7 @@ type Prefs = {
   appearance: Appearance;
   language: Language;
   haptic: boolean;
+  voiceRate: number;
 };
 
 const LOBBY_KEY = 'df-assistant-lobby';
@@ -44,7 +44,12 @@ const DEFAULT_PREFS: Prefs = {
   appearance: 'system',
   language: 'system',
   haptic: true,
+  voiceRate: 1,
 };
+
+function chatKey(id: string) {
+  return `df-assistant-chat-${id}`;
+}
 
 function readJson<T>(key: string): T | null {
   try {
@@ -92,12 +97,10 @@ function AssistantBody() {
   const [prefs, setPrefs] = useState<Prefs>(() => ({ ...DEFAULT_PREFS, ...readJson<Prefs>(PREFS_KEY) }));
   const [systemDark, setSystemDark] = useState(true);
   const [view, setView] = useState<View>('lobby');
-  const [tab, setTab] = useState<ChatTab>('chat');
   const [lobby, setLobby] = useState<AssistantLobby | null>(cached);
   const [home, setHome] = useState<AssistantHome | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(!cached);
-  const [draft, setDraft] = useState('');
   const [name, setName] = useState('');
   const [shape, setShape] = useState<string>('heart');
   const [color, setColor] = useState<string>('teal');
@@ -105,7 +108,6 @@ function AssistantBody() {
   const [grid, setGrid] = useState(false);
   const [busy, setBusy] = useState(false);
   const [secret, setSecret] = useState<AssistantWebhook | null>(null);
-  const scroller = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -135,26 +137,23 @@ function AssistantBody() {
       .finally(() => setLoading(false));
   }, []);
 
-  useEffect(() => {
-    const el = scroller.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [home?.messages.length, busy, tab, view]);
-
   const appearance = prefs.appearance === 'system' ? (systemDark ? 'dark' : 'light') : prefs.appearance;
 
   async function openBot(id: string) {
     buzz(prefs.haptic);
+    const cachedHome = readJson<AssistantHome>(chatKey(id));
+    if (cachedHome) setHome(cachedHome);
     setView('chat');
-    setTab('chat');
     setBusy(true);
     try {
       const r = await api.assistantOpenBot(id);
       setHome(r.data);
+      writeJson(chatKey(id), r.data);
       setError('');
       void loadLobby();
     } catch (err) {
       toast.push({ title: 'Discussion indisponible', detail: (err as Error).message, tone: 'danger' });
-      setView('lobby');
+      if (!cachedHome) setView('lobby');
     } finally {
       setBusy(false);
     }
@@ -187,49 +186,6 @@ function AssistantBody() {
       writeJson(LOBBY_KEY, r.data);
     } catch (err) {
       toast.push({ title: 'Épinglage impossible', detail: (err as Error).message, tone: 'danger' });
-    }
-  }
-
-  async function send(e: Event) {
-    e.preventDefault();
-    const text = draft.trim();
-    if (!text || !home || busy) return;
-    setBusy(true);
-    setDraft('');
-    try {
-      const r = await api.assistantSend(home.thread.id, text);
-      setHome(r.data);
-    } catch (err) {
-      setDraft(text);
-      toast.push({ title: 'Message non envoyé', detail: (err as Error).message, tone: 'danger' });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function decide(id: string, decision: 'approve' | 'deny') {
-    setBusy(true);
-    try {
-      const r = await api.assistantDecide(id, decision);
-      setHome(r.data);
-    } catch (err) {
-      toast.push({ title: 'Accord impossible', detail: (err as Error).message, tone: 'danger' });
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function freshThread() {
-    if (!home?.bot?.id) return;
-    setBusy(true);
-    try {
-      const r = await api.assistantNewThread(home.bot.id);
-      setHome(r.data);
-      setTab('chat');
-    } catch (err) {
-      toast.push({ title: 'Nouvelle discussion impossible', detail: (err as Error).message, tone: 'danger' });
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -326,63 +282,45 @@ function AssistantBody() {
             }}
           />
         ) : view === 'chat' && home ? (
-          <div class="df-in flex min-h-[78vh] flex-col">
-            <header class="flex items-center gap-2 px-3 py-3">
-              <button type="button" aria-label="Retour" class="grid h-10 w-10 place-items-center rounded-full bg-[var(--ab-field)]" onClick={() => { setView('lobby'); void loadLobby(); }}>
-                ←
-              </button>
-              {home.bot && <BotGlyph shape={home.bot.shape} color={home.bot.color} size={32} />}
-              <p class="min-w-0 flex-1 truncate text-sm font-medium">{home.bot?.name || 'Bot'}</p>
-              <button type="button" class="text-xs text-[var(--ab-muted)]" disabled={busy} onClick={freshThread}>
-                Nouveau
-              </button>
-            </header>
-            <div class="mx-3 mb-2 flex gap-1 rounded-full bg-[var(--ab-field)] p-1 text-xs">
-              {([
-                ['chat', 'Discussion'],
-                ['routines', 'Routines'],
-                ['memory', 'Mémoire'],
-                ['policies', 'Accords'],
-              ] as const).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  class={cn('h-8 flex-1 rounded-full', tab === id ? 'bg-[var(--ab-card)] font-medium' : 'text-[var(--ab-muted)]')}
-                  onClick={() => setTab(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            {tab === 'chat' ? (
-              <Chat home={home} draft={draft} busy={busy} scroller={scroller} onDraft={setDraft} onSend={send} onDecide={decide} />
-            ) : tab === 'routines' ? (
-              <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-                <Routines
-                  routines={home.routines}
-                  botId={home.bot?.id}
-                  busy={busy}
-                  secret={secret}
-                  onSecret={setSecret}
-                  onChanged={async () => {
-                    if (home.bot?.id) {
-                      const r = await api.assistantOpenBot(home.bot.id);
-                      setHome(r.data);
-                    }
-                  }}
-                  onBusy={setBusy}
-                />
-              </div>
-            ) : tab === 'memory' ? (
-              <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-                <MemorySettingsPanel />
-              </div>
-            ) : (
-              <div class="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
-                <Policies home={home} onChanged={setHome} />
-              </div>
-            )}
-          </div>
+          <ChatView
+            home={home}
+            haptic={prefs.haptic}
+            voiceRate={prefs.voiceRate}
+            onVoiceRate={(voiceRate) => savePrefs({ ...prefs, voiceRate })}
+            onHome={(next) => {
+              setHome(next);
+              const id = next.bot?.id || next.thread.bot_id || next.thread.id;
+              if (id) writeJson(chatKey(id), next);
+            }}
+            onBack={() => {
+              setView('lobby');
+              void loadLobby();
+            }}
+            onDeleted={(next) => {
+              setLobby(next);
+              writeJson(LOBBY_KEY, next);
+              setHome(null);
+              setView('lobby');
+            }}
+            memory={<MemorySettingsPanel />}
+            routines={
+              <Routines
+                routines={home.routines}
+                botId={home.bot?.id}
+                busy={busy}
+                secret={secret}
+                onSecret={setSecret}
+                onChanged={async () => {
+                  if (home.bot?.id) {
+                    const r = await api.assistantOpenBot(home.bot.id);
+                    setHome(r.data);
+                  }
+                }}
+                onBusy={setBusy}
+              />
+            }
+            policies={<Policies home={home} onChanged={setHome} />}
+          />
         ) : (
           <div class="df-in relative flex min-h-[78vh] flex-col">
             <header class="flex items-center justify-between px-4 pt-4">
@@ -599,87 +537,6 @@ function SearchIcon() {
       <circle cx="7" cy="7" r="4.5" />
       <path d="M10.5 10.5L14 14" />
     </svg>
-  );
-}
-
-function Chat({
-  home,
-  draft,
-  busy,
-  scroller,
-  onDraft,
-  onSend,
-  onDecide,
-}: {
-  home: AssistantHome;
-  draft: string;
-  busy: boolean;
-  scroller: { current: HTMLDivElement | null };
-  onDraft: (v: string) => void;
-  onSend: (e: Event) => void;
-  onDecide: (id: string, decision: 'approve' | 'deny') => void;
-}) {
-  const last = home.messages[home.messages.length - 1];
-  const pending = last?.role === 'assistant' ? pendingApproval(last.tool_calls) : null;
-  return (
-    <div class="flex min-h-0 flex-1 flex-col px-3">
-      <div ref={scroller} class="flex flex-1 flex-col gap-3 overflow-y-auto pb-3">
-        {home.messages.map((m) => (
-          <div key={m.id} class={cn('max-w-[92%]', m.role === 'user' ? 'self-end' : 'self-start')}>
-            <div
-              class={cn(
-                'rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap',
-                m.role === 'user' ? 'bg-zinc-200 text-zinc-900' : 'bg-[var(--ab-card)]',
-              )}
-            >
-              {m.content}
-            </div>
-            {m.tool_calls?.length > 0 && (
-              <ul class="mt-1.5 space-y-1">
-                {m.tool_calls.map((call, i) => {
-                  const card = call.result?.kind === 'tool_approval' && call.result.needs_user_action;
-                  if (card) return null;
-                  const ok = call.result?.ok !== false;
-                  return (
-                    <li key={`${m.id}-${i}`} class="text-xs text-[var(--ab-faint)]">
-                      {ok ? 'Fait' : 'Échec'} · {toolLabel(call.name)}
-                      {call.result?.summary ? ` — ${call.result.summary}` : ''}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-        ))}
-        {pending && (
-          <div class="max-w-[92%] self-start rounded-2xl bg-[var(--ab-card)] p-4">
-            <p class="text-sm font-medium">Ton accord est nécessaire</p>
-            <p class="mt-1 text-sm text-[var(--ab-muted)]">{pending.message}</p>
-            <div class="mt-3 flex gap-2">
-              <Button size="sm" disabled={busy} onClick={() => onDecide(pending.approvalId, 'approve')}>
-                Approuver
-              </Button>
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => onDecide(pending.approvalId, 'deny')}>
-                Refuser
-              </Button>
-            </div>
-          </div>
-        )}
-        {busy && <p class="text-xs text-[var(--ab-faint)]">…</p>}
-      </div>
-      <form onSubmit={onSend} class="sticky bottom-0 flex gap-2 pb-3 pt-2">
-        <Input
-          value={draft}
-          onInput={(e) => onDraft((e.target as HTMLInputElement).value)}
-          placeholder="Message"
-          disabled={busy}
-          aria-label="Message"
-        />
-        <Button type="submit" disabled={busy || !draft.trim()}>
-          Envoyer
-        </Button>
-      </form>
-    </div>
   );
 }
 

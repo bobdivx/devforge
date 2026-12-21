@@ -487,16 +487,60 @@ class ApiClient(
             DataEnvelope.serializer(AssistantHome.serializer()),
         ).data
 
-    suspend fun assistantSend(threadId: String, content: String): AssistantHome =
-        streamSend(
+    suspend fun assistantSend(threadId: String, content: String, attachmentIds: List<String> = emptyList()): AssistantHome =
+        send(
             "POST",
             "/assistant/threads/${enc(threadId)}/messages",
-            buildJsonObject { put("content", content) },
+            buildJsonObject {
+                put("content", content)
+                put("attachment_ids", kotlinx.serialization.json.JsonArray(attachmentIds.map { kotlinx.serialization.json.JsonPrimitive(it) }))
+            },
             DataEnvelope.serializer(AssistantHome.serializer()),
         ).data
 
+    suspend fun assistantThread(threadId: String): AssistantHome =
+        get("/assistant/threads/${enc(threadId)}", DataEnvelope.serializer(AssistantHome.serializer())).data
+
+    suspend fun assistantUpload(threadId: String, name: String, mime: String, dataBase64: String): AssistantFile =
+        send(
+            "POST",
+            "/assistant/threads/${enc(threadId)}/files",
+            buildJsonObject {
+                put("name", name)
+                put("mime", mime)
+                put("data_base64", dataBase64)
+            },
+            DataEnvelope.serializer(AssistantFile.serializer()),
+        ).data
+
+    suspend fun assistantLibrary(botId: String): List<AssistantFile> =
+        get("/assistant/bots/${enc(botId)}/library", DataEnvelope.serializer(ListSerializer(AssistantFile.serializer()))).data
+
+    suspend fun assistantTemplate(botId: String): AssistantTemplate =
+        get("/assistant/bots/${enc(botId)}/template", DataEnvelope.serializer(AssistantTemplate.serializer())).data
+
+    suspend fun assistantDeleteBot(botId: String): AssistantLobby =
+        send("DELETE", "/assistant/bots/${enc(botId)}", buildJsonObject { }, DataEnvelope.serializer(AssistantLobby.serializer())).data
+
+    suspend fun assistantRenameBot(botId: String, name: String): AssistantLobby =
+        send(
+            "PATCH",
+            "/assistant/bots/${enc(botId)}",
+            buildJsonObject { put("name", name) },
+            DataEnvelope.serializer(AssistantLobby.serializer()),
+        ).data
+
+    suspend fun assistantFile(id: String): ByteArray = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url("/assistant/files/${enc(id)}")).get().build()
+        http.newCall(req).execute().use { res ->
+            val bytes = res.body?.bytes() ?: ByteArray(0)
+            if (!res.isSuccessful) throw ApiException(res.code, "Fichier indisponible")
+            bytes
+        }
+    }
+
     suspend fun assistantDecide(id: String, decision: String): AssistantHome =
-        streamSend(
+        send(
             "POST",
             "/assistant/approvals/${enc(id)}",
             buildJsonObject { put("decision", decision) },
