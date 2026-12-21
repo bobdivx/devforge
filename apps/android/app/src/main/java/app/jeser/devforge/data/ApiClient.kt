@@ -453,11 +453,39 @@ class ApiClient(
     suspend fun cancelRun(runUuid: String): RunCancel =
         send("POST", "/agent/runs/${enc(runUuid)}/cancel", buildJsonObject { }, DataEnvelope.serializer(RunCancel.serializer())).data
 
-    suspend fun assistantHome(): AssistantHome =
-        get("/assistant", DataEnvelope.serializer(AssistantHome.serializer())).data
+    suspend fun assistantHome(): AssistantLobby =
+        get("/assistant", DataEnvelope.serializer(AssistantLobby.serializer())).data
 
-    suspend fun assistantNewThread(): AssistantHome =
-        send("POST", "/assistant/threads", buildJsonObject { }, DataEnvelope.serializer(AssistantHome.serializer())).data
+    suspend fun assistantCreateBot(name: String, shape: String, color: String): AssistantLobby =
+        send(
+            "POST",
+            "/assistant/bots",
+            buildJsonObject {
+                put("name", name)
+                put("shape", shape)
+                put("color", color)
+            },
+            DataEnvelope.serializer(AssistantLobby.serializer()),
+        ).data
+
+    suspend fun assistantOpenBot(id: String): AssistantHome =
+        get("/assistant/bots/${enc(id)}", DataEnvelope.serializer(AssistantHome.serializer())).data
+
+    suspend fun assistantPinBot(id: String): AssistantLobby =
+        send(
+            "PATCH",
+            "/assistant/bots/${enc(id)}",
+            buildJsonObject { put("pinned", true) },
+            DataEnvelope.serializer(AssistantLobby.serializer()),
+        ).data
+
+    suspend fun assistantNewThread(botId: String = ""): AssistantHome =
+        send(
+            "POST",
+            "/assistant/threads",
+            buildJsonObject { if (botId.isNotBlank()) put("bot_id", botId) },
+            DataEnvelope.serializer(AssistantHome.serializer()),
+        ).data
 
     suspend fun assistantSend(threadId: String, content: String): AssistantHome =
         streamSend(
@@ -475,7 +503,7 @@ class ApiClient(
             DataEnvelope.serializer(AssistantHome.serializer()),
         ).data
 
-    suspend fun assistantCreateRoutine(name: String, prompt: String, cron: String, timezone: String): AssistantWebhook =
+    suspend fun assistantCreateRoutine(name: String, prompt: String, cron: String, timezone: String, botId: String = ""): AssistantWebhook =
         send(
             "POST",
             "/assistant/routines",
@@ -484,6 +512,7 @@ class ApiClient(
                 put("prompt", prompt)
                 put("cron", cron)
                 put("timezone", timezone)
+                if (botId.isNotBlank()) put("bot_id", botId)
             },
             DataEnvelope.serializer(AssistantWebhook.serializer()),
         ).data

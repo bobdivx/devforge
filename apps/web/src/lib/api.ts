@@ -1,5 +1,11 @@
 import { getToken, setToken, type Bootstrap } from './auth';
-import type { AssistantHome, AssistantPolicy, AssistantRun, AssistantWebhook } from './assistant';
+import type {
+  AssistantHome,
+  AssistantLobby,
+  AssistantPolicy,
+  AssistantRun,
+  AssistantWebhook,
+} from './assistant';
 
 const SERVER_BASE =
   import.meta.env.PUBLIC_SERVER_URL ??
@@ -2070,9 +2076,24 @@ export const api = {
       `/mcp/servers/${encodeURIComponent(id)}/test`,
       { method: 'POST' },
     ),
-  assistantHome: () => request<{ data: AssistantHome }>('/assistant'),
-  assistantNewThread: () =>
-    request<{ data: AssistantHome }>('/assistant/threads', { method: 'POST', body: '{}' }),
+  assistantHome: () => request<{ data: AssistantLobby }>('/assistant'),
+  assistantCreateBot: (body: { name: string; shape: string; color: string }) =>
+    request<{ data: AssistantLobby }>('/assistant/bots', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  assistantOpenBot: (id: string) =>
+    request<{ data: AssistantHome }>(`/assistant/bots/${encodeURIComponent(id)}`),
+  assistantPinBot: (id: string) =>
+    request<{ data: AssistantLobby }>(`/assistant/bots/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ pinned: true }),
+    }),
+  assistantNewThread: (botId?: string) =>
+    request<{ data: AssistantHome }>('/assistant/threads', {
+      method: 'POST',
+      body: JSON.stringify({ bot_id: botId || '' }),
+    }),
   assistantSend: (threadId: string, content: string) =>
     request<{ data: AssistantHome }>(`/assistant/threads/${encodeURIComponent(threadId)}/messages`, {
       method: 'POST',
@@ -2083,7 +2104,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ decision }),
     }),
-  assistantCreateRoutine: (body: { name: string; prompt: string; cron: string; timezone?: string }) =>
+  assistantCreateRoutine: (body: {
+    name: string;
+    prompt: string;
+    cron: string;
+    timezone?: string;
+    bot_id?: string;
+  }) =>
     request<{ data: AssistantWebhook }>('/assistant/routines', {
       method: 'POST',
       body: JSON.stringify(body),

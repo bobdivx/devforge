@@ -52,14 +52,66 @@ export type AssistantPolicy = {
   override: boolean;
 };
 
+export type AssistantBot = {
+  id: string;
+  name: string;
+  shape: string;
+  color: string;
+  pinned: boolean;
+  unread: boolean;
+  preview: string;
+  updated_at: string;
+};
+
+export type AssistantAccount = {
+  name: string;
+  email: string;
+};
+
+export type AssistantLobby = {
+  account: AssistantAccount;
+  featured: AssistantBot | null;
+  bots: AssistantBot[];
+};
+
 export type AssistantHome = {
-  thread: { id: string; title: string };
+  thread: { id: string; title: string; bot_id?: string };
+  bot?: AssistantBot | null;
   messages: AssistantMessage[];
   routines: AssistantRoutine[];
   notices: AssistantNotice[];
   unread: number;
-  provider: string;
   policies: AssistantPolicy[];
+};
+
+export const BOT_SHAPES = [
+  'pebble',
+  'tile',
+  'gem',
+  'spark',
+  'bloom',
+  'heart',
+  'drop',
+  'capsule',
+  'peak',
+  'house',
+  'burst',
+  'hex',
+] as const;
+
+export const BOT_COLORS: Record<string, string> = {
+  snow: '#F4F4F5',
+  cocoa: '#8D6E63',
+  red: '#EF4444',
+  orange: '#F97316',
+  amber: '#F59E0B',
+  yellow: '#EAB308',
+  green: '#22C55E',
+  teal: '#14B8A6',
+  blue: '#3B82F6',
+  violet: '#A855F7',
+  pink: '#EC4899',
+  slate: '#6B7280',
 };
 
 export type AssistantRun = {
@@ -126,16 +178,33 @@ export function pendingApproval(calls: AssistantToolCall[] | undefined | null): 
   return null;
 }
 
-/** Nom court du fournisseur, pour le bandeau. Jamais une clé. */
-export function providerLabel(mode: string | undefined | null): string {
-  const m = (mode || '').toLowerCase();
-  if (!m || m.includes('stub') || m.includes('none') || m.includes('unset')) return 'Aucun modèle';
-  if (m.includes('ollama')) return 'Ollama';
-  if (m.includes('openrouter')) return 'OpenRouter';
-  if (m.includes('anthropic') || m.includes('claude')) return 'Anthropic';
-  if (m.includes('xai') || m === 'grok') return 'xAI';
-  if (m.includes('openai')) return 'OpenAI';
-  return mode || 'Modèle';
+/** Filtre local : le champ « Rechercher » ne déclenche aucun appel. */
+export function filterBots(bots: AssistantBot[], query: string): AssistantBot[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return bots;
+  return bots.filter(
+    (bot) => bot.name.toLowerCase().includes(q) || bot.preview.toLowerCase().includes(q),
+  );
+}
+
+/** Heure du jour, sinon jour court. */
+export function clockLabel(iso: string | null | undefined, now = new Date()): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  if (d.toDateString() === now.toDateString()) {
+    return d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  }
+  return d.toLocaleDateString('fr-FR', { day: '2-digit', month: 'short' });
+}
+
+export function accountInitials(name: string, email: string): string {
+  const source = (name || email.split('@')[0] || '').trim();
+  if (!source) return 'DF';
+  const parts = source.split(/[\s._-]+/).filter(Boolean);
+  const letters =
+    parts.length >= 2 ? `${parts[0][0]}${parts[1][0]}` : source.slice(0, 2);
+  return letters.toUpperCase();
 }
 
 export function statusLabel(status: string | null | undefined): string {

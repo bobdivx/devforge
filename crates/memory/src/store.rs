@@ -578,6 +578,41 @@ pub async fn migrate(pool: &PgPool) -> std::result::Result<(), sqlx::Error> {
     {
         tracing::debug!(error = %e, "index trigrammes mémoire non créé");
     }
+    // Les souvenirs écrits par l'assistant v1 (portée utilisateur) suivent le bot par défaut.
+    // La table des bots est créée avant cette migration. Sans elle, on ne touche à rien.
+    let bots_ready: Option<bool> = sqlx::query_scalar(
+        "SELECT to_regclass('public.assistant_bots') IS NOT NULL",
+    )
+    .fetch_one(pool)
+    .await
+    .ok();
+    if bots_ready == Some(true) {
+        sqlx::query(
+            r#"UPDATE agent_memories AS m
+               SET scope = 'agent', agent_uuid = b.id
+               FROM assistant_bots AS b
+               WHERE m.created_by = 'assistant'
+                 AND m.scope = 'user'
+                 AND coalesce(m.agent_uuid, '') = ''
+                 AND m.deleted_at IS NULL
+                 AND m.user_uuid = b.user_uuid
+                 AND b.is_default = TRUE
+                 AND NOT EXISTS (
+                   SELECT 1 FROM agent_memories AS o
+                   WHERE o.user_uuid = m.user_uuid
+                     AND o.scope = 'agent'
+                     AND o.agent_uuid = b.id
+                     AND o.key IS NOT NULL
+                     AND m.key IS NOT NULL
+                     AND o.key = m.key
+                     AND o.deleted_at IS NULL
+                     AND o.superseded_by IS NULL
+                     AND o.uuid <> m.uuid
+                 )"#,
+        )
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 

@@ -14,7 +14,7 @@ use axum::{
 };
 use devforge_agent::{memory_ctx, AgentChatContext};
 use devforge_assistant::{
-    alert_reason, builtin_definitions, dispatch_memory, due, friendly_llm_error, inject_memory,
+    alert_reason, builtin_definitions, dispatch_memory_scoped, due, friendly_llm_error, inject_memory,
     new_webhook_token, requires_approval, system_prompt, token_hash, validate_routine,
     AlertKind, Engine, LoopOutcome, RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
 };
@@ -32,6 +32,11 @@ use crate::state::AppState;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/assistant", get(home))
+        .route("/api/v1/assistant/bots", post(create_bot))
+        .route(
+            "/api/v1/assistant/bots/{id}",
+            get(open_bot).patch(update_bot),
+        )
         .route("/api/v1/assistant/threads", post(new_thread))
         .route(
             "/api/v1/assistant/threads/{id}/messages",
@@ -197,6 +202,95 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS assistant_bots (
+            id TEXT PRIMARY KEY,
+            user_uuid TEXT NOT NULL,
+            workspace_uuid TEXT NOT NULL,
+            name TEXT NOT NULL,
+            shape TEXT NOT NULL DEFAULT 'pebble',
+            color TEXT NOT NULL DEFAULT 'teal',
+            pinned BOOLEAN NOT NULL DEFAULT FALSE,
+            is_default BOOLEAN NOT NULL DEFAULT FALSE,
+            last_read_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        )"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_bots_user ON assistant_bots (user_uuid, updated_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_bots_default ON assistant_bots (user_uuid) WHERE is_default",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "ALTER TABLE assistant_threads ADD COLUMN IF NOT EXISTS bot_id TEXT NOT NULL DEFAULT ''",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "ALTER TABLE assistant_routines ADD COLUMN IF NOT EXISTS bot_id TEXT NOT NULL DEFAULT ''",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_assistant_threads_bot ON assistant_threads (bot_id, updated_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    backfill_bots(pool).await?;
+    Ok(())
+}
+
+/// Conversations et routines v1 sans bot : un bot « Assistant » par compte, rien n'est effacé.
+async fn backfill_bots(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    let users: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT DISTINCT ON (user_uuid) user_uuid, workspace_uuid
+           FROM assistant_threads t
+           WHERE NOT EXISTS (SELECT 1 FROM assistant_bots b WHERE b.user_uuid = t.user_uuid)
+           ORDER BY user_uuid, updated_at DESC"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    for (user, workspace) in users {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            r#"INSERT INTO assistant_bots
+               (id, user_uuid, workspace_uuid, name, shape, color, pinned, is_default, last_read_at)
+               VALUES ($1, $2, $3, 'Assistant', 'pebble', 'teal', TRUE, TRUE, now())"#,
+        )
+        .bind(&id)
+        .bind(&user)
+        .bind(&workspace)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        r#"UPDATE assistant_threads AS t
+           SET bot_id = b.id
+           FROM assistant_bots AS b
+           WHERE t.user_uuid = b.user_uuid
+             AND b.is_default = TRUE
+             AND t.bot_id = ''"#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"UPDATE assistant_routines AS r
+           SET bot_id = t.bot_id
+           FROM assistant_threads AS t
+           WHERE r.thread_id = t.id
+             AND r.bot_id = ''
+             AND t.bot_id <> ''"#,
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -277,46 +371,74 @@ fn bad(msg: impl Into<String>) -> ApiError {
 struct ThreadRow {
     id: String,
     title: String,
+    bot_id: String,
+}
+
+fn thread_of(row: (String, String, String)) -> ThreadRow {
+    ThreadRow {
+        id: row.0,
+        title: row.1,
+        bot_id: row.2,
+    }
 }
 
 async fn latest_thread(state: &AppState, idn: &Identity) -> Result<Option<ThreadRow>, ApiError> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, title FROM assistant_threads WHERE user_uuid = $1 ORDER BY updated_at DESC LIMIT 1",
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, title, COALESCE(bot_id, '') FROM assistant_threads WHERE user_uuid = $1 ORDER BY updated_at DESC LIMIT 1",
     )
     .bind(&idn.user)
     .fetch_optional(&state.pool)
     .await
     .map_err(ApiError::from)?;
-    Ok(row.map(|(id, title)| ThreadRow { id, title }))
+    Ok(row.map(thread_of))
 }
 
-async fn insert_thread(state: &AppState, idn: &Identity) -> Result<ThreadRow, ApiError> {
+async fn latest_thread_for_bot(
+    state: &AppState,
+    idn: &Identity,
+    bot_id: &str,
+) -> Result<Option<ThreadRow>, ApiError> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        r#"SELECT id, title, COALESCE(bot_id, '') FROM assistant_threads
+           WHERE user_uuid = $1 AND bot_id = $2 ORDER BY updated_at DESC LIMIT 1"#,
+    )
+    .bind(&idn.user)
+    .bind(bot_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(row.map(thread_of))
+}
+
+async fn insert_thread(state: &AppState, idn: &Identity, bot_id: &str) -> Result<ThreadRow, ApiError> {
     let id = Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title) VALUES ($1, $2, $3, 'Assistant')",
+        "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ($1, $2, $3, 'Assistant', $4)",
     )
     .bind(&id)
     .bind(&idn.user)
     .bind(&idn.workspace)
+    .bind(bot_id)
     .execute(&state.pool)
     .await
     .map_err(ApiError::from)?;
     Ok(ThreadRow {
         id,
         title: "Assistant".into(),
+        bot_id: bot_id.to_string(),
     })
 }
 
 async fn require_thread(state: &AppState, idn: &Identity, id: &str) -> Result<ThreadRow, ApiError> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, title FROM assistant_threads WHERE id = $1 AND user_uuid = $2",
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, title, COALESCE(bot_id, '') FROM assistant_threads WHERE id = $1 AND user_uuid = $2",
     )
     .bind(id)
     .bind(&idn.user)
     .fetch_optional(&state.pool)
     .await
     .map_err(ApiError::from)?;
-    row.map(|(id, title)| ThreadRow { id, title })
+    row.map(thread_of)
         .ok_or_else(|| not_found("Discussion introuvable."))
 }
 
@@ -456,6 +578,7 @@ struct LiveHost {
     user: String,
     workspace: String,
     thread_id: String,
+    bot_id: String,
     depth: u8,
     policies: Vec<ToolPolicy>,
 }
@@ -478,7 +601,12 @@ impl ToolHost for LiveHost {
 
 async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, String> {
     if let Some(store) = host.state.registry.memory() {
-        if let Some(v) = dispatch_memory(store.as_ref(), &host.user, name, &args).await {
+        let bot = if host.bot_id.is_empty() {
+            None
+        } else {
+            Some(host.bot_id.as_str())
+        };
+        if let Some(v) = dispatch_memory_scoped(store.as_ref(), &host.user, bot, name, &args).await {
             return Ok(v);
         }
     } else if matches!(name, "memory_search" | "memory_write" | "memory_forget") {
@@ -681,11 +809,13 @@ async fn execute_routine(
         .await
         .map_err(|e| e.message)?;
     let policies = load_policies(state, user).await;
+    let bot_id = bot_of_thread(state, &routine.thread_id).await;
     let host = LiveHost {
         state: state.clone(),
         user: user.to_string(),
         workspace,
         thread_id: routine.thread_id.clone(),
+        bot_id: bot_id.clone(),
         depth,
         policies,
     };
@@ -693,7 +823,7 @@ async fn execute_routine(
         ChatMessage::system(system_prompt()),
         ChatMessage::user(user_text),
     ];
-    attach_memory(state, user, &prompt, &mut messages).await;
+    attach_memory(state, user, &bot_id, &prompt, &mut messages).await;
     let (llm, _mode) = state.llm_for_user(user).await;
     let outcome = Engine { max_rounds: 4 }
         .run(llm.as_ref(), &host, messages)
@@ -733,14 +863,35 @@ async fn workspace_of(state: &AppState, routine_id: &str) -> Result<String, Stri
     row.map(|(w,)| w).ok_or_else(|| "Routine introuvable.".into())
 }
 
-async fn attach_memory(state: &AppState, user: &str, message: &str, messages: &mut Vec<ChatMessage>) {
+async fn attach_memory(
+    state: &AppState,
+    user: &str,
+    bot_id: &str,
+    message: &str,
+    messages: &mut Vec<ChatMessage>,
+) {
     let Some(store) = state.registry.memory() else {
         return;
     };
     let mut ctx = AgentChatContext::default();
     ctx.user_uuid = Some(user.to_string());
+    if !bot_id.is_empty() {
+        ctx.agent_uuid = Some(bot_id.to_string());
+    }
     let (profile, recall) = memory_ctx::load_blocks(store.as_ref(), &ctx, message).await;
     inject_memory(messages, profile.as_deref(), recall.as_deref());
+}
+
+async fn bot_of_thread(state: &AppState, thread_id: &str) -> String {
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT COALESCE(bot_id, '') FROM assistant_threads WHERE id = $1",
+    )
+    .bind(thread_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    row.map(|(id,)| id).unwrap_or_default()
 }
 
 fn traces_json(traces: &[ToolTrace]) -> Value {
@@ -972,7 +1123,7 @@ async fn public_base(state: &AppState, headers: &HeaderMap) -> Option<String> {
 }
 
 async fn routine_list_json(state: &AppState, user: &str) -> Result<Value, String> {
-    let rows = load_routine_rows(state, user).await?;
+    let rows = load_routine_rows(state, user, "").await?;
     Ok(json!({"ok": true, "routines": rows.iter().map(routine_public).collect::<Vec<_>>()}))
 }
 
@@ -1006,7 +1157,11 @@ fn routine_public(r: &RoutinePublic) -> Value {
     })
 }
 
-async fn load_routine_rows(state: &AppState, user: &str) -> Result<Vec<RoutinePublic>, String> {
+async fn load_routine_rows(
+    state: &AppState,
+    user: &str,
+    bot_id: &str,
+) -> Result<Vec<RoutinePublic>, String> {
     let rows: Vec<(
         String,
         String,
@@ -1022,9 +1177,12 @@ async fn load_routine_rows(state: &AppState, user: &str) -> Result<Vec<RoutinePu
     )> = sqlx::query_as(
         r#"SELECT id, name, prompt, cron_expression, timezone, enabled, last_status, last_summary,
                   last_run_at::text, next_run_at::text, webhook_hash
-           FROM assistant_routines WHERE user_uuid = $1 ORDER BY name"#,
+           FROM assistant_routines
+           WHERE user_uuid = $1 AND ($2 = '' OR bot_id = $2)
+           ORDER BY name"#,
     )
     .bind(user)
+    .bind(bot_id)
     .fetch_all(&state.pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -1114,10 +1272,11 @@ async fn insert_routine(
     let token = new_webhook_token();
     let hash = token_hash(&token);
     let next = devforge_cron::next_run_time(&draft.cron, Some(&draft.timezone));
+    let bot_id = bot_of_thread(state, thread_id).await;
     sqlx::query(
         r#"INSERT INTO assistant_routines
-           (id, user_uuid, workspace_uuid, thread_id, name, prompt, cron_expression, timezone, webhook_hash, next_run_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#,
+           (id, user_uuid, workspace_uuid, thread_id, name, prompt, cron_expression, timezone, webhook_hash, next_run_at, bot_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"#,
     )
     .bind(&id)
     .bind(user)
@@ -1129,6 +1288,7 @@ async fn insert_routine(
     .bind(if draft.timezone.trim().is_empty() { "Europe/Paris" } else { draft.timezone.trim() })
     .bind(&hash)
     .bind(next)
+    .bind(&bot_id)
     .execute(&state.pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -1224,28 +1384,32 @@ async fn run_chat(
     save_message(state, &thread.id, "user", content, &json!([])).await?;
     let mut messages = history_from(&prior);
     messages.push(ChatMessage::user(content.to_string()));
-    attach_memory(state, &idn.user, content, &mut messages).await;
+    attach_memory(state, &idn.user, &thread.bot_id, content, &mut messages).await;
     let policies = load_policies(state, &idn.user).await;
     let host = LiveHost {
         state: state.clone(),
         user: idn.user.clone(),
         workspace: idn.workspace.clone(),
         thread_id: thread.id.clone(),
+        bot_id: thread.bot_id.clone(),
         depth: 0,
         policies,
     };
-    let (llm, mode) = state.llm_for_user(&idn.user).await;
+    // Le client n'envoie jamais de modèle : la chaîne du compte est choisie ici.
+    let (llm, _mode) = state.llm_for_user(&idn.user).await;
     match Engine::default().run(llm.as_ref(), &host, messages).await {
         Ok(LoopOutcome::Done { reply, traces }) => {
             save_message(state, &thread.id, "assistant", &reply, &traces_json(&traces)).await?;
             touch_thread(state, &thread.id, title.as_deref()).await;
-            Ok(payload(state, idn, &thread.id, &mode).await?)
+            mark_bot_read(state, &thread.bot_id).await;
+            Ok(payload(state, idn, &thread.id).await?)
         }
         Ok(LoopOutcome::Paused { pending, messages, traces }) => {
             persist_pause(state, &idn.user, &thread.id, &pending, &messages, &traces)
                 .await
                 .map_err(|e| bad(e))?;
             touch_thread(state, &thread.id, title.as_deref()).await;
+            mark_bot_read(state, &thread.bot_id).await;
             let _ = insert_notice(
                 state,
                 &idn.user,
@@ -1254,21 +1418,22 @@ async fn run_chat(
                 &clip(&pending.message_fr, 180),
             )
             .await;
-            Ok(payload(state, idn, &thread.id, &mode).await?)
+            Ok(payload(state, idn, &thread.id).await?)
         }
         Err(e) => {
             let msg = friendly_llm_error(&e);
             save_message(state, &thread.id, "assistant", &msg, &json!([])).await?;
             touch_thread(state, &thread.id, title.as_deref()).await;
-            Ok(payload(state, idn, &thread.id, &mode).await?)
+            mark_bot_read(state, &thread.bot_id).await;
+            Ok(payload(state, idn, &thread.id).await?)
         }
     }
 }
 
-async fn payload(state: &AppState, idn: &Identity, thread_id: &str, provider: &str) -> Result<Value, ApiError> {
+async fn payload(state: &AppState, idn: &Identity, thread_id: &str) -> Result<Value, ApiError> {
     let thread = require_thread(state, idn, thread_id).await?;
     let messages = load_messages(state, thread_id, 40).await?;
-    let routines = load_routine_rows(state, &idn.user).await.map_err(|e| bad(e))?;
+    let routines = load_routine_rows(state, &idn.user, &thread.bot_id).await.map_err(|e| bad(e))?;
     let notices: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(
         r#"SELECT id, kind, title, body, read_at::text FROM assistant_notices
            WHERE user_uuid = $1 ORDER BY created_at DESC LIMIT 10"#,
@@ -1278,15 +1443,16 @@ async fn payload(state: &AppState, idn: &Identity, thread_id: &str, provider: &s
     .await
     .map_err(ApiError::from)?;
     let unread: i64 = notices.iter().filter(|n| n.4.is_none()).count() as i64;
+    let bot = bot_card(state, &idn.user, &thread.bot_id).await;
     Ok(json!({
-        "thread": {"id": thread.id, "title": thread.title},
+        "thread": {"id": thread.id, "title": thread.title, "bot_id": thread.bot_id},
+        "bot": bot,
         "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
         "routines": routines.iter().map(routine_public).collect::<Vec<_>>(),
         "notices": notices.into_iter().map(|(id, kind, title, body, read_at)| json!({
             "id": id, "kind": kind, "title": title, "body": body, "read": read_at.is_some(),
         })).collect::<Vec<_>>(),
         "unread": unread,
-        "provider": provider,
         "policies": policies_json(&load_policies(state, &idn.user).await),
     }))
 }
@@ -1354,6 +1520,35 @@ struct RoutineBody {
     enabled: Option<bool>,
     #[serde(default)]
     rotate_webhook: bool,
+    #[serde(default)]
+    bot_id: String,
+}
+
+#[derive(Deserialize, Default)]
+struct NewThreadBody {
+    #[serde(default)]
+    bot_id: String,
+}
+
+#[derive(Deserialize)]
+struct BotCreateBody {
+    name: String,
+    #[serde(default)]
+    shape: String,
+    #[serde(default)]
+    color: String,
+}
+
+#[derive(Deserialize, Default)]
+struct BotPatchBody {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    shape: String,
+    #[serde(default)]
+    color: String,
+    #[serde(default)]
+    pinned: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1370,21 +1565,28 @@ struct HookBody {
 
 async fn home(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
-    let thread = match latest_thread(&state, &idn).await? {
-        Some(t) => t,
-        None => insert_thread(&state, &idn).await?,
-    };
-    // Pas de sonde LLM ici : elle bloque l'ouverture (Ollama jusqu'à 90 s) et le
-    // client Android, dont la lecture expire à 45 s, n'affiche plus que « timeout ».
-    let mode = state.llm_mode_cached(&idn.user).await;
-    Ok(Json(json!({"data": payload(&state, &idn, &thread.id, &mode).await?})))
+    // Pas de sonde LLM : elle bloquait l'ouverture (jusqu'à 90 s) et le client
+    // Android, dont la lecture expire à 45 s. Le modèle est choisi à l'envoi.
+    ensure_user_bot(&state, &idn).await?;
+    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
 }
 
-async fn new_thread(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+async fn new_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<NewThreadBody>>,
+) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
-    let thread = insert_thread(&state, &idn).await?;
-    let mode = state.llm_mode_cached(&idn.user).await;
-    Ok(Json(json!({"data": payload(&state, &idn, &thread.id, &mode).await?})))
+    ensure_user_bot(&state, &idn).await?;
+    let requested = body.map(|Json(b)| b.bot_id).unwrap_or_default();
+    let bot_id = if requested.trim().is_empty() {
+        default_bot_id(&state, &idn.user).await?
+    } else {
+        require_bot(&state, &idn.user, requested.trim()).await?;
+        requested.trim().to_string()
+    };
+    let thread = insert_thread(&state, &idn, &bot_id).await?;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
 }
 
 async fn post_message(
@@ -1422,7 +1624,7 @@ async fn decide(
     let Some((thread_id, message_id, call_id, tool_name, arguments_json, context_json, message_fr)) = row else {
         return Err(not_found("Cette demande n'est plus en attente."));
     };
-    let _ = require_thread(&state, &idn, &thread_id).await?;
+    let thread = require_thread(&state, &idn, &thread_id).await?;
     let approved = decision == "approve";
     let result = if approved {
         let args: Value = serde_json::from_str(&arguments_json).unwrap_or_else(|_| json!({}));
@@ -1432,6 +1634,7 @@ async fn decide(
             user: idn.user.clone(),
             workspace: idn.workspace.clone(),
             thread_id: thread_id.clone(),
+            bot_id: thread.bot_id.clone(),
             depth: 0,
             policies,
         };
@@ -1463,7 +1666,7 @@ async fn decide(
         .await
         .map_err(ApiError::from)?;
 
-    let (llm, mode) = state.llm_for_user(&idn.user).await;
+    let (llm, _mode) = state.llm_for_user(&idn.user).await;
     if approved {
         let mut messages: Vec<ChatMessage> =
             serde_json::from_str(&context_json).unwrap_or_default();
@@ -1481,6 +1684,7 @@ async fn decide(
             user: idn.user.clone(),
             workspace: idn.workspace.clone(),
             thread_id: thread_id.clone(),
+            bot_id: thread.bot_id.clone(),
             depth: 0,
             policies,
         };
@@ -1517,12 +1721,13 @@ async fn decide(
         let _ = message_fr;
     }
     touch_thread(&state, &thread_id, None).await;
-    Ok(Json(json!({"data": payload(&state, &idn, &thread_id, &mode).await?})))
+    mark_bot_read(&state, &thread.bot_id).await;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread_id).await?})))
 }
 
 async fn list_routines(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
-    let rows = load_routine_rows(&state, &idn.user).await.map_err(|e| bad(e))?;
+    let rows = load_routine_rows(&state, &idn.user, "").await.map_err(|e| bad(e))?;
     Ok(Json(json!({"data": rows.iter().map(routine_public).collect::<Vec<_>>()})))
 }
 
@@ -1532,9 +1737,22 @@ async fn create_routine(
     Json(body): Json<RoutineBody>,
 ) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
-    let thread = match latest_thread(&state, &idn).await? {
-        Some(t) => t,
-        None => insert_thread(&state, &idn).await?,
+    ensure_user_bot(&state, &idn).await?;
+    let thread = if body.bot_id.trim().is_empty() {
+        match latest_thread(&state, &idn).await? {
+            Some(t) => t,
+            None => {
+                let bot = default_bot_id(&state, &idn.user).await?;
+                insert_thread(&state, &idn, &bot).await?
+            }
+        }
+    } else {
+        let bot = body.bot_id.trim();
+        require_bot(&state, &idn.user, bot).await?;
+        match latest_thread_for_bot(&state, &idn, bot).await? {
+            Some(t) => t,
+            None => insert_thread(&state, &idn, bot).await?,
+        }
     };
     let draft = draft_from(&body)?;
     let (id, token) = insert_routine(&state, &idn.user, &idn.workspace, &thread.id, &draft)
@@ -1732,6 +1950,395 @@ async fn webhook(
     Ok(Json(json!({"data": {"status": end.status, "summary": end.summary}})))
 }
 
+const BOT_SHAPES: &[&str] = &[
+    "pebble", "tile", "gem", "spark", "bloom", "heart", "drop", "capsule", "peak", "house",
+    "burst", "hex",
+];
+const BOT_COLORS: &[&str] = &[
+    "snow", "cocoa", "red", "orange", "amber", "yellow", "green", "teal", "blue", "violet",
+    "pink", "slate",
+];
+const MAX_BOTS: i64 = 24;
+
+fn bot_shape(raw: &str) -> Result<&'static str, String> {
+    let s = raw.trim();
+    BOT_SHAPES
+        .iter()
+        .copied()
+        .find(|k| *k == s)
+        .ok_or_else(|| "Forme inconnue.".into())
+}
+
+fn bot_color(raw: &str) -> Result<&'static str, String> {
+    let s = raw.trim();
+    BOT_COLORS
+        .iter()
+        .copied()
+        .find(|k| *k == s)
+        .ok_or_else(|| "Couleur inconnue.".into())
+}
+
+fn clean_bot_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    let n = name.chars().count();
+    if !(1..=32).contains(&n) || name.chars().any(|c| c.is_control()) {
+        return Err("Nom invalide.".into());
+    }
+    Ok(name.to_string())
+}
+
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip(&flat, max)
+}
+
+/// Le bot épinglé passe devant. Sinon, le plus récemment actif.
+fn arrange_bot_indices(pinned: &[bool], activity: &[String]) -> (Option<usize>, Vec<usize>) {
+    let mut idx: Vec<usize> = (0..pinned.len()).collect();
+    idx.sort_by(|a, b| {
+        pinned[*b]
+            .cmp(&pinned[*a])
+            .then_with(|| activity[*b].cmp(&activity[*a]))
+            .then_with(|| a.cmp(b))
+    });
+    if idx.is_empty() {
+        (None, Vec::new())
+    } else {
+        let featured = idx[0];
+        (Some(featured), idx[1..].to_vec())
+    }
+}
+
+struct BotQuery {
+    id: String,
+    name: String,
+    shape: String,
+    color: String,
+    pinned: bool,
+    preview: String,
+    activity: String,
+    unread: bool,
+}
+
+fn bot_json(b: &BotQuery) -> Value {
+    json!({
+        "id": b.id,
+        "name": b.name,
+        "shape": b.shape,
+        "color": b.color,
+        "pinned": b.pinned,
+        "unread": b.unread,
+        "preview": one_line(&b.preview, 72),
+        "updated_at": b.activity,
+    })
+}
+
+async fn load_bot_rows(state: &AppState, user: &str) -> Result<Vec<BotQuery>, ApiError> {
+    let rows: Vec<(String, String, String, String, bool, String, String, bool)> = sqlx::query_as(
+        r#"SELECT b.id, b.name, b.shape, b.color, b.pinned,
+                  COALESCE((
+                    SELECT regexp_replace(m.content, '[[:space:]]+', ' ', 'g')
+                    FROM assistant_messages m
+                    JOIN assistant_threads t ON t.id = m.thread_id
+                    WHERE t.bot_id = b.id
+                    ORDER BY m.created_at DESC
+                    LIMIT 1
+                  ), ''),
+                  COALESCE((
+                    SELECT to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+                    FROM assistant_messages m
+                    JOIN assistant_threads t ON t.id = m.thread_id
+                    WHERE t.bot_id = b.id
+                    ORDER BY m.created_at DESC
+                    LIMIT 1
+                  ), to_char(b.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')),
+                  EXISTS (
+                    SELECT 1 FROM assistant_messages m
+                    JOIN assistant_threads t ON t.id = m.thread_id
+                    WHERE t.bot_id = b.id
+                      AND m.role = 'assistant'
+                      AND (b.last_read_at IS NULL OR m.created_at > b.last_read_at)
+                  )
+           FROM assistant_bots b
+           WHERE b.user_uuid = $1"#,
+    )
+    .bind(user)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| BotQuery {
+            id: r.0,
+            name: r.1,
+            shape: r.2,
+            color: r.3,
+            pinned: r.4,
+            preview: r.5,
+            activity: r.6,
+            unread: r.7,
+        })
+        .collect())
+}
+
+async fn lobby(state: &AppState, idn: &Identity) -> Result<Value, ApiError> {
+    let rows = load_bot_rows(state, &idn.user).await?;
+    let pinned: Vec<bool> = rows.iter().map(|b| b.pinned).collect();
+    let activity: Vec<String> = rows.iter().map(|b| b.activity.clone()).collect();
+    let (featured_at, rest) = arrange_bot_indices(&pinned, &activity);
+    let account: Option<(String, String)> = sqlx::query_as(
+        "SELECT COALESCE(name, ''), COALESCE(email, '') FROM users WHERE uuid = $1",
+    )
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let (name, email) = account.unwrap_or_default();
+    Ok(json!({
+        "account": {"name": name, "email": email},
+        "featured": featured_at.map(|i| bot_json(&rows[i])),
+        "bots": rest.into_iter().map(|i| bot_json(&rows[i])).collect::<Vec<_>>(),
+    }))
+}
+
+async fn bot_card(state: &AppState, user: &str, bot_id: &str) -> Value {
+    let rows = load_bot_rows(state, user).await.unwrap_or_default();
+    rows.iter()
+        .find(|b| b.id == bot_id)
+        .map(bot_json)
+        .unwrap_or(Value::Null)
+}
+
+async fn mark_bot_read(state: &AppState, bot_id: &str) {
+    if bot_id.is_empty() {
+        return;
+    }
+    let _ = sqlx::query("UPDATE assistant_bots SET last_read_at = now() WHERE id = $1")
+        .bind(bot_id)
+        .execute(&state.pool)
+        .await;
+}
+
+async fn default_bot_id(state: &AppState, user: &str) -> Result<String, ApiError> {
+    let row: Option<(String,)> = sqlx::query_as(
+        r#"SELECT id FROM assistant_bots
+           WHERE user_uuid = $1
+           ORDER BY is_default DESC, pinned DESC, created_at ASC
+           LIMIT 1"#,
+    )
+    .bind(user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    row.map(|(id,)| id)
+        .ok_or_else(|| bad("Aucun bot."))
+}
+
+async fn require_bot(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM assistant_bots WHERE id = $1 AND user_uuid = $2)",
+    )
+    .bind(id)
+    .bind(user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    if row.map(|(ok,)| ok) != Some(true) {
+        return Err(not_found("Bot introuvable."));
+    }
+    Ok(())
+}
+
+async fn insert_bot(
+    state: &AppState,
+    idn: &Identity,
+    name: &str,
+    shape: &str,
+    color: &str,
+    pinned: bool,
+    is_default: bool,
+) -> Result<String, ApiError> {
+    let id = Uuid::new_v4().to_string();
+    sqlx::query(
+        r#"INSERT INTO assistant_bots
+           (id, user_uuid, workspace_uuid, name, shape, color, pinned, is_default, last_read_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())"#,
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .bind(&idn.workspace)
+    .bind(name)
+    .bind(shape)
+    .bind(color)
+    .bind(pinned)
+    .bind(is_default)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(id)
+}
+
+async fn ensure_user_bot(state: &AppState, idn: &Identity) -> Result<String, ApiError> {
+    let existing: Option<(String,)> = sqlx::query_as(
+        r#"SELECT id FROM assistant_bots WHERE user_uuid = $1 AND is_default = TRUE LIMIT 1"#,
+    )
+    .bind(&idn.user)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let id = match existing {
+        Some((id,)) => id,
+        None => {
+            insert_bot(state, idn, "Assistant", "pebble", "teal", true, true).await?
+        }
+    };
+    sqlx::query(
+        r#"UPDATE assistant_threads SET bot_id = $1
+           WHERE user_uuid = $2 AND bot_id = ''"#,
+    )
+    .bind(&id)
+    .bind(&idn.user)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    sqlx::query(
+        r#"UPDATE assistant_routines AS r
+           SET bot_id = t.bot_id
+           FROM assistant_threads AS t
+           WHERE r.thread_id = t.id AND r.user_uuid = $1 AND r.bot_id = '' AND t.bot_id <> ''"#,
+    )
+    .bind(&idn.user)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    let threads: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM assistant_threads WHERE user_uuid = $1 AND bot_id = $2",
+    )
+    .bind(&idn.user)
+    .bind(&id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    if threads.0 == 0 {
+        insert_thread(state, idn, &id).await?;
+    }
+    Ok(id)
+}
+
+async fn pin_only(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
+    sqlx::query("UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE user_uuid = $1")
+        .bind(user)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    sqlx::query(
+        "UPDATE assistant_bots SET pinned = TRUE, updated_at = now() WHERE id = $1 AND user_uuid = $2",
+    )
+    .bind(id)
+    .bind(user)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    Ok(())
+}
+
+async fn create_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BotCreateBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    let name = clean_bot_name(&body.name).map_err(bad)?;
+    let shape = if body.shape.trim().is_empty() {
+        "pebble"
+    } else {
+        bot_shape(&body.shape).map_err(bad)?
+    };
+    let color = if body.color.trim().is_empty() {
+        "teal"
+    } else {
+        bot_color(&body.color).map_err(bad)?
+    };
+    let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assistant_bots WHERE user_uuid = $1")
+        .bind(&idn.user)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
+    if count.0 >= MAX_BOTS {
+        return Err(bad("Trop de bots."));
+    }
+    let first = count.0 == 0;
+    let id = insert_bot(&state, &idn, &name, shape, color, first, first).await?;
+    insert_thread(&state, &idn, &id).await?;
+    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
+}
+
+async fn open_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    require_bot(&state, &idn.user, &id).await?;
+    let thread = match latest_thread_for_bot(&state, &idn, &id).await? {
+        Some(t) => t,
+        None => insert_thread(&state, &idn, &id).await?,
+    };
+    mark_bot_read(&state, &id).await;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
+}
+
+async fn update_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<BotPatchBody>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    require_bot(&state, &idn.user, &id).await?;
+    if !body.name.trim().is_empty() {
+        let name = clean_bot_name(&body.name).map_err(bad)?;
+        sqlx::query("UPDATE assistant_bots SET name = $3, updated_at = now() WHERE id = $1 AND user_uuid = $2")
+            .bind(&id)
+            .bind(&idn.user)
+            .bind(name)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    if !body.shape.trim().is_empty() {
+        let shape = bot_shape(&body.shape).map_err(bad)?;
+        sqlx::query("UPDATE assistant_bots SET shape = $3, updated_at = now() WHERE id = $1 AND user_uuid = $2")
+            .bind(&id)
+            .bind(&idn.user)
+            .bind(shape)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    if !body.color.trim().is_empty() {
+        let color = bot_color(&body.color).map_err(bad)?;
+        sqlx::query("UPDATE assistant_bots SET color = $3, updated_at = now() WHERE id = $1 AND user_uuid = $2")
+            .bind(&id)
+            .bind(&idn.user)
+            .bind(color)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    if body.pinned == Some(true) {
+        pin_only(&state, &idn.user, &id).await?;
+    } else if body.pinned == Some(false) {
+        sqlx::query("UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE id = $1 AND user_uuid = $2")
+            .bind(&id)
+            .bind(&idn.user)
+            .execute(&state.pool)
+            .await
+            .map_err(ApiError::from)?;
+    }
+    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
+}
+
 /// Une routine sans prochaine date, ou dont la date est passée, doit partir.
 pub fn routine_is_due(next_run_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
     due(next_run_at, now)
@@ -1739,7 +2346,7 @@ pub fn routine_is_due(next_run_at: Option<&str>, now: chrono::DateTime<chrono::U
 
 #[cfg(test)]
 mod due_tests {
-    use super::routine_is_due;
+    use super::{arrange_bot_indices, bot_color, bot_shape, clean_bot_name, one_line, routine_is_due};
 
     #[test]
     fn a_routine_without_a_next_run_is_due() {
@@ -1748,5 +2355,115 @@ mod due_tests {
             Some("2999-01-01T00:00:00+00:00"),
             chrono::Utc::now()
         ));
+    }
+
+    #[test]
+    fn the_pinned_bot_is_featured_and_leaves_the_list() {
+        let pinned = [false, true, false];
+        let activity = [
+            "2026-01-03T00:00:00Z".into(),
+            "2026-01-01T00:00:00Z".into(),
+            "2026-01-02T00:00:00Z".into(),
+        ];
+        let (featured, rest) = arrange_bot_indices(&pinned, &activity);
+        assert_eq!(featured, Some(1));
+        assert_eq!(rest, vec![0, 2]);
+    }
+
+    #[test]
+    fn without_a_pin_the_latest_activity_is_featured() {
+        let pinned = [false, false];
+        let activity = ["2026-01-01T00:00:00Z".into(), "2026-01-02T00:00:00Z".into()];
+        let (featured, rest) = arrange_bot_indices(&pinned, &activity);
+        assert_eq!(featured, Some(1));
+        assert_eq!(rest, vec![0]);
+    }
+
+    #[test]
+    fn preview_collapses_to_one_short_line() {
+        assert_eq!(one_line("  salut\nle   monde  ", 80), "salut le monde");
+        assert!(one_line(&"a".repeat(200), 40).chars().count() <= 41);
+    }
+
+    #[test]
+    fn shapes_colors_and_names_are_closed() {
+        assert!(bot_shape("pebble").is_ok());
+        assert!(bot_shape("unknown").is_err());
+        assert!(bot_color("teal").is_ok());
+        assert!(bot_color("").is_err());
+        assert_eq!(clean_bot_name("  Brise  ").unwrap(), "Brise");
+        assert!(clean_bot_name("").is_err());
+        assert!(clean_bot_name(&"x".repeat(40)).is_err());
+    }
+
+    #[tokio::test]
+    async fn v1_conversations_attach_to_a_default_bot() {
+        let pool = devforge_database::ephemeral_pg().await;
+        super::migrate(&pool).await.expect("schéma");
+        sqlx::query(
+            "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title) VALUES ('t1', 'u1', 'w1', 'Bonjour')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_messages (id, thread_id, role, content) VALUES ('m1', 't1', 'assistant', 'Salut')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_routines (id, user_uuid, workspace_uuid, thread_id, name, prompt, cron_expression) VALUES ('r1', 'u1', 'w1', 't1', 'Matin', 'dis bonjour', '0 8 * * *')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM assistant_bots").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE assistant_threads SET bot_id = ''").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE assistant_routines SET bot_id = ''").execute(&pool).await.unwrap();
+        super::migrate(&pool).await.expect("rattachement");
+
+        let bot: (String, String, String, bool, bool, bool) = sqlx::query_as(
+            r#"SELECT name, shape, color, pinned, is_default, last_read_at IS NOT NULL
+               FROM assistant_bots WHERE user_uuid = 'u1'"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            bot,
+            ("Assistant".into(), "pebble".into(), "teal".into(), true, true, true)
+        );
+        let thread_bot: (String,) =
+            sqlx::query_as("SELECT bot_id FROM assistant_threads WHERE id = 't1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let routine_bot: (String,) =
+            sqlx::query_as("SELECT bot_id FROM assistant_routines WHERE id = 'r1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!thread_bot.0.is_empty());
+        assert_eq!(routine_bot.0, thread_bot.0);
+        let unread: (bool,) = sqlx::query_as(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM assistant_messages m
+                 JOIN assistant_threads t ON t.id = m.thread_id
+                 JOIN assistant_bots b ON b.id = t.bot_id
+                 WHERE m.role = 'assistant' AND m.created_at > b.last_read_at
+               )"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!unread.0, "les messages déjà là ne doivent pas devenir non lus");
+        super::migrate(&pool).await.unwrap();
+        let count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM assistant_bots WHERE user_uuid = 'u1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count.0, 1);
     }
 }

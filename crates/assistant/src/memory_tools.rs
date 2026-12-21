@@ -185,15 +185,28 @@ pub async fn dispatch_memory(
     name: &str,
     args: &Value,
 ) -> Option<Value> {
+    dispatch_memory_scoped(store, user, None, name, args).await
+}
+
+/// Comme [`dispatch_memory`], en rattachant lectures et écritures au bot.
+/// Les souvenirs déjà en portée utilisateur restent lisibles : rien n'est perdu.
+pub async fn dispatch_memory_scoped(
+    store: &dyn MemoryStore,
+    user: &str,
+    bot_id: Option<&str>,
+    name: &str,
+    args: &Value,
+) -> Option<Value> {
+    let bot = bot_id.map(str::trim).filter(|s| !s.is_empty());
     match name {
-        "memory_search" => Some(search(store, user, args).await),
-        "memory_write" => Some(write(store, user, args).await),
+        "memory_search" => Some(search(store, user, bot, args).await),
+        "memory_write" => Some(write(store, user, bot, args).await),
         "memory_forget" => Some(forget(store, user, args).await),
         _ => None,
     }
 }
 
-async fn search(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
+async fn search(store: &dyn MemoryStore, user: &str, bot_id: Option<&str>, args: &Value) -> Value {
     let query = str_arg(args, "query");
     if query.is_empty() {
         return json!({"ok": false, "error": "Indique quoi chercher."});
@@ -204,6 +217,9 @@ async fn search(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
         req.scopes = vec![Scope::User, Scope::Project(pid.to_string())];
     } else {
         req.scopes = vec![Scope::User];
+    }
+    if let Some(bot) = bot_id {
+        req.scopes.push(Scope::Agent(bot.to_string()));
     }
     match store.search(user, &req).await {
         Ok(items) => json!({
@@ -220,7 +236,7 @@ async fn search(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
     }
 }
 
-async fn write(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
+async fn write(store: &dyn MemoryStore, user: &str, bot_id: Option<&str>, args: &Value) -> Value {
     let content = str_arg(args, "content");
     if content.is_empty() {
         return json!({"ok": false, "error": "Le souvenir est vide."});
@@ -233,7 +249,10 @@ async fn write(store: &dyn MemoryStore, user: &str, args: &Value) -> Value {
             }
             Scope::Project(pid.to_string())
         }
-        _ => Scope::User,
+        _ => match bot_id {
+            Some(bot) => Scope::Agent(bot.to_string()),
+            None => Scope::User,
+        },
     };
     let tier = Tier::parse(str_arg(args, "tier")).unwrap_or(Tier::Note);
     let kind = {
@@ -322,6 +341,41 @@ mod tests {
         assert_eq!(forgotten["ok"], true);
         let after = dispatch_memory(&store, user, "memory_search", &json!({"query": "réponses"})).await.unwrap();
         assert!(after["items"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bot_keeps_its_own_memories() {
+        let store = InMemoryStore::new();
+        let wrote = dispatch_memory_scoped(
+            &store,
+            "user-1",
+            Some("bot-a"),
+            "memory_write",
+            &json!({"content": "Le bot aime le thé", "kind": "preference", "tier": "profile"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrote["ok"], true);
+        let mine = dispatch_memory_scoped(
+            &store,
+            "user-1",
+            Some("bot-a"),
+            "memory_search",
+            &json!({"query": "thé"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mine["items"].as_array().unwrap().len(), 1);
+        let other = dispatch_memory_scoped(
+            &store,
+            "user-1",
+            Some("bot-b"),
+            "memory_search",
+            &json!({"query": "thé"}),
+        )
+        .await
+        .unwrap();
+        assert!(other["items"].as_array().unwrap().is_empty());
     }
 
     #[test]
