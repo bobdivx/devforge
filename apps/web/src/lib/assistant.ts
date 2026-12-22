@@ -250,6 +250,18 @@ export function composerSends(draft: string): boolean {
   return draft.trim().length > 0;
 }
 
+/** Espace au-dessus du premier message, sous l'en-tête flottant. */
+export const THREAD_TOP_CLEARANCE_PX = 112;
+
+export type AssistantOverlay = 'none' | 'modal' | 'screen';
+
+/** confirm / rename : modale opaque. Les autres feuilles remplacent le fil. */
+export function assistantOverlay(sheet: string | null | undefined): AssistantOverlay {
+  if (!sheet) return 'none';
+  if (sheet === 'confirm' || sheet === 'rename') return 'modal';
+  return 'screen';
+}
+
 /** Recherche locale dans le fil déjà chargé. */
 export function filterMessages(messages: AssistantMessage[], query: string): AssistantMessage[] {
   const q = query.trim().toLowerCase();

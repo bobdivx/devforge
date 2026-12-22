@@ -71,6 +71,18 @@ class AssistantChatTest {
     }
 
     @Test
+    fun overlaysCoverTheThreadAndTheFirstMessageClearsTheHeader() {
+        assertTrue(threadTopClearanceDp() >= 104)
+        assertEquals(AssistantOverlay.None, assistantOverlay(null))
+        assertEquals(AssistantOverlay.None, assistantOverlay(""))
+        assertEquals(AssistantOverlay.Modal, assistantOverlay("confirm"))
+        assertEquals(AssistantOverlay.Modal, assistantOverlay("rename"))
+        listOf("profile", "routines", "policies", "library", "search", "share", "memory").forEach { sheet ->
+            assertEquals(sheet, AssistantOverlay.Screen, assistantOverlay(sheet))
+        }
+    }
+
+    @Test
     fun rmsMapsToALevelBetweenZeroAndOne() {
         assertEquals(0f, levelFromRms(-8f))
         assertEquals(1f, levelFromRms(20f))

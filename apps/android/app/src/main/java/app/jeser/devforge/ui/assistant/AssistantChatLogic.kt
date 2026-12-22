@@ -29,6 +29,21 @@ internal fun levelFromRms(rmsdB: Float): Float = ((rmsdB + 2f) / 12f).coerceIn(0
 /** Marge sous le dernier message : le compositeur flottant ne doit pas le couper. */
 internal fun threadBottomClearanceDp(): Int = 156
 
+/** Marge au-dessus du premier message : l'en-tête flottant ne doit pas le couper. */
+internal fun threadTopClearanceDp(): Int = 112
+
+internal enum class AssistantOverlay { None, Modal, Screen }
+
+/**
+ * confirm / rename : modale à scrim opaque.
+ * Profil, bibliothèque, recherche, partage et le reste : écran plein à la place du fil.
+ */
+internal fun assistantOverlay(sheet: String?): AssistantOverlay = when (sheet) {
+    null, "" -> AssistantOverlay.None
+    "confirm", "rename" -> AssistantOverlay.Modal
+    else -> AssistantOverlay.Screen
+}
+
 internal sealed class MdBlock {
     data class Paragraph(val spans: List<MdSpan>) : MdBlock()
     data class Bullet(val spans: List<MdSpan>) : MdBlock()

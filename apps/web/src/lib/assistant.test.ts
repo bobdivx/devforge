@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clockLabel, composerSends, filterBots, filterMessages, pendingApproval, statusLabel, toolLabel, voiceSupport, type AssistantBot, type AssistantMessage } from './assistant';
+import { THREAD_TOP_CLEARANCE_PX, assistantOverlay, clockLabel, composerSends, filterBots, filterMessages, pendingApproval, statusLabel, toolLabel, voiceSupport, type AssistantBot, type AssistantMessage } from './assistant';
 
 describe('assistant', () => {
   it('repère la dernière carte d’accord et ignore les lectures', () => {
@@ -60,5 +60,16 @@ describe('assistant', () => {
     expect(voiceSupport(null)).toEqual({ listen: false, speak: false });
     expect(voiceSupport({ speechSynthesis: {} })).toEqual({ listen: false, speak: true });
     expect(voiceSupport({ webkitSpeechRecognition: function Recognition() {}, speechSynthesis: {} }).listen).toBe(true);
+  });
+
+  it('couvre le fil : modale pour les confirmations, écran pour le reste', () => {
+    expect(THREAD_TOP_CLEARANCE_PX).toBeGreaterThanOrEqual(104);
+    expect(assistantOverlay(null)).toBe('none');
+    expect(assistantOverlay('')).toBe('none');
+    expect(assistantOverlay('confirm')).toBe('modal');
+    expect(assistantOverlay('rename')).toBe('modal');
+    for (const sheet of ['profile', 'memory', 'routines', 'policies', 'library', 'search', 'share']) {
+      expect(assistantOverlay(sheet)).toBe('screen');
+    }
   });
 });

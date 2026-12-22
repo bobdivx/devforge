@@ -231,4 +231,52 @@ describe('AssistantPage', () => {
     fireEvent.input(view.getByLabelText('Message'), { target: { value: 'Salut' } });
     expect(view.getByRole('button', { name: 'Envoyer' })).toBeTruthy();
   });
+
+  it('couvre le fil : modale opaque, écran plein, pilules centrées', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    api.assistantOpenBot.mockResolvedValue({ data: home });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Brise' }));
+    const thread = await view.findByTestId('assistant-thread');
+    expect(thread.style.paddingTop).toBe('112px');
+    expect(view.getByTestId('assistant-fade-top')).toBeTruthy();
+    expect(view.getByTestId('assistant-fade-bottom')).toBeTruthy();
+
+    fireEvent.click(view.getByLabelText('Menu'));
+    fireEvent.click(view.getByRole('menuitem', { name: 'Supprimer' }));
+    const modal = view.getByTestId('assistant-modal');
+    expect(modal.className).toContain('fixed');
+    expect(modal.className).toContain('inset-0');
+    expect(modal.className).toContain('bg-black');
+    expect(view.queryByRole('button', { name: 'Menu' })).toBeNull();
+    const remove = view.getByRole('button', { name: 'Supprimer' });
+    expect(remove.className).toContain('justify-center');
+    expect(remove.className).toContain('px-5');
+    expect(remove.className).toContain('py-3.5');
+    expect(remove.className).toContain('text-center');
+    const cancel = view.getByRole('button', { name: 'Annuler' });
+    expect(cancel.className).toContain('justify-center');
+    expect(cancel.className).toContain('px-5');
+    fireEvent.click(cancel);
+
+    fireEvent.click(view.getByLabelText('Menu'));
+    fireEvent.click(view.getByRole('menuitem', { name: 'Renommer' }));
+    expect(view.getByRole('button', { name: 'OK' }).className).toContain('text-center');
+    fireEvent.click(view.getByRole('button', { name: 'Annuler' }));
+
+    fireEvent.click(view.getByLabelText('Menu'));
+    fireEvent.click(view.getByRole('menuitem', { name: 'Voir le profil' }));
+    const screen = view.getByTestId('assistant-screen');
+    expect(screen.className).toContain('bg-[var(--ab-bg)]');
+    expect(view.getByText('Profil')).toBeTruthy();
+    expect(view.queryByLabelText('Menu')).toBeNull();
+    expect(view.queryByLabelText('Message')).toBeNull();
+    fireEvent.click(view.getByLabelText('Fermer'));
+
+    fireEvent.click(view.getByLabelText('Menu'));
+    fireEvent.click(view.getByRole('menuitem', { name: 'Rechercher dans la conversation' }));
+    expect(view.getByLabelText('Rechercher dans la conversation')).toBeTruthy();
+    expect(view.queryByLabelText('Menu')).toBeNull();
+    expect(view.getByTestId('assistant-screen')).toBeTruthy();
+  });
 });
