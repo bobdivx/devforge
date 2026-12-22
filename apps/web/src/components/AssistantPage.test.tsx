@@ -279,4 +279,42 @@ describe('AssistantPage', () => {
     expect(view.queryByLabelText('Menu')).toBeNull();
     expect(view.getByTestId('assistant-screen')).toBeTruthy();
   });
+
+  it('supprime un bot après un 204, ferme la modale et revient à l’accueil', async () => {
+    const remaining: AssistantLobby = {
+      ...lobby,
+      featured: lobby.bots[0],
+      bots: [],
+    };
+    api.assistantHome.mockResolvedValueOnce({ data: lobby }).mockResolvedValue({ data: remaining });
+    api.assistantOpenBot.mockResolvedValue({ data: home });
+    api.assistantDeleteBot.mockResolvedValue({ data: undefined });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Brise' }));
+    fireEvent.click(await view.findByLabelText('Menu'));
+    fireEvent.click(view.getByRole('menuitem', { name: 'Supprimer' }));
+    expect(view.getByTestId('assistant-modal')).toBeTruthy();
+    fireEvent.click(view.getByRole('button', { name: 'Supprimer' }));
+    await waitFor(() => expect(api.assistantDeleteBot).toHaveBeenCalledWith('bot-1'));
+    await waitFor(() => expect(view.queryByTestId('assistant-modal')).toBeNull());
+    expect(await view.findByRole('button', { name: 'Recettes' })).toBeTruthy();
+    expect(view.queryByRole('button', { name: 'Brise' })).toBeNull();
+    expect(view.queryByLabelText('Message')).toBeNull();
+  });
+
+  it('renomme un bot, ferme la modale et met à jour la pilule', async () => {
+    api.assistantHome.mockResolvedValue({ data: lobby });
+    api.assistantOpenBot.mockResolvedValue({ data: home });
+    api.assistantRenameBot.mockResolvedValue({ data: lobby });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'Brise' }));
+    fireEvent.click(await view.findByLabelText('Menu'));
+    fireEvent.click(view.getByRole('menuitem', { name: 'Renommer' }));
+    fireEvent.input(view.getByLabelText('Nom'), { target: { value: 'Tesla' } });
+    fireEvent.click(view.getByRole('button', { name: 'OK' }));
+    await waitFor(() => expect(api.assistantRenameBot).toHaveBeenCalledWith('bot-1', 'Tesla'));
+    await waitFor(() => expect(view.queryByTestId('assistant-modal')).toBeNull());
+    expect(view.getByText('Tesla')).toBeTruthy();
+    expect(view.getByPlaceholderText('Demander à Tesla')).toBeTruthy();
+  });
 });

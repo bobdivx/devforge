@@ -307,14 +307,40 @@ function AssistantBody() {
               setHome(next);
               const id = next.bot?.id || next.thread.bot_id || next.thread.id;
               if (id) writeJson(chatKey(id), next);
+              const renamed = next.bot;
+              if (renamed) {
+                setLobby((cur) => {
+                  if (!cur) return cur;
+                  const patch = (bot: AssistantBot) => (bot.id === renamed.id ? { ...bot, name: renamed.name } : bot);
+                  const updated = {
+                    ...cur,
+                    featured: cur.featured ? patch(cur.featured) : cur.featured,
+                    bots: cur.bots.map(patch),
+                  };
+                  writeJson(LOBBY_KEY, updated);
+                  return updated;
+                });
+              }
             }}
             onBack={() => {
               setView('lobby');
               void loadLobby();
             }}
             onDeleted={(next) => {
-              setLobby(next);
-              writeJson(LOBBY_KEY, next);
+              const id = home.bot?.id;
+              if (id) {
+                try {
+                  localStorage.removeItem(chatKey(id));
+                } catch {
+                  /* navigation privée */
+                }
+              }
+              if (next) {
+                setLobby(next);
+                writeJson(LOBBY_KEY, next);
+              } else {
+                void loadLobby();
+              }
               setHome(null);
               setView('lobby');
             }}

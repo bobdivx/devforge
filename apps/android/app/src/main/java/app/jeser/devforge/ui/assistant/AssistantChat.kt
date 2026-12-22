@@ -64,6 +64,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -155,6 +156,16 @@ internal fun AssistantConversation(
     var sheet by remember { mutableStateOf<Sheet?>(null) }
     var query by remember { mutableStateOf("") }
     var rename by remember(bot?.name) { mutableStateOf(bot?.name.orEmpty()) }
+    var seenRename by remember { mutableIntStateOf(state.renameStamp) }
+    LaunchedEffect(state.renameStamp) {
+        if (state.renameStamp != seenRename) {
+            seenRename = state.renameStamp
+            if (sheet == Sheet.Rename) sheet = null
+        }
+    }
+    LaunchedEffect(state.pane) {
+        if (state.pane != AssistantPane.Chat) sheet = null
+    }
     var calling by remember { mutableStateOf(false) }
     var dictate by remember { mutableStateOf(false) }
     var afterMic by remember { mutableStateOf("call") }
@@ -482,11 +493,12 @@ internal fun AssistantConversation(
                         Text("Supprimer ${bot?.name.orEmpty()} ?", color = palette.ink, fontWeight = FontWeight.Medium)
                         state.notice?.let { Text(it, color = palette.muted, fontSize = 13.sp) }
                         AssistantPill(
-                            label = "Supprimer",
+                            label = if (state.busy) "Suppression…" else "Supprimer",
                             background = Color(0xFFEF4444),
                             color = Color.White,
                             onClick = onDeleteBot,
                             modifier = Modifier.fillMaxWidth(),
+                            enabled = !state.busy,
                         )
                         AssistantPill(
                             label = "Annuler",
@@ -494,6 +506,7 @@ internal fun AssistantConversation(
                             color = palette.ink,
                             onClick = { sheet = null },
                             modifier = Modifier.fillMaxWidth(),
+                            enabled = !state.busy,
                         )
                     }
                     Sheet.Rename -> {
@@ -506,11 +519,12 @@ internal fun AssistantConversation(
                         )
                         state.notice?.let { Text(it, color = palette.muted, fontSize = 13.sp) }
                         AssistantPill(
-                            label = "OK",
+                            label = if (state.busy) "Enregistrement…" else "OK",
                             background = Color(0xFFE4E4E7),
                             color = Color(0xFF18181B),
-                            onClick = { onRename(rename.trim()); sheet = null },
+                            onClick = { onRename(rename.trim()) },
                             modifier = Modifier.fillMaxWidth(),
+                            enabled = !state.busy && rename.trim().isNotEmpty(),
                         )
                         AssistantPill(
                             label = "Annuler",
@@ -518,6 +532,7 @@ internal fun AssistantConversation(
                             color = palette.ink,
                             onClick = { sheet = null },
                             modifier = Modifier.fillMaxWidth(),
+                            enabled = !state.busy,
                         )
                     }
                     else -> Unit

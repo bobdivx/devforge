@@ -11,6 +11,7 @@ import {
   voiceSupport,
   type AssistantFile,
   type AssistantHome,
+  type AssistantLobby,
   type AssistantMessage,
 } from '../../lib/assistant';
 import { copyText } from '../../lib/clipboard';
@@ -103,7 +104,7 @@ export function ChatView({
   onVoiceRate: (rate: number) => void;
   onHome: (home: AssistantHome) => void;
   onBack: () => void;
-  onDeleted: (lobby: Awaited<ReturnType<typeof api.assistantDeleteBot>>['data']) => void;
+  onDeleted: (lobby: AssistantLobby | null) => void;
   memory: ComponentChildren;
   routines: ComponentChildren;
   policies: ComponentChildren;
@@ -124,6 +125,7 @@ export function ChatView({
   const [library, setLibrary] = useState<AssistantFile[]>([]);
   const [calling, setCalling] = useState(false);
   const [shareNote, setShareNote] = useState('');
+  const [acting, setActing] = useState(false);
   const [muted, setMuted] = useState(false);
   const [voiceHint, setVoiceHint] = useState('');
   const [ratesOpen, setRatesOpen] = useState(false);
@@ -136,6 +138,7 @@ export function ChatView({
   const mutedRef = useRef(false);
   const dictateRef = useRef(false);
   const inflight = useRef(0);
+  const gone = useRef(false);
   callingRef.current = calling;
   mutedRef.current = muted;
 
@@ -174,7 +177,7 @@ export function ChatView({
       try {
         const current = homeRef.current;
         const r = await api.assistantThread(current.thread.id);
-        if (!alive) return;
+        if (!alive || gone.current) return;
         if (homeRef.current.thread.id === current.thread.id) adopt(r.data);
       } catch {
         /* le tour suivant reprend */
@@ -403,25 +406,41 @@ export function ChatView({
   async function saveName(e: Event) {
     e.preventDefault();
     const name = rename.trim();
-    if (!name || !home.bot?.id) return;
+    if (!name || !home.bot?.id || acting) return;
     buzz();
+    setActing(true);
     try {
       await api.assistantRenameBot(home.bot.id, name);
-      onHome({ ...home, bot: { ...home.bot, name } });
+      onHome({ ...homeRef.current, bot: { ...homeRef.current.bot!, name } });
       setSheet(null);
     } catch (err) {
       toast.push({ title: 'Nom refusé', detail: (err as Error).message, tone: 'danger' });
+    } finally {
+      setActing(false);
     }
   }
 
   async function removeBot() {
-    if (!home.bot?.id) return;
+    if (!home.bot?.id || acting) return;
     buzz();
+    setActing(true);
     try {
       const r = await api.assistantDeleteBot(home.bot.id);
-      onDeleted(r.data);
+      let next = r.data ?? null;
+      if (!next) {
+        try {
+          next = (await api.assistantHome()).data;
+        } catch {
+          next = null;
+        }
+      }
+      gone.current = true;
+      setSheet(null);
+      onDeleted(next);
     } catch (err) {
       toast.push({ title: 'Suppression impossible', detail: (err as Error).message, tone: 'danger' });
+    } finally {
+      setActing(false);
     }
   }
 
@@ -694,16 +713,20 @@ export function ChatView({
             {sheet === 'confirm' && (
               <>
                 <p class="text-sm font-medium">{`Supprimer ${botName} ?`}</p>
-                <button type="button" class={cn(PILL, 'bg-red-500 text-white')} onClick={() => void removeBot()}>Supprimer</button>
-                <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => setSheet(null)}>Annuler</button>
+                <button type="button" class={cn(PILL, 'bg-red-500 text-white disabled:opacity-50')} disabled={acting} onClick={() => void removeBot()}>
+                  {acting ? 'Suppression…' : 'Supprimer'}
+                </button>
+                <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)] disabled:opacity-50')} disabled={acting} onClick={() => setSheet(null)}>Annuler</button>
               </>
             )}
             {sheet === 'rename' && (
               <form onSubmit={saveName} class="flex flex-col gap-3">
                 <p class="text-sm font-medium">Renommer</p>
                 <input value={rename} onInput={(e) => setRename((e.target as HTMLInputElement).value)} aria-label="Nom" maxLength={32} class="h-12 rounded-2xl bg-[var(--ab-field)] px-5 outline-none" />
-                <button type="submit" class={cn(PILL, 'bg-zinc-200 text-zinc-900')}>OK</button>
-                <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => setSheet(null)}>Annuler</button>
+                <button type="submit" class={cn(PILL, 'bg-zinc-200 text-zinc-900 disabled:opacity-50')} disabled={acting}>
+                  {acting ? 'Enregistrement…' : 'OK'}
+                </button>
+                <button type="button" class={cn(PILL, 'bg-[var(--ab-field)] text-[var(--ab-ink)] disabled:opacity-50')} disabled={acting} onClick={() => setSheet(null)}>Annuler</button>
               </form>
             )}
           </div>
