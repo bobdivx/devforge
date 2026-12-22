@@ -1,7 +1,11 @@
 package app.jeser.devforge.ui
 
+import android.Manifest
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -81,7 +85,9 @@ fun HomeRoot(
     openWatches: Boolean = false,
     onWatchesOpened: () -> Unit = {},
     openAssistant: Boolean = false,
+    openAssistantBot: String? = null,
     onAssistantOpened: () -> Unit = {},
+    onAssistantBotOpened: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val uri = LocalUriHandler.current
@@ -128,6 +134,10 @@ fun HomeRoot(
             tab = HomeTab.Assistant
             onAssistantOpened()
         }
+    }
+    var pendingAssistantBot by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(openAssistantBot) {
+        if (!openAssistantBot.isNullOrBlank()) pendingAssistantBot = openAssistantBot
     }
     // Écran plein (app, mémoire) : la barre Apps / Braise / Réglages reste visible dessous.
     val screen: (@Composable (Modifier) -> Unit)? = when {
@@ -194,6 +204,11 @@ fun HomeRoot(
         onOpenWatches = { watchesOpen = true },
         onSignOut = onSignOut,
         graph = graph,
+        openAssistantBot = pendingAssistantBot,
+        onAssistantBotOpened = {
+            pendingAssistantBot = null
+            onAssistantBotOpened()
+        },
     )
 }
 
@@ -222,6 +237,8 @@ fun HomeShell(
     graph: AppGraph? = null,
     /** Écran ouvert par-dessus l'onglet (page d'app, mémoire…) ; la navigation reste visible. */
     screen: (@Composable (Modifier) -> Unit)? = null,
+    openAssistantBot: String? = null,
+    onAssistantBotOpened: () -> Unit = {},
 ) {
     var assistantImmersive by rememberSaveable { mutableStateOf(false) }
     val badges = mapOf(
@@ -245,6 +262,8 @@ fun HomeShell(
                             g,
                             onOpenMemory = onOpenMemory,
                             onImmersive = { assistantImmersive = it },
+                            openBotId = openAssistantBot,
+                            onBotOpened = onAssistantBotOpened,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -346,11 +365,28 @@ private fun AssistantRoute(
     graph: AppGraph,
     onOpenMemory: () -> Unit,
     onImmersive: (Boolean) -> Unit = {},
+    openBotId: String? = null,
+    onBotOpened: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val vm: AssistantViewModel = viewModel(factory = viewModelFactory { initializer { AssistantViewModel(graph) } })
     val state by vm.state.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) { vm.load() }
+    val context = LocalContext.current
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    fun askNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && !Notifier.canNotify(context)) {
+            permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    LaunchedEffect(Unit) {
+        vm.load()
+        if (state.prefs.notifications) askNotifications()
+    }
+    LaunchedEffect(openBotId) {
+        val id = openBotId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        vm.openBot(id)
+        onBotOpened()
+    }
     LaunchedEffect(state.pane) {
         onImmersive(state.pane == AssistantPane.Chat || state.pane == AssistantPane.Create)
     }
@@ -374,7 +410,11 @@ private fun AssistantRoute(
         onSettings = vm::openSettings,
         onBack = vm::back,
         onSubmitBot = vm::createBot,
-        onPrefs = vm::setPrefs,
+        onPrefs = { next ->
+            val enabling = next.notifications && !state.prefs.notifications
+            vm.setPrefs(next)
+            if (enabling) askNotifications()
+        },
         onUpload = vm::upload,
         onRemovePending = vm::removePending,
         onRename = vm::renameBot,

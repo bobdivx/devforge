@@ -239,8 +239,10 @@ describe('AssistantPage', () => {
     fireEvent.click(await view.findByRole('button', { name: 'Brise' }));
     const thread = await view.findByTestId('assistant-thread');
     expect(thread.style.paddingTop).toBe('112px');
+    expect(thread.style.paddingBottom).toBe('176px');
     expect(view.getByTestId('assistant-fade-top')).toBeTruthy();
     expect(view.getByTestId('assistant-fade-bottom')).toBeTruthy();
+    expect((view.getByTestId('assistant-fade-bottom') as HTMLElement).style.height).toBe('112px');
 
     fireEvent.click(view.getByLabelText('Menu'));
     fireEvent.click(view.getByRole('menuitem', { name: 'Supprimer' }));

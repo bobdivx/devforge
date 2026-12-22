@@ -21,6 +21,24 @@ impl AlertKind {
     }
 }
 
+/// Réponse de veille sans nouveauté : le fil peut la garder, le téléphone n'a pas à sonner.
+pub fn quiet_routine_reply(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "rien de nouveau",
+        "pas de nouveau",
+        "rien à signaler",
+        "rien a signaler",
+        "aucun nouveau",
+        "aucune nouveauté",
+        "aucune nouveaute",
+        "pas de nouveauté",
+        "pas de nouveaute",
+    ]
+    .iter()
+    .any(|needle| t.contains(needle))
+}
+
 /// `previous` est le dernier statut connu (`None` = jamais exécutée).
 /// `ok` au premier passage ne prévient pas. Un échec répété non plus :
 /// l'historique garde la trace, la notification ne se répète pas.
@@ -69,5 +87,11 @@ mod tests {
             alert_reason(Some("needs_decision"), "needs_decision"),
             Some(AlertKind::Decision)
         );
+    }
+
+    #[test]
+    fn quiet_reply_is_detected() {
+        assert!(quiet_routine_reply("Rien de nouveau depuis la dernière vérification."));
+        assert!(!quiet_routine_reply("Le prix a baissé de 200 euros."));
     }
 }

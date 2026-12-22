@@ -20,6 +20,7 @@ pub enum BuiltinTool {
     RoutineUpsert,
     RoutineDelete,
     RoutineTrigger,
+    RunRoutineNow,
     WebSearch,
     WebFetch,
 }
@@ -40,6 +41,7 @@ impl BuiltinTool {
             BuiltinTool::RoutineUpsert => "routine_upsert",
             BuiltinTool::RoutineDelete => "routine_delete",
             BuiltinTool::RoutineTrigger => "routine_trigger",
+            BuiltinTool::RunRoutineNow => "run_routine_now",
             BuiltinTool::WebSearch => "web_search",
             BuiltinTool::WebFetch => "web_fetch",
         }
@@ -60,6 +62,7 @@ impl BuiltinTool {
             "routine_upsert" => BuiltinTool::RoutineUpsert,
             "routine_delete" => BuiltinTool::RoutineDelete,
             "routine_trigger" => BuiltinTool::RoutineTrigger,
+            "run_routine_now" => BuiltinTool::RunRoutineNow,
             "web_search" => BuiltinTool::WebSearch,
             "web_fetch" => BuiltinTool::WebFetch,
             _ => return None,
@@ -145,7 +148,7 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "routine_list",
-            "Liste les routines de l'utilisateur (horaire, état, dernier résumé).",
+            "Liste les routines de l'utilisateur (horaire, état, dernier résumé, dernière erreur, prochaine exécution).",
             obj(json!({}), &[]),
         ),
         def(
@@ -176,6 +179,17 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
             "routine_trigger",
             "Lance une routine tout de suite. Demande un accord.",
             obj(json!({"routine_id": {"type": "string"}}), &["routine_id"]),
+        ),
+        def(
+            "run_routine_now",
+            "Lance une veille tout de suite, sans attendre l'horaire. À utiliser quand l'utilisateur demande de la lancer maintenant, ou pourquoi elle n'a pas tourné. routine_id ou name.",
+            obj(
+                json!({
+                    "routine_id": {"type": "string"},
+                    "name": {"type": "string", "description": "Nom de la veille si l'identifiant est inconnu"}
+                }),
+                &[],
+            ),
         ),
         def(
             "web_search",
@@ -401,6 +415,7 @@ mod tests {
             BuiltinTool::MemorySearch,
             BuiltinTool::McpCallTool,
             BuiltinTool::RoutineTrigger,
+            BuiltinTool::RunRoutineNow,
         ] {
             assert!(names.iter().any(|n| n == tool.name()));
         }

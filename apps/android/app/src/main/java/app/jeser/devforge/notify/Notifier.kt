@@ -20,8 +20,10 @@ object Notifier {
     const val CHANNEL_ALERTS = "alerts"
     const val CHANNEL_WAITING = "waiting"
     const val CHANNEL_PROGRESS = "progress"
+    const val CHANNEL_MESSAGES = "messages"
     const val EXTRA_PROJECT = "project_uuid"
     const val EXTRA_OPEN = "open"
+    const val EXTRA_BOT = "bot_id"
     const val OPEN_CORRECTIONS = "corrections"
     const val OPEN_WATCHES = "watches"
     const val OPEN_ASSISTANT = "assistant"
@@ -46,8 +48,11 @@ object Notifier {
     }
 
     /** Canal : « à regarder » pour ce qui attend l'utilisateur, « alertes » pour les pannes. */
-    fun channelFor(kind: String): String =
-        if (kind == "spec_waiting" || kind == "fix_ready" || kind == "correction_live" || kind == "watch_alert" || kind == "assistant_decision" || kind == "assistant_status") CHANNEL_WAITING else CHANNEL_ALERTS
+    fun channelFor(kind: String): String = when {
+        kind == "assistant_message" -> CHANNEL_MESSAGES
+        kind == "spec_waiting" || kind == "fix_ready" || kind == "correction_live" || kind == "watch_alert" || kind == "assistant_decision" || kind == "assistant_status" -> CHANNEL_WAITING
+        else -> CHANNEL_ALERTS
+    }
 
     fun createChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -66,6 +71,10 @@ object Notifier {
                     description = context.getString(R.string.channel_progress_desc)
                     setShowBadge(false)
                 },
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_MESSAGES, context.getString(R.string.channel_messages), NotificationManager.IMPORTANCE_HIGH)
+                .apply { description = context.getString(R.string.channel_messages_desc) },
         )
     }
 
@@ -93,9 +102,51 @@ object Notifier {
         )
     }
 
+    fun openAssistantBotIntent(context: Context, botId: String): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            action = "app.jeser.devforge.OPEN_ASSISTANT.$botId"
+            putExtra(EXTRA_OPEN, OPEN_ASSISTANT)
+            putExtra(EXTRA_BOT, botId)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            ("assistant-bot:$botId").hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /** Notification système d'un nouveau message d'assistant : titre = nom du bot. */
+    fun showAssistant(context: Context, messages: List<AssistantUnread>) {
+        val settings = PrefsNotifSettings(context)
+        if (messages.isEmpty() || !settings.enabled(NotifKind.Assistant.key) || !canNotify(context)) return
+        val nm = NotificationManagerCompat.from(context)
+        for (msg in messages.take(6)) {
+            val n = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
+                .setSmallIcon(R.drawable.ic_stat_devforge)
+                .setColor(0xFFA78BFA.toInt())
+                .setContentTitle(msg.botName)
+                .setContentText(msg.preview)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(msg.preview))
+                .setContentIntent(openAssistantBotIntent(context, msg.botId))
+                .setAutoCancel(true)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setGroup("devforge-assistant")
+                .build()
+            try {
+                nm.notify(("assistant-msg:${msg.botId}").hashCode(), n)
+            } catch (_: SecurityException) {
+                return
+            }
+        }
+    }
+
     fun show(context: Context, events: List<InboxEvent>) {
         val settings = PrefsNotifSettings(context)
-        val wanted = events.filter { settings.enabled(settingKey(it.kind)) }
+        val wanted = events.filter { it.kind != "assistant_message" && settings.enabled(settingKey(it.kind)) }
         if (wanted.isEmpty() || !canNotify(context)) return
         val nm = NotificationManagerCompat.from(context)
         for (e in wanted.take(6)) {

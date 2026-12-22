@@ -291,7 +291,7 @@ internal fun AssistantConversation(
                         }
                     }
                     EdgeFade(top = true, Modifier.align(Alignment.TopCenter).fillMaxWidth().height(threadTopClearanceDp().dp))
-                    EdgeFade(top = false, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(threadBottomClearanceDp().dp))
+                    EdgeFade(top = false, Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(threadBottomFadeDp().dp))
                     Row(
                         Modifier.fillMaxWidth().padding(12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -614,8 +614,8 @@ private fun EdgeFade(top: Boolean, modifier: Modifier = Modifier) {
     } else {
         Brush.verticalGradient(
             0f to Color.Transparent,
-            0.42f to palette.bg.copy(alpha = 0.72f),
-            0.72f to palette.bg,
+            0.55f to palette.bg.copy(alpha = 0.55f),
+            0.82f to palette.bg,
             1f to palette.bg,
         )
     }

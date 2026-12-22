@@ -2,6 +2,8 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api } from '../../lib/api';
 import {
+  THREAD_BOTTOM_CLEARANCE_PX,
+  THREAD_BOTTOM_FADE_PX,
   THREAD_TOP_CLEARANCE_PX,
   assistantOverlay,
   composerSends,
@@ -44,7 +46,7 @@ const CSS = `
 @keyframes df-screen { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: none; } }
 .df-screen { animation: df-screen .28s cubic-bezier(.2,.8,.2,1); }
 .df-fade-top { background: linear-gradient(to bottom, var(--ab-bg) 0%, var(--ab-bg) 58%, transparent 100%); }
-.df-fade-bottom { background: linear-gradient(to top, var(--ab-bg) 0%, var(--ab-bg) 46%, transparent 100%); }
+.df-fade-bottom { background: linear-gradient(to top, var(--ab-bg) 0%, var(--ab-bg) 28%, transparent 100%); }
 `;
 
 function fileToBase64(file: File): Promise<string> {
@@ -480,7 +482,7 @@ export function ChatView({
       <div
         ref={scroller}
         class="flex flex-1 flex-col gap-3 overflow-y-auto px-4"
-        style={{ paddingTop: THREAD_TOP_CLEARANCE_PX, paddingBottom: 160 }}
+        style={{ paddingTop: THREAD_TOP_CLEARANCE_PX, paddingBottom: THREAD_BOTTOM_CLEARANCE_PX }}
         data-testid="assistant-thread"
       >
         {shown.map((message) => (
@@ -493,7 +495,7 @@ export function ChatView({
         )}
       </div>
       <div class="df-fade-top pointer-events-none absolute inset-x-0 top-0 z-10" style={{ height: THREAD_TOP_CLEARANCE_PX }} data-testid="assistant-fade-top" />
-      <div class="df-fade-bottom pointer-events-none absolute inset-x-0 bottom-0 z-10 h-40" data-testid="assistant-fade-bottom" />
+      <div class="df-fade-bottom pointer-events-none absolute inset-x-0 bottom-0 z-10" style={{ height: THREAD_BOTTOM_FADE_PX }} data-testid="assistant-fade-bottom" />
 
       <header class="pointer-events-none absolute inset-x-0 top-3 z-20 flex items-start justify-between px-3">
         <button type="button" aria-label="Retour" class="pointer-events-auto grid h-11 w-11 place-items-center rounded-full bg-[var(--ab-field)] text-lg" onClick={onBack}>
