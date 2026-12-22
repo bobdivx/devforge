@@ -462,6 +462,14 @@ async fn list_local_mcp_tools(
     ))
 }
 
+/// Publie les outils agent + les outils MCP de l'assistant personnel.
+pub(crate) async fn advertise_local_tools(state: &AppState) {
+    let mut tools = state.registry.definitions();
+    tools.extend(crate::assistant_mcp::definitions());
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
+    state.mcp.server.set_tools(tools).await;
+}
+
 #[derive(Deserialize)]
 struct JsonRpcRequest {
     #[serde(default)]
@@ -644,7 +652,9 @@ async fn mcp_jsonrpc(
     if let Value::Array(items) = parsed {
         let mut out = Vec::new();
         for item in items {
-            if let Some(resp) = mcp_handle_one(&state, &abilities, &workspace, &base, item).await {
+            if let Some(resp) =
+                mcp_handle_one(&state, &user.uuid, &abilities, &workspace, &base, item).await
+            {
                 out.push(resp);
             }
         }
@@ -653,15 +663,16 @@ async fn mcp_jsonrpc(
         }
         return Json(Value::Array(out)).into_response();
     }
-    match mcp_handle_one(&state, &abilities, &workspace, &base, parsed).await {
+    match mcp_handle_one(&state, &user.uuid, &abilities, &workspace, &base, parsed).await {
         Some(resp) => Json(resp).into_response(),
         None => axum::http::StatusCode::ACCEPTED.into_response(),
     }
 }
 
 /// Traite un message JSON-RPC. `None` = notification (réponse HTTP 202 sans corps).
-async fn mcp_handle_one(
+pub(crate) async fn mcp_handle_one(
     state: &AppState,
+    user_uuid: &str,
     abilities: &[String],
     workspace: &str,
     public_base: &str,
@@ -707,7 +718,7 @@ async fn mcp_handle_one(
                 "protocolVersion": negotiate_protocol_version(requested),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": crate::mcp_brand::server_info(public_base),
-                "instructions": "DevForge : PaaS auto-hébergé. Outils pour lister les projets, lire/écrire des fichiers, déployer, lire les logs et vérifier la santé des applications.",
+                "instructions": "DevForge : PaaS auto-hébergé. Outils pour lister les projets, lire/écrire des fichiers, déployer, lire les logs et vérifier la santé des applications. Outils assistant_* : bots, conversations, routines et souvenirs de l'assistant personnel du compte.",
             }))
         }
         "notifications/initialized" | "notifications/cancelled" => rpc_ok(json!({})),
@@ -765,19 +776,30 @@ async fn mcp_handle_one(
                     }
                 }
             }
-            match state.registry.execute(&name, arguments).await {
+            let executed = if crate::assistant_mcp::is_tool(&name) {
+                crate::assistant_mcp::execute(state, user_uuid, workspace, &name, arguments).await
+            } else {
+                state
+                    .registry
+                    .execute(&name, arguments)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            match executed {
                 Ok(result) => {
                     crate::spec_routes::schedule_started_worker(state.clone(), &result);
+                    let failed = result.get("ok").and_then(|v| v.as_bool()) == Some(false)
+                        && crate::assistant_mcp::is_tool(&name);
                     rpc_ok(json!({
                         "content": [{
                             "type": "text",
                             "text": serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
                         }],
-                        "isError": false,
+                        "isError": failed,
                     }))
                 }
                 Err(e) => rpc_ok(json!({
-                    "content": [{ "type": "text", "text": e.to_string() }],
+                    "content": [{ "type": "text", "text": e }],
                     "isError": true,
                 })),
             }

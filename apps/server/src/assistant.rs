@@ -227,6 +227,11 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
     sqlx::query(
+        "ALTER TABLE assistant_bots ADD COLUMN IF NOT EXISTS instructions TEXT NOT NULL DEFAULT ''",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_assistant_bots_user ON assistant_bots (user_uuid, updated_at DESC)",
     )
     .execute(pool)
@@ -472,9 +477,21 @@ pub async fn unread_messages_since(
         .collect()
 }
 
-struct Identity {
-    user: String,
-    workspace: String,
+#[derive(Clone)]
+pub(crate) struct Identity {
+    pub(crate) user: String,
+    pub(crate) workspace: String,
+}
+
+pub(crate) fn identity(user: impl Into<String>, workspace: impl Into<String>) -> Identity {
+    Identity {
+        user: user.into(),
+        workspace: workspace.into(),
+    }
+}
+
+pub(crate) fn api_error_message(err: ApiError) -> String {
+    err.message
 }
 
 async fn auth(state: &AppState, headers: &HeaderMap) -> Result<Identity, ApiError> {
@@ -498,10 +515,10 @@ fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::message(msg)
 }
 
-struct ThreadRow {
-    id: String,
-    title: String,
-    bot_id: String,
+pub(crate) struct ThreadRow {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) bot_id: String,
 }
 
 fn thread_of(row: (String, String, String)) -> ThreadRow {
@@ -523,7 +540,7 @@ async fn latest_thread(state: &AppState, idn: &Identity) -> Result<Option<Thread
     Ok(row.map(thread_of))
 }
 
-async fn latest_thread_for_bot(
+pub(crate) async fn latest_thread_for_bot(
     state: &AppState,
     idn: &Identity,
     bot_id: &str,
@@ -540,7 +557,7 @@ async fn latest_thread_for_bot(
     Ok(row.map(thread_of))
 }
 
-async fn insert_thread(state: &AppState, idn: &Identity, bot_id: &str) -> Result<ThreadRow, ApiError> {
+pub(crate) async fn insert_thread(state: &AppState, idn: &Identity, bot_id: &str) -> Result<ThreadRow, ApiError> {
     let id = Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ($1, $2, $3, 'Assistant', $4)",
@@ -628,17 +645,17 @@ async fn save_message_rich(
     Ok(id)
 }
 
-struct MsgRow {
-    id: String,
-    role: String,
-    content: String,
-    tool_calls_json: String,
-    attachments_json: String,
-    cards_json: String,
-    created_at: String,
+pub(crate) struct MsgRow {
+    pub(crate) id: String,
+    pub(crate) role: String,
+    pub(crate) content: String,
+    pub(crate) tool_calls_json: String,
+    pub(crate) attachments_json: String,
+    pub(crate) cards_json: String,
+    pub(crate) created_at: String,
 }
 
-async fn load_messages(state: &AppState, thread_id: &str, limit: i64) -> Result<Vec<MsgRow>, ApiError> {
+pub(crate) async fn load_messages(state: &AppState, thread_id: &str, limit: i64) -> Result<Vec<MsgRow>, ApiError> {
     let rows: Vec<(String, String, String, String, String, String, String)> = sqlx::query_as(
         r#"SELECT id, role, content, tool_calls_json,
                   COALESCE(attachments_json, '[]'), COALESCE(cards_json, '[]'), created_at::text
@@ -686,7 +703,7 @@ fn public_tools(raw: &str) -> Value {
     )
 }
 
-fn message_json(m: &MsgRow) -> Value {
+pub(crate) fn message_json(m: &MsgRow) -> Value {
     let attachments: Value = serde_json::from_str(&m.attachments_json).unwrap_or_else(|_| json!([]));
     let cards: Value = serde_json::from_str(&m.cards_json).unwrap_or_else(|_| json!([]));
     json!({
@@ -700,8 +717,14 @@ fn message_json(m: &MsgRow) -> Value {
     })
 }
 
-fn history_from(rows: &[MsgRow]) -> Vec<ChatMessage> {
+fn history_from_with(rows: &[MsgRow], instructions: &str) -> Vec<ChatMessage> {
     let mut messages = vec![ChatMessage::system(system_prompt())];
+    let extra = instructions.trim();
+    if !extra.is_empty() {
+        messages.push(ChatMessage::system(format!(
+            "Consignes de ce bot :\n{extra}"
+        )));
+    }
     for row in rows {
         match row.role.as_str() {
             "assistant" => {
@@ -724,7 +747,7 @@ fn history_from(rows: &[MsgRow]) -> Vec<ChatMessage> {
     messages
 }
 
-async fn load_policies(state: &AppState, user: &str) -> Vec<ToolPolicy> {
+pub(crate) async fn load_policies(state: &AppState, user: &str) -> Vec<ToolPolicy> {
     let rows: Vec<(String, bool)> = sqlx::query_as(
         "SELECT policy_key, requires_approval FROM assistant_tool_policies WHERE user_uuid = $1",
     )
@@ -899,13 +922,13 @@ async fn call_mcp(state: &AppState, workspace: &str, args: &Value) -> Result<Val
     }
 }
 
-struct RunEnd {
-    status: String,
-    summary: String,
-    error: Option<String>,
+pub(crate) struct RunEnd {
+    pub(crate) status: String,
+    pub(crate) summary: String,
+    pub(crate) error: Option<String>,
 }
 
-async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<RoutineMeta, String> {
+pub(crate) async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<RoutineMeta, String> {
     let row: Option<(String, String, String, String, String, bool, Option<String>, String, String)> = sqlx::query_as(
         r#"SELECT id, thread_id, name, prompt, cron_expression, enabled, last_status, timezone, COALESCE(bot_id, '')
            FROM assistant_routines WHERE id = $1 AND user_uuid = $2"#,
@@ -930,7 +953,7 @@ async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<Routine
     })
 }
 
-struct RoutineMeta {
+pub(crate) struct RoutineMeta {
     id: String,
     thread_id: String,
     name: String,
@@ -975,7 +998,7 @@ async fn has_pending(state: &AppState, thread_id: &str) -> bool {
     row.map(|(v,)| v).unwrap_or(false)
 }
 
-async fn execute_routine(
+pub(crate) async fn execute_routine(
     state: &AppState,
     user: &str,
     routine_id: &str,
@@ -1021,10 +1044,11 @@ async fn execute_routine(
         depth,
         policies,
     };
-    let mut messages = vec![
-        ChatMessage::system(system_prompt()),
-        ChatMessage::user(user_text),
-    ];
+    let mut messages = vec![ChatMessage::system(system_prompt())];
+    if let Some(extra) = bot_instructions(state, &bot_id).await {
+        messages.push(ChatMessage::system(format!("Consignes de ce bot :\n{extra}")));
+    }
+    messages.push(ChatMessage::user(user_text));
     attach_memory(state, user, &bot_id, &prompt, &mut messages).await;
     let (llm, _mode) = state.llm_for_user(user).await;
     let outcome = Engine { max_rounds: 4 }
@@ -1127,6 +1151,22 @@ async fn attach_memory(
     inject_memory(messages, profile.as_deref(), recall.as_deref());
 }
 
+pub(crate) async fn bot_instructions(state: &AppState, bot_id: &str) -> Option<String> {
+    if bot_id.trim().is_empty() {
+        return None;
+    }
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT COALESCE(instructions, '') FROM assistant_bots WHERE id = $1")
+            .bind(bot_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+    row.map(|(text,)| text)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
 async fn bot_of_thread(state: &AppState, thread_id: &str) -> String {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT COALESCE(bot_id, '') FROM assistant_threads WHERE id = $1",
@@ -1153,7 +1193,7 @@ fn traces_json(traces: &[ToolTrace]) -> Value {
     )
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= n {
         t.to_string()
@@ -1301,7 +1341,7 @@ async fn insert_notice(state: &AppState, user: &str, kind: &str, title: &str, bo
     Ok(())
 }
 
-async fn schedule_next(state: &AppState, id: &str, cron: &str, tz: &str) -> Result<(), String> {
+pub(crate) async fn schedule_next(state: &AppState, id: &str, cron: &str, tz: &str) -> Result<(), String> {
     schedule_next_pool(&state.pool, id, cron, tz).await
 }
 
@@ -1476,24 +1516,26 @@ async fn routine_list_json(state: &AppState, user: &str) -> Result<Value, String
     Ok(json!({"ok": true, "routines": rows.iter().map(routine_public).collect::<Vec<_>>()}))
 }
 
-struct RoutinePublic {
-    id: String,
-    name: String,
-    prompt: String,
-    cron: String,
-    timezone: String,
-    enabled: bool,
-    last_status: Option<String>,
-    last_summary: Option<String>,
-    last_run_at: Option<String>,
-    next_run_at: Option<String>,
-    last_error: Option<String>,
-    webhook: bool,
+pub(crate) struct RoutinePublic {
+    pub(crate) id: String,
+    pub(crate) bot_id: String,
+    pub(crate) name: String,
+    pub(crate) prompt: String,
+    pub(crate) cron: String,
+    pub(crate) timezone: String,
+    pub(crate) enabled: bool,
+    pub(crate) last_status: Option<String>,
+    pub(crate) last_summary: Option<String>,
+    pub(crate) last_run_at: Option<String>,
+    pub(crate) next_run_at: Option<String>,
+    pub(crate) last_error: Option<String>,
+    pub(crate) webhook: bool,
 }
 
-fn routine_public(r: &RoutinePublic) -> Value {
+pub(crate) fn routine_public(r: &RoutinePublic) -> Value {
     json!({
         "id": r.id,
+        "bot_id": r.bot_id,
         "name": r.name,
         "prompt": r.prompt,
         "cron": r.cron,
@@ -1508,12 +1550,13 @@ fn routine_public(r: &RoutinePublic) -> Value {
     })
 }
 
-async fn load_routine_rows(
+pub(crate) async fn load_routine_rows(
     state: &AppState,
     user: &str,
     bot_id: &str,
 ) -> Result<Vec<RoutinePublic>, String> {
     let rows: Vec<(
+        String,
         String,
         String,
         String,
@@ -1527,7 +1570,7 @@ async fn load_routine_rows(
         String,
         Option<String>,
     )> = sqlx::query_as(
-        r#"SELECT id, name, prompt, cron_expression, timezone, enabled, last_status, last_summary,
+        r#"SELECT id, COALESCE(bot_id, ''), name, prompt, cron_expression, timezone, enabled, last_status, last_summary,
                   last_run_at::text, next_run_at::text, webhook_hash, last_error
            FROM assistant_routines
            WHERE user_uuid = $1 AND ($2 = '' OR bot_id = $2)
@@ -1542,17 +1585,18 @@ async fn load_routine_rows(
         .into_iter()
         .map(|r| RoutinePublic {
             id: r.0,
-            name: r.1,
-            prompt: r.2,
-            cron: r.3,
-            timezone: r.4,
-            enabled: r.5,
-            last_status: r.6,
-            last_summary: r.7,
-            last_run_at: r.8,
-            next_run_at: r.9,
-            last_error: r.11,
-            webhook: !r.10.is_empty(),
+            bot_id: r.1,
+            name: r.2,
+            prompt: r.3,
+            cron: r.4,
+            timezone: r.5,
+            enabled: r.6,
+            last_status: r.7,
+            last_summary: r.8,
+            last_run_at: r.9,
+            next_run_at: r.10,
+            last_error: r.12,
+            webhook: !r.11.is_empty(),
         })
         .collect())
 }
@@ -1563,7 +1607,7 @@ async fn routine_runs_json(state: &AppState, user: &str, args: &Value) -> Result
     Ok(json!({"ok": true, "runs": runs_of(state, &id).await?}))
 }
 
-async fn runs_of(state: &AppState, id: &str) -> Result<Value, String> {
+pub(crate) async fn runs_of(state: &AppState, id: &str) -> Result<Value, String> {
     let rows: Vec<(String, String, String, bool, String, String)> = sqlx::query_as(
         r#"SELECT id, status, summary, notified, trigger_kind, started_at::text
            FROM assistant_routine_runs WHERE routine_id = $1 ORDER BY started_at DESC LIMIT 20"#,
@@ -1614,7 +1658,7 @@ async fn routine_upsert_tool(host: &LiveHost, args: &Value) -> Result<Value, Str
     Ok(body)
 }
 
-async fn insert_routine(
+pub(crate) async fn insert_routine(
     state: &AppState,
     user: &str,
     workspace: &str,
@@ -1648,7 +1692,7 @@ async fn insert_routine(
     Ok((id, token))
 }
 
-async fn update_routine_row(
+pub(crate) async fn update_routine_row(
     state: &AppState,
     user: &str,
     id: &str,
@@ -1702,7 +1746,7 @@ async fn routine_delete_tool(host: &LiveHost, args: &Value) -> Result<Value, Str
     Ok(json!({"ok": true}))
 }
 
-async fn delete_routine_row(state: &AppState, user: &str, id: &str) -> Result<(), String> {
+pub(crate) async fn delete_routine_row(state: &AppState, user: &str, id: &str) -> Result<(), String> {
     let _ = routine_owned(state, user, id).await?;
     sqlx::query("DELETE FROM assistant_routine_runs WHERE routine_id = $1")
         .bind(id)
@@ -1770,12 +1814,18 @@ fn settle_intro(name: &str, raw: &str) -> (String, Value) {
     }
 }
 
-async fn compose_intro_reply(llm: &dyn devforge_llm::LlmProvider, name: &str) -> (String, Value) {
-    let messages = vec![
-        ChatMessage::system(system_prompt()),
-        ChatMessage::system(intro_instructions(name)),
-        ChatMessage::user("Présente-toi."),
-    ];
+async fn compose_intro_reply(
+    llm: &dyn devforge_llm::LlmProvider,
+    name: &str,
+    instructions: &str,
+) -> (String, Value) {
+    let mut messages = vec![ChatMessage::system(system_prompt())];
+    let extra = instructions.trim();
+    if !extra.is_empty() {
+        messages.push(ChatMessage::system(format!("Consignes de ce bot :\n{extra}")));
+    }
+    messages.push(ChatMessage::system(intro_instructions(name)));
+    messages.push(ChatMessage::user("Présente-toi."));
     match llm
         .chat(ChatRequest {
             messages,
@@ -1806,7 +1856,8 @@ async fn generate_intro(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Assistant".into());
     let (llm, _mode) = state.llm_for_user(user).await;
-    let (visible, cards) = compose_intro_reply(llm.as_ref(), &name).await;
+    let instructions = bot_instructions(state, bot_id).await.unwrap_or_default();
+    let (visible, cards) = compose_intro_reply(llm.as_ref(), &name, &instructions).await;
     save_message_rich(state, thread_id, "assistant", &visible, &json!([]), &json!([]), &cards)
         .await
         .map_err(|e| e.message)?;
@@ -1846,7 +1897,8 @@ async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String
         &rows[pos].content,
         &crate::assistant_live::attachment_names(&rows[pos].attachments_json),
     );
-    let mut messages = history_from(&rows[..pos]);
+    let instructions = bot_instructions(state, &bot_id).await.unwrap_or_default();
+    let mut messages = history_from_with(&rows[..pos], &instructions);
     messages.push(ChatMessage::user(spoken.clone()));
     attach_memory(state, &user, &bot_id, &spoken, &mut messages).await;
     let policies = load_policies(state, &user).await;
@@ -1919,7 +1971,7 @@ async fn payload(state: &AppState, idn: &Identity, thread_id: &str) -> Result<Va
     }))
 }
 
-fn policies_json(policies: &[ToolPolicy]) -> Value {
+pub(crate) fn policies_json(policies: &[ToolPolicy]) -> Value {
     let tools = [
         "memory_search",
         "memory_write",
@@ -2015,6 +2067,8 @@ struct BotCreateBody {
     shape: String,
     #[serde(default)]
     color: String,
+    #[serde(default)]
+    instructions: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -2027,6 +2081,8 @@ struct BotPatchBody {
     color: String,
     #[serde(default)]
     pinned: Option<bool>,
+    #[serde(default)]
+    instructions: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2128,13 +2184,13 @@ async fn decide(
     Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
 }
 
-async fn enqueue_chat(
+pub(crate) async fn enqueue_chat(
     state: &AppState,
     idn: &Identity,
     thread: &ThreadRow,
     content: &str,
     attachment_ids: &[String],
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     let content = content.trim();
     if content.chars().count() > 8000 {
         return Err(bad("Écris un message (8 000 caractères au plus)."));
@@ -2173,7 +2229,7 @@ async fn enqueue_chat(
     }
     touch_thread(state, &thread.id, title.as_deref()).await;
     insert_turn(state, &idn.user, thread, &message_id, "", "chat", "{}").await?;
-    Ok(())
+    Ok(message_id)
 }
 
 async fn load_owned_files(
@@ -2242,7 +2298,7 @@ fn thread_lock(id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-fn kick(state: AppState) {
+pub(crate) fn kick(state: AppState) {
     tokio::spawn(async move {
         if let Err(e) = pump(&state).await {
             tracing::warn!(error = %e, "tours de l'assistant");
@@ -2593,7 +2649,16 @@ async fn delete_bot(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let idn = auth(&state, &headers).await?;
-    require_bot(&state, &idn.user, &id).await?;
+    delete_bot_owned(&state, &idn, &id).await?;
+    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
+}
+
+pub(crate) async fn delete_bot_owned(
+    state: &AppState,
+    idn: &Identity,
+    id: &str,
+) -> Result<(), ApiError> {
+    require_bot(state, &idn.user, id).await?;
     let is_default: (bool,) = sqlx::query_as(
         "SELECT is_default FROM assistant_bots WHERE id = $1 AND user_uuid = $2",
     )
@@ -2704,9 +2769,9 @@ async fn delete_bot(
         .await
         .map_err(ApiError::from)?;
     if left.0 == 0 {
-        ensure_user_bot(&state, &idn).await?;
+        ensure_user_bot(state, idn).await?;
     }
-    Ok(Json(json!({"data": lobby(&state, &idn).await?})))
+    Ok(())
 }
 
 async fn list_routines(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -2942,9 +3007,21 @@ const BOT_COLORS: &[&str] = &[
     "snow", "cocoa", "red", "orange", "amber", "yellow", "green", "teal", "blue", "violet",
     "pink", "slate",
 ];
-const MAX_BOTS: i64 = 24;
+pub(crate) const MAX_BOTS: i64 = 24;
+const MAX_INSTRUCTIONS: usize = 4000;
 
-fn bot_shape(raw: &str) -> Result<&'static str, String> {
+pub(crate) fn clean_bot_instructions(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.chars().count() > MAX_INSTRUCTIONS {
+        return Err("Consignes trop longues (4 000 caractères au plus).".into());
+    }
+    if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err("Consignes invalides.".into());
+    }
+    Ok(text.to_string())
+}
+
+pub(crate) fn bot_shape(raw: &str) -> Result<&'static str, String> {
     let s = raw.trim();
     BOT_SHAPES
         .iter()
@@ -2953,7 +3030,7 @@ fn bot_shape(raw: &str) -> Result<&'static str, String> {
         .ok_or_else(|| "Forme inconnue.".into())
 }
 
-fn bot_color(raw: &str) -> Result<&'static str, String> {
+pub(crate) fn bot_color(raw: &str) -> Result<&'static str, String> {
     let s = raw.trim();
     BOT_COLORS
         .iter()
@@ -2962,7 +3039,7 @@ fn bot_color(raw: &str) -> Result<&'static str, String> {
         .ok_or_else(|| "Couleur inconnue.".into())
 }
 
-fn clean_bot_name(raw: &str) -> Result<String, String> {
+pub(crate) fn clean_bot_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
     let n = name.chars().count();
     if !(1..=32).contains(&n) || name.chars().any(|c| c.is_control()) {
@@ -3103,7 +3180,7 @@ async fn mark_bot_read(state: &AppState, bot_id: &str) {
         .await;
 }
 
-async fn default_bot_id(state: &AppState, user: &str) -> Result<String, ApiError> {
+pub(crate) async fn default_bot_id(state: &AppState, user: &str) -> Result<String, ApiError> {
     let row: Option<(String,)> = sqlx::query_as(
         r#"SELECT id FROM assistant_bots
            WHERE user_uuid = $1
@@ -3118,7 +3195,7 @@ async fn default_bot_id(state: &AppState, user: &str) -> Result<String, ApiError
         .ok_or_else(|| bad("Aucun bot."))
 }
 
-async fn require_bot(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
+pub(crate) async fn require_bot(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
     let row: Option<(bool,)> = sqlx::query_as(
         "SELECT EXISTS(SELECT 1 FROM assistant_bots WHERE id = $1 AND user_uuid = $2)",
     )
@@ -3142,11 +3219,24 @@ async fn insert_bot(
     pinned: bool,
     is_default: bool,
 ) -> Result<String, ApiError> {
+    insert_bot_with(state, idn, name, shape, color, pinned, is_default, "").await
+}
+
+pub(crate) async fn insert_bot_with(
+    state: &AppState,
+    idn: &Identity,
+    name: &str,
+    shape: &str,
+    color: &str,
+    pinned: bool,
+    is_default: bool,
+    instructions: &str,
+) -> Result<String, ApiError> {
     let id = Uuid::new_v4().to_string();
     sqlx::query(
         r#"INSERT INTO assistant_bots
-           (id, user_uuid, workspace_uuid, name, shape, color, pinned, is_default, last_read_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())"#,
+           (id, user_uuid, workspace_uuid, name, shape, color, pinned, is_default, last_read_at, instructions)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9)"#,
     )
     .bind(&id)
     .bind(&idn.user)
@@ -3156,13 +3246,14 @@ async fn insert_bot(
     .bind(color)
     .bind(pinned)
     .bind(is_default)
+    .bind(instructions)
     .execute(&state.pool)
     .await
     .map_err(ApiError::from)?;
     Ok(id)
 }
 
-async fn ensure_user_bot(state: &AppState, idn: &Identity) -> Result<String, ApiError> {
+pub(crate) async fn ensure_user_bot(state: &AppState, idn: &Identity) -> Result<String, ApiError> {
     let existing: Option<(String,)> = sqlx::query_as(
         r#"SELECT id FROM assistant_bots WHERE user_uuid = $1 AND is_default = TRUE LIMIT 1"#,
     )
@@ -3209,7 +3300,7 @@ async fn ensure_user_bot(state: &AppState, idn: &Identity) -> Result<String, Api
     Ok(id)
 }
 
-async fn pin_only(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
+pub(crate) async fn pin_only(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
     sqlx::query("UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE user_uuid = $1")
         .bind(user)
         .execute(&state.pool)
@@ -3251,8 +3342,9 @@ async fn create_bot(
     if count.0 >= MAX_BOTS {
         return Err(bad("Trop de bots."));
     }
+    let instructions = clean_bot_instructions(&body.instructions).map_err(bad)?;
     let first = count.0 == 0;
-    let id = insert_bot(&state, &idn, &name, shape, color, first, first).await?;
+    let id = insert_bot_with(&state, &idn, &name, shape, color, first, first, &instructions).await?;
     let thread = insert_thread(&state, &idn, &id).await?;
     if queue_intro_turn(&state.pool, &idn.user, &thread.id, &id, &name)
         .await
@@ -3266,7 +3358,7 @@ async fn create_bot(
 }
 
 /// Premier tour seulement si le fil n'a aucun message (pas le bot rétro-migré).
-async fn queue_intro_turn(
+pub(crate) async fn queue_intro_turn(
     pool: &sqlx::PgPool,
     user: &str,
     thread_id: &str,
@@ -3370,6 +3462,18 @@ async fn update_bot(
             .execute(&state.pool)
             .await
             .map_err(ApiError::from)?;
+    }
+    if let Some(raw) = body.instructions.as_deref() {
+        let instructions = clean_bot_instructions(raw).map_err(bad)?;
+        sqlx::query(
+            "UPDATE assistant_bots SET instructions = $3, updated_at = now() WHERE id = $1 AND user_uuid = $2",
+        )
+        .bind(&id)
+        .bind(&idn.user)
+        .bind(instructions)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
     }
     Ok(Json(json!({"data": lobby(&state, &idn).await?})))
 }
@@ -3563,13 +3667,13 @@ mod due_tests {
                 Err(devforge_shared::DevForgeError::Message("timeout".into()))
             }
         }
-        let (text, cards) = super::compose_intro_reply(&Down, "TAD tesla").await;
+        let (text, cards) = super::compose_intro_reply(&Down, "TAD tesla", "").await;
         assert_eq!(text, super::intro_fallback("TAD tesla"));
         assert!(cards.as_array().unwrap().is_empty());
         let scripted = devforge_llm::ScriptedLlmProvider::new(vec![devforge_llm::ScriptedLlmProvider::text(
             "Je suis TAD tesla. Je peux suivre le prix.",
         )]);
-        let (text, _) = super::compose_intro_reply(&scripted, "TAD tesla").await;
+        let (text, _) = super::compose_intro_reply(&scripted, "TAD tesla", "").await;
         assert!(text.contains("prix"));
         let seen = scripted.requests();
         let blob = seen[0]

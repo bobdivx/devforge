@@ -9,6 +9,9 @@ mod agent_runs;
 mod android_routes;
 mod assistant;
 mod assistant_live;
+mod assistant_mcp;
+#[cfg(test)]
+mod assistant_mcp_tests;
 mod assistant_web;
 mod auth_routes;
 mod auto_deploy;
@@ -420,11 +423,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     cursor_worker_routes::spawn_autostart(state.clone());
 
     // Advertise agent tools on the local MCP server surface.
-    state
-        .mcp
-        .server
-        .set_tools(state.registry.definitions())
-        .await;
+    mcp_routes::advertise_local_tools(&state).await;
 
     let mut app = Router::new()
         .merge(auth_routes::router())
