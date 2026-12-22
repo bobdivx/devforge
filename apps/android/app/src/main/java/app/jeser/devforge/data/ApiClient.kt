@@ -519,8 +519,21 @@ class ApiClient(
     suspend fun assistantTemplate(botId: String): AssistantTemplate =
         get("/assistant/bots/${enc(botId)}/template", DataEnvelope.serializer(AssistantTemplate.serializer())).data
 
-    suspend fun assistantDeleteBot(botId: String): AssistantLobby =
-        send("DELETE", "/assistant/bots/${enc(botId)}", buildJsonObject { }, DataEnvelope.serializer(AssistantLobby.serializer())).data
+    /**
+     * Suppression d'un bot. Le serveur peut répondre 200 + lobby, 204 sans corps,
+     * ou 404 si le bot est déjà parti : dans ces cas le client considère la suppression faite.
+     */
+    suspend fun assistantDeleteBot(botId: String): AssistantLobby? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(url("/assistant/bots/${enc(botId)}")).delete().build()
+        http.newCall(req).execute().use { res ->
+            val text = res.body?.string().orEmpty()
+            if (res.code == 404) return@withContext null
+            if (!res.isSuccessful) {
+                throw ApiException(res.code, apiErrorMessage(text) ?: humanHttpError(res.code))
+            }
+            parseAssistantDeleteBody(text)
+        }
+    }
 
     suspend fun assistantRenameBot(botId: String, name: String): AssistantLobby =
         send(
@@ -678,6 +691,26 @@ class ApiClient(
             val md = (root["spec_md"] as? JsonPrimitive)?.contentOrNull.orEmpty()
             return feature to md
         }
+    }
+}
+
+/** Corps d'un DELETE bot : lobby JSON, ou null si 204 / corps vide / JSON illisible. */
+fun parseAssistantDeleteBody(text: String): AssistantLobby? {
+    if (text.isBlank()) return null
+    return runCatching {
+        DevForgeJson.decodeFromString(DataEnvelope.serializer(AssistantLobby.serializer()), text).data
+    }.getOrNull()
+}
+
+/** Retire un bot de l'accueil local quand le serveur n'a pas renvoyé la liste. */
+fun lobbyWithoutBot(lobby: AssistantLobby?, botId: String): AssistantLobby? {
+    if (lobby == null) return null
+    val rest = lobby.bots.filter { it.id != botId }
+    val featured = lobby.featured?.takeUnless { it.id == botId }
+    return if (featured == null && lobby.featured?.id == botId) {
+        lobby.copy(featured = rest.firstOrNull(), bots = rest.drop(1), opened = null)
+    } else {
+        lobby.copy(featured = featured, bots = rest, opened = null)
     }
 }
 

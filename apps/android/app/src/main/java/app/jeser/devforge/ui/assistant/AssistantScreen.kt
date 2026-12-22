@@ -39,6 +39,7 @@ import android.util.Base64
 import app.jeser.devforge.data.AssistantFile
 import app.jeser.devforge.data.AssistantHome
 import app.jeser.devforge.data.AssistantLobby
+import app.jeser.devforge.data.lobbyWithoutBot
 import app.jeser.devforge.data.AssistantMessage
 import app.jeser.devforge.data.AssistantPolicy
 import app.jeser.devforge.data.AssistantRoutine
@@ -76,10 +77,12 @@ data class AssistantUiState(
     val notice: String? = null,
     val pending: List<AssistantFile> = emptyList(),
     val library: List<AssistantFile> = emptyList(),
+    val renameStamp: Int = 0,
 )
 
 class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     private val sends = AtomicInteger(0)
+    private val chatEpoch = AtomicInteger(0)
     private var watch: Job? = null
     private val cache = graph.appContext.getSharedPreferences("assistant_lobby", Context.MODE_PRIVATE)
     private val prefsStore = AssistantPrefsStore(graph.appContext)
@@ -113,6 +116,7 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     }
 
     fun openBot(id: String) {
+        val epoch = chatEpoch.incrementAndGet()
         val cached = cache.getString("chat-$id", null)?.let {
             runCatching { DevForgeJson.decodeFromString(AssistantHome.serializer(), it) }.getOrNull()
         }
@@ -129,11 +133,13 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         viewModelScope.launch {
             runCatching { graph.api.assistantOpenBot(id) }
                 .onSuccess { home ->
+                    if (epoch != chatEpoch.get()) return@onSuccess
                     rememberHome(home)
                     _state.update { it.copy(home = home, error = null) }
                     if (home.activity.running) watch(home.thread.id)
                 }
                 .onFailure { e ->
+                    if (epoch != chatEpoch.get()) return@onFailure
                     if (_state.value.home?.bot?.id != id) {
                         _state.update { it.copy(pane = AssistantPane.Lobby, notice = assistantErrorMessage(e)) }
                     }
@@ -144,7 +150,12 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
 
     fun openCreate() { _state.update { it.copy(pane = AssistantPane.Create) } }
     fun openSettings() { _state.update { it.copy(pane = AssistantPane.Settings, prefs = prefsStore.load()) } }
-    fun back() { _state.update { it.copy(pane = AssistantPane.Lobby) } }
+    fun back() {
+        chatEpoch.incrementAndGet()
+        watch?.cancel()
+        watch = null
+        _state.update { it.copy(pane = AssistantPane.Lobby, busy = false) }
+    }
 
     fun createBot(name: String, shape: String, color: String) {
         viewModelScope.launch {
@@ -277,30 +288,66 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
     fun renameBot(name: String) {
         val bot = _state.value.home?.bot ?: return
         val next = name.trim()
-        if (next.isEmpty()) return
+        if (next.isEmpty() || _state.value.busy) return
         viewModelScope.launch {
+            _state.update { it.copy(busy = true, notice = null) }
             runCatching { graph.api.assistantRenameBot(bot.id, next) }
                 .onSuccess { lobby ->
                     cache.edit().putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
                     val renamed = _state.value.home?.copy(bot = _state.value.home?.bot?.copy(name = next))
                     if (renamed != null) rememberHome(renamed)
                     _state.update { cur ->
-                        cur.copy(lobby = lobby, home = cur.home?.copy(bot = cur.home.bot?.copy(name = next)))
+                        cur.copy(
+                            busy = false,
+                            lobby = lobby,
+                            home = cur.home?.copy(bot = cur.home.bot?.copy(name = next)),
+                            renameStamp = cur.renameStamp + 1,
+                        )
                     }
                 }
-                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Nom refusé.")) } }
+                .onFailure { e -> _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Nom refusé.")) } }
         }
     }
 
     fun deleteBot() {
         val bot = _state.value.home?.bot?.id ?: return
+        if (_state.value.busy) return
+        chatEpoch.incrementAndGet()
+        watch?.cancel()
+        watch = null
         viewModelScope.launch {
-            runCatching { graph.api.assistantDeleteBot(bot) }
-                .onSuccess { lobby ->
-                    cache.edit().remove("chat-$bot").putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), lobby)).apply()
-                    _state.update { it.copy(lobby = lobby, pane = AssistantPane.Lobby, home = null, pending = emptyList(), library = emptyList()) }
+            _state.update { it.copy(busy = true, notice = null) }
+            val result = runCatching {
+                graph.api.assistantDeleteBot(bot)
+                    ?: runCatching { graph.api.assistantHome() }.getOrNull()
+                    ?: lobbyWithoutBot(_state.value.lobby, bot)
+            }
+            result.onSuccess { lobby ->
+                val nextLobby = lobby ?: lobbyWithoutBot(_state.value.lobby, bot)
+                val editor = cache.edit().remove("chat-$bot")
+                if (nextLobby != null) {
+                    editor.putString("json", DevForgeJson.encodeToString(AssistantLobby.serializer(), nextLobby))
+                } else {
+                    editor.remove("json")
                 }
-                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Suppression impossible.")) } }
+                editor.apply()
+                _state.update {
+                    it.copy(
+                        busy = false,
+                        lobby = nextLobby ?: it.lobby,
+                        pane = AssistantPane.Lobby,
+                        home = null,
+                        pending = emptyList(),
+                        library = emptyList(),
+                        notice = null,
+                    )
+                }
+                if (nextLobby == null) load()
+            }.onFailure { e ->
+                _state.update { it.copy(busy = false, notice = assistantErrorMessage(e, "Suppression impossible.")) }
+                val home = _state.value.home
+                if (home?.activity?.running == true) watch(home.thread.id)
+            }
         }
     }
 

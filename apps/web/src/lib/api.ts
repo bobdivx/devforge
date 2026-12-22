@@ -240,9 +240,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* keep */
     }
-    throw new Error(msg);
+    const err = new Error(msg) as Error & { status: number };
+    err.status = res.status;
+    throw err;
   }
-  return res.json() as Promise<T>;
+  if (res.status === 204) return undefined as T;
+  const text = await res.text();
+  if (!text.trim()) return undefined as T;
+  return JSON.parse(text) as T;
+}
+
+export function apiErrorStatus(err: unknown): number | undefined {
+  if (err && typeof err === 'object' && 'status' in err) {
+    const status = (err as { status?: unknown }).status;
+    return typeof status === 'number' ? status : undefined;
+  }
+  return undefined;
 }
 export type CursorWorkerNode = {
   id: string;
@@ -2112,8 +2125,20 @@ export const api = {
     request<{ data: AssistantFile[] }>(`/assistant/bots/${encodeURIComponent(botId)}/library`),
   assistantTemplate: (botId: string) =>
     request<{ data: AssistantTemplate }>(`/assistant/bots/${encodeURIComponent(botId)}/template`),
-  assistantDeleteBot: (botId: string) =>
-    request<{ data: AssistantLobby }>(`/assistant/bots/${encodeURIComponent(botId)}`, { method: 'DELETE' }),
+  assistantDeleteBot: async (botId: string): Promise<{ data?: AssistantLobby }> => {
+    try {
+      const body = await request<{ data: AssistantLobby } | undefined>(
+        `/assistant/bots/${encodeURIComponent(botId)}`,
+        { method: 'DELETE' },
+      );
+      return { data: body?.data };
+    } catch (err) {
+      if (apiErrorStatus(err) === 404 || (err as Error).message === 'Bot introuvable.') {
+        return { data: undefined };
+      }
+      throw err;
+    }
+  },
   assistantRenameBot: (botId: string, name: string) =>
     request<{ data: AssistantLobby }>(`/assistant/bots/${encodeURIComponent(botId)}`, {
       method: 'PATCH',
