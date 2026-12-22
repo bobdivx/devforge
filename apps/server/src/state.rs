@@ -803,6 +803,104 @@ impl AppState {
         Ok(state)
     }
 
+    /// État minimal pour les tests MCP / assistant (exécuteur stub, pas de Docker).
+    #[cfg(test)]
+    pub async fn for_tests(pool: PgPool) -> Self {
+        crate::db::migrate(&pool).await.expect("migrate");
+        crate::secret_box::init();
+        let executor: Arc<dyn devforge_deploy::RemoteExecutor> =
+            Arc::new(devforge_deploy::StubRemoteExecutor::new());
+        let deploy = Arc::new(DeployFacade::new(executor.clone()));
+        let github = Arc::new(GitHubFacade::new(
+            Arc::new(devforge_github::StubGitHubClient),
+            "off",
+        ));
+        let mcp = Arc::new(McpFacade::stub());
+        let env = Arc::new(EnvFacade::new(Arc::new(SqliteEnvStore {
+            pool: pool.clone(),
+        })));
+        let ports = Arc::new(PortsFacade::new(Arc::new(
+            crate::infra_sqlite::SqlitePortStore { pool: pool.clone() },
+        )));
+        let domains = Arc::new(DomainFacade::new(Arc::new(
+            crate::infra_sqlite::SqliteDomainStore { pool: pool.clone() },
+        )));
+        let proxy = Arc::new(ProxyFacade::new(Arc::new(
+            crate::infra_sqlite::SqliteProxyStore { pool: pool.clone() },
+        )));
+        let wireguard = Arc::new(WireguardFacade::new(Arc::new(
+            crate::infra_sqlite::SqliteWireguardStore { pool: pool.clone() },
+        )));
+        let storage = Arc::new(StorageFacade::memory());
+        let backup = Arc::new(BackupFacade::new(
+            Arc::new(MemoryBackupStore::new()),
+            storage.clone(),
+        ));
+        let deploy_queue = Arc::new(crate::deploy_queue::DeployQueue::new());
+        let project_store = Arc::new(SqliteProjectStore {
+            pool: pool.clone(),
+            deploy: deploy.clone(),
+            deploy_queue: deploy_queue.clone(),
+            app: std::sync::OnceLock::new(),
+        });
+        let store: Arc<dyn ProjectStore> = project_store.clone();
+        let registry = Arc::new(build_core_registry(
+            deploy.clone(),
+            github.clone(),
+            store,
+            mcp.clone(),
+            env.clone(),
+            Arc::new(pool.clone()),
+        ));
+        let agent = Arc::new(AgentRunner::new(registry.clone()));
+        let updater = Arc::new(UpdateFacade::from_env(github.clone(), deploy.executor()));
+        let runners = Arc::new(RunnerFacade::new(
+            Arc::new(crate::runner_store::SqliteRunnerStore { pool: pool.clone() }),
+            executor.clone(),
+            github.clone(),
+        ));
+        let cluster_store: Arc<dyn ClusterStore> =
+            Arc::new(crate::cluster_store::SqliteClusterStore { pool: pool.clone() });
+        let cluster = Arc::new(ClusterFacade::new(cluster_store));
+        let cron_scheduler = Arc::new(devforge_cron::CronScheduler::new(
+            pool.clone(),
+            executor,
+        ));
+        let state = Self {
+            pool,
+            db_path: PathBuf::from("/tmp/devforge-test.db"),
+            registry,
+            agent,
+            databases: Arc::new(DatabaseFacade::new()),
+            mcp,
+            env,
+            deploy,
+            github,
+            ports,
+            domains,
+            proxy,
+            wireguard,
+            storage,
+            backup,
+            updater,
+            runners,
+            cluster,
+            cron_scheduler,
+            deploy_queue,
+            backends: Arc::new(BackendModes {
+                executor: "stub",
+                github: std::sync::RwLock::new("off".into()),
+                storage: std::sync::RwLock::new("memory".into()),
+                database: "postgres",
+                llm: std::sync::RwLock::new("stub".into()),
+            }),
+            gh_tokens: Arc::new(devforge_github::app_auth::InstallationTokenCache::default()),
+        };
+        project_store.bind_app(state.clone());
+        crate::mcp_routes::advertise_local_tools(&state).await;
+        state
+    }
+
     /// Client GitHub isolé, sans toucher au token d’instance.
     pub fn github_from_token(token: &str) -> Arc<GitHubFacade> {
         let (client, mode) = client_from_token(token);

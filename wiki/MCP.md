@@ -9,6 +9,13 @@ JSON-RPC : `POST /api/v1/mcp`.
 
 Les agents DevForge consomment déjà ce registry en interne.
 
+Outils `assistant_*` (compte authentifié, sans collision avec les routines projet) :
+`list_assistant_bots`, `create_assistant_bot`, `update_assistant_bot`, `delete_assistant_bot`,
+`list_assistant_messages`, `send_assistant_message`, `list_assistant_routines`,
+`create_assistant_routine`, `update_assistant_routine`, `delete_assistant_routine`,
+`run_assistant_routine_now`, `list_assistant_memories`, `get_assistant_settings`.
+L'identité vient du jeton MCP. Les clés, jetons et secrets ne sont jamais renvoyés.
+
 Transport : MCP Streamable HTTP (réponses JSON, notifications → `202`). Auth Bearer :
 
 - session `df_…` ou token API `dfat_…` (Compte → Tokens) ;
