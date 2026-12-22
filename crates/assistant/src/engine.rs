@@ -2,6 +2,7 @@
 //! les actions sensibles s'arrêtent sur une carte d'accord.
 
 use async_trait::async_trait;
+use chrono::{Datelike, Timelike};
 use devforge_llm::{ChatMessage, ChatRequest, LlmProvider, Role, ToolCallRequest};
 use devforge_shared::{DevForgeError, Result, ToolDefinition};
 use serde_json::{json, Value};
@@ -163,9 +164,17 @@ fn truncate_result(value: &Value) -> String {
     }
 }
 
-/// Consigne fixe de l'assistant personnel.
-pub fn system_prompt() -> &'static str {
-    "Tu es l'assistant personnel de DevForge, chez l'utilisateur. \
+/// Consigne de l'assistant, avec l'heure courante (Paris et UTC) injectée à chaque tour.
+pub fn system_prompt() -> String {
+    system_prompt_at(chrono::Utc::now())
+}
+
+/// Même consigne, à une heure donnée (tests).
+pub fn system_prompt_at(now: chrono::DateTime<chrono::Utc>) -> String {
+    let clock = clock_sentence(now);
+    format!(
+        "{clock} \
+Tu es l'assistant personnel de DevForge, chez l'utilisateur. \
 Tu parles français, simplement, comme quelqu'un de compétent qui agit. \
 Deux à quatre phrases suffisent, sauf s'il demande le détail. \
 Tu peux chercher sur le web (web_search, puis web_fetch pour lire une page), \
@@ -177,6 +186,10 @@ Quand on te demande une veille ou un suivi, choisis des défauts sensés \
 (tous les jours à 9h, fuseau Europe/Paris, et ne signale que s'il y a du nouveau), \
 crée-la tout de suite avec routine_upsert, puis dis en deux ou trois phrases \
 ce qui est en place et que la fréquence se change d'un mot. \
+Tu connais l'heure actuelle : ne réponds jamais « si c'est avant cette heure » \
+ni « si c'est après ». Si une veille a raté son horaire, ou si son dernier passage \
+est en échec, dis-le franchement, avec la vraie cause quand last_error est renseigné, \
+et lance tout de suite la vérification à la demande. \
 Ne pose une question que si un risque est irréversible, ou si deux lectures \
 également plausibles changeraient l'action et que le web ne tranche pas. \
 N'emploie jamais dans ta réponse « mémoire durable », « cron », « accord », \
@@ -186,7 +199,44 @@ jusqu'à une confirmation : n'affirme pas que c'est fait tant que l'outil n'a pa
 répondu ok=true. Une veille créée ou mise à jour part tout de suite : dis-le clairement. \
 N'invente pas un résultat. N'affiche jamais de clé, de jeton ou de secret. \
 Si un choix rapide aide, termine par un bloc ```df-card contenant \
-{\"kind\":\"choice\",\"prompt\":\"question courte\",\"options\":[{\"id\":\"a\",\"label\":\"Libellé\"},{\"id\":\"b\",\"label\":\"Autre\"}]}."
+{{\"kind\":\"choice\",\"prompt\":\"question courte\",\"options\":[{{\"id\":\"a\",\"label\":\"Libellé\"}},{{\"id\":\"b\",\"label\":\"Autre\"}}]}}."
+    )
+}
+
+fn clock_sentence(now: chrono::DateTime<chrono::Utc>) -> String {
+    let paris = now.with_timezone(&chrono_tz::Europe::Paris);
+    let weekday = match paris.weekday() {
+        chrono::Weekday::Mon => "lundi",
+        chrono::Weekday::Tue => "mardi",
+        chrono::Weekday::Wed => "mercredi",
+        chrono::Weekday::Thu => "jeudi",
+        chrono::Weekday::Fri => "vendredi",
+        chrono::Weekday::Sat => "samedi",
+        chrono::Weekday::Sun => "dimanche",
+    };
+    let month = match paris.month() {
+        1 => "janvier",
+        2 => "février",
+        3 => "mars",
+        4 => "avril",
+        5 => "mai",
+        6 => "juin",
+        7 => "juillet",
+        8 => "août",
+        9 => "septembre",
+        10 => "octobre",
+        11 => "novembre",
+        _ => "décembre",
+    };
+    format!(
+        "Aujourd'hui : {weekday} {day} {month} {year}, {hour:02}:{minute:02} (Europe/Paris). Heure UTC : {utc_h:02}:{utc_m:02}.",
+        day = paris.day(),
+        year = paris.year(),
+        hour = paris.hour(),
+        minute = paris.minute(),
+        utc_h = now.hour(),
+        utc_m = now.minute(),
+    )
 }
 
 /// Insère les blocs mémoire juste après la consigne système.
@@ -367,6 +417,19 @@ mod tests {
         let seen = llm.requests();
         let blob = format!("{:?}", seen[0].messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>());
         assert!(blob.contains("Aime le café"), "la mémoire doit entrer dans le prompt");
+    }
+
+    #[test]
+    fn system_prompt_includes_paris_and_utc_clock() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T08:53:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let prompt = system_prompt_at(now);
+        assert!(prompt.contains("mardi 22 décembre 2026, 09:53 (Europe/Paris)"), "{prompt}");
+        assert!(prompt.contains("Heure UTC : 08:53"), "{prompt}");
+        assert!(prompt.contains("raté son horaire"), "{prompt}");
+        assert!(prompt.contains("last_error"), "{prompt}");
+        assert!(!prompt.contains("si c'est avant cette heure / si c'est après"));
     }
 
     #[test]

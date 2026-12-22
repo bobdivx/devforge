@@ -17,8 +17,8 @@ use axum::{
 use devforge_agent::{memory_ctx, AgentChatContext};
 use devforge_assistant::{
     alert_reason, builtin_definitions, dispatch_memory_scoped, due, friendly_llm_error, inject_memory,
-    new_webhook_token, requires_approval, system_prompt, token_hash, validate_routine,
-    AlertKind, Engine, LoopOutcome, RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
+    new_webhook_token, quiet_routine_reply, requires_approval, system_prompt, token_hash,
+    validate_routine, AlertKind, Engine, LoopOutcome, RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
 };
 use devforge_llm::{ChatMessage, ChatRequest};
 use devforge_shared::log_redact::redact_log_text;
@@ -247,6 +247,11 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
     sqlx::query(
+        "ALTER TABLE assistant_routines ADD COLUMN IF NOT EXISTS last_error TEXT",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_assistant_threads_bot ON assistant_threads (bot_id, updated_at DESC)",
     )
     .execute(pool)
@@ -367,8 +372,13 @@ async fn backfill_bots(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
 pub async fn run_loop(state: AppState) {
     kick(state.clone());
+    // Premier passage tout de suite : une routine en retard après un redémarrage ne doit pas attendre 30 s.
+    if let Err(e) = tick(&state).await {
+        tracing::warn!(error = %e, "routines de l'assistant");
+    }
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
     loop {
         interval.tick().await;
         if let Err(e) = tick(&state).await {
@@ -414,6 +424,52 @@ pub struct NoticeEvent {
     pub title: String,
     pub body: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnreadBotMessage {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub message_id: String,
+    pub preview: String,
+    pub created_at: String,
+}
+
+/// Messages d'assistant non lus, pour la notification téléphone.
+pub async fn unread_messages_since(
+    pool: &sqlx::PgPool,
+    user_uuid: &str,
+    since: &str,
+) -> Vec<UnreadBotMessage> {
+    let rows: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        r#"SELECT b.id, b.name, m.id, m.content,
+                  to_char(m.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+           FROM assistant_messages m
+           JOIN assistant_threads t ON t.id = m.thread_id
+           JOIN assistant_bots b ON b.id = t.bot_id
+           WHERE b.user_uuid = $1
+             AND m.role = 'assistant'
+             AND m.created_at > $2::timestamptz
+             AND (b.last_read_at IS NULL OR m.created_at > b.last_read_at)
+             AND length(trim(m.content)) > 0
+           ORDER BY m.created_at DESC
+           LIMIT 30"#,
+    )
+    .bind(user_uuid)
+    .bind(since)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(_, _, _, content, _)| !quiet_routine_reply(content))
+        .map(|(bot_id, bot_name, message_id, content, created_at)| UnreadBotMessage {
+            bot_id,
+            bot_name,
+            message_id,
+            preview: clip(&content, 180),
+            created_at,
+        })
+        .collect()
 }
 
 struct Identity {
@@ -735,16 +791,16 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         "routine_delete" => routine_delete_tool(host, &args).await,
         "web_search" => Ok(crate::assistant_web::web_search(&arg(&args, "query")).await),
         "web_fetch" => Ok(crate::assistant_web::web_fetch(&arg(&args, "url")).await),
-        "routine_trigger" => {
+        "routine_trigger" | "run_routine_now" => {
             if host.depth > 0 {
                 return Ok(json!({"ok": false, "error": "Déjà dans une routine : je ne lance pas une routine depuis une routine."}));
             }
-            let id = arg(&args, "routine_id");
+            let id = resolve_routine_id(&host.state, &host.user, &args).await?;
             if id.is_empty() {
-                return Ok(json!({"ok": false, "error": "Indique routine_id."}));
+                return Ok(json!({"ok": false, "error": "Indique la veille à lancer."}));
             }
             let end = execute_routine(&host.state, &host.user, &id, "manual", None, 1).await?;
-            Ok(json!({"ok": end.status != "failed", "status": end.status, "summary": end.summary}))
+            Ok(json!({"ok": end.status != "failed", "status": end.status, "summary": end.summary, "error": end.error}))
         }
         _ => Ok(json!({"ok": false, "error": format!("Outil inconnu : {name}.")})),
     }
@@ -846,11 +902,12 @@ async fn call_mcp(state: &AppState, workspace: &str, args: &Value) -> Result<Val
 struct RunEnd {
     status: String,
     summary: String,
+    error: Option<String>,
 }
 
 async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<RoutineMeta, String> {
-    let row: Option<(String, String, String, String, String, bool, Option<String>, String)> = sqlx::query_as(
-        r#"SELECT id, thread_id, name, prompt, cron_expression, enabled, last_status, timezone
+    let row: Option<(String, String, String, String, String, bool, Option<String>, String, String)> = sqlx::query_as(
+        r#"SELECT id, thread_id, name, prompt, cron_expression, enabled, last_status, timezone, COALESCE(bot_id, '')
            FROM assistant_routines WHERE id = $1 AND user_uuid = $2"#,
     )
     .bind(id)
@@ -858,7 +915,7 @@ async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<Routine
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((id, thread_id, name, prompt, cron, _enabled, last_status, timezone)) = row else {
+    let Some((id, thread_id, name, prompt, cron, _enabled, last_status, timezone, bot_id)) = row else {
         return Err("Routine introuvable.".into());
     };
     Ok(RoutineMeta {
@@ -869,6 +926,7 @@ async fn routine_owned(state: &AppState, user: &str, id: &str) -> Result<Routine
         cron,
         last_status,
         timezone,
+        bot_id,
     })
 }
 
@@ -880,6 +938,29 @@ struct RoutineMeta {
     cron: String,
     last_status: Option<String>,
     timezone: String,
+    bot_id: String,
+}
+
+async fn resolve_routine_id(state: &AppState, user: &str, args: &Value) -> Result<String, String> {
+    let id = arg(args, "routine_id");
+    if !id.is_empty() {
+        let _ = routine_owned(state, user, &id).await?;
+        return Ok(id);
+    }
+    let name = arg(args, "name");
+    if name.is_empty() {
+        return Ok(String::new());
+    }
+    let row: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM assistant_routines WHERE user_uuid = $1 AND lower(name) = lower($2) ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(user)
+    .bind(&name)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    row.map(|(id,)| id)
+        .ok_or_else(|| "Routine introuvable.".into())
 }
 
 async fn has_pending(state: &AppState, thread_id: &str) -> bool {
@@ -903,12 +984,15 @@ async fn execute_routine(
     depth: u8,
 ) -> Result<RunEnd, String> {
     let routine = routine_owned(state, user, routine_id).await?;
-    if has_pending(state, &routine.thread_id).await {
-        let _ = schedule_next(state, &routine.id, &routine.cron, &routine.timezone).await;
-        return Ok(RunEnd {
+    let thread_id = publish_thread(state, &routine).await?;
+    if has_pending(state, &thread_id).await {
+        let end = RunEnd {
             status: "needs_decision".into(),
             summary: "Un accord est déjà en attente dans la discussion.".into(),
-        });
+            error: None,
+        };
+        finish_run(state, &routine, trigger, &end).await?;
+        return Ok(end);
     }
     let workspace = workspace_of(state, &routine.id).await?;
     let mut prompt = routine.prompt.clone();
@@ -918,16 +1002,21 @@ async fn execute_routine(
         prompt.push_str(&note);
     }
     let user_text = format!("Routine « {} » :\n{}", routine.name, prompt);
-    save_message(state, &routine.thread_id, "user", &user_text, &json!([]))
+    save_message(state, &thread_id, "user", &user_text, &json!([]))
         .await
         .map_err(|e| e.message)?;
+    let _ = touch_thread(state, &thread_id, None).await;
     let policies = load_policies(state, user).await;
-    let bot_id = bot_of_thread(state, &routine.thread_id).await;
+    let bot_id = if routine.bot_id.is_empty() {
+        bot_of_thread(state, &thread_id).await
+    } else {
+        routine.bot_id.clone()
+    };
     let host = LiveHost {
         state: state.clone(),
         user: user.to_string(),
         workspace,
-        thread_id: routine.thread_id.clone(),
+        thread_id: thread_id.clone(),
         bot_id: bot_id.clone(),
         depth,
         policies,
@@ -948,7 +1037,7 @@ async fn execute_routine(
             let summary = clip(&visible, 500);
             save_message_rich(
                 state,
-                &routine.thread_id,
+                &thread_id,
                 "assistant",
                 &visible,
                 &traces_json(&traces),
@@ -957,21 +1046,55 @@ async fn execute_routine(
             )
             .await
             .map_err(|e| e.message)?;
+            let _ = touch_thread(state, &thread_id, None).await;
             RunEnd {
                 status: "ok".into(),
                 summary,
+                error: None,
             }
         }
         LoopOutcome::Paused { pending, messages, traces } => {
-            persist_pause(state, user, &routine.thread_id, &pending, &messages, &traces).await?;
+            persist_pause(state, user, &thread_id, &pending, &messages, &traces).await?;
             RunEnd {
                 status: "needs_decision".into(),
                 summary: clip(&pending.message_fr, 500),
+                error: None,
             }
         }
     };
     finish_run(state, &routine, trigger, &end).await?;
     Ok(end)
+}
+
+/// Le résultat part dans le fil le plus récent du bot, pas dans un ancien fil oublié.
+async fn publish_thread(state: &AppState, routine: &RoutineMeta) -> Result<String, String> {
+    let bot_id = if routine.bot_id.is_empty() {
+        bot_of_thread(state, &routine.thread_id).await
+    } else {
+        routine.bot_id.clone()
+    };
+    if bot_id.is_empty() {
+        return Ok(routine.thread_id.clone());
+    }
+    let latest: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM assistant_threads WHERE bot_id = $1 ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&bot_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let thread_id = latest
+        .map(|(id,)| id)
+        .unwrap_or_else(|| routine.thread_id.clone());
+    if thread_id != routine.thread_id {
+        let _ = sqlx::query("UPDATE assistant_routines SET thread_id = $2, bot_id = $3, updated_at = now() WHERE id = $1")
+            .bind(&routine.id)
+            .bind(&thread_id)
+            .bind(&bot_id)
+            .execute(&state.pool)
+            .await;
+    }
+    Ok(thread_id)
 }
 
 async fn workspace_of(state: &AppState, routine_id: &str) -> Result<String, String> {
@@ -1126,11 +1249,12 @@ async fn finish_run(
     .map_err(|e| e.to_string())?;
     schedule_next(state, &routine.id, &routine.cron, &routine.timezone).await?;
     sqlx::query(
-        "UPDATE assistant_routines SET last_status = $2, last_summary = $3, last_run_at = now(), updated_at = now() WHERE id = $1",
+        "UPDATE assistant_routines SET last_status = $2, last_summary = $3, last_error = $4, last_run_at = now(), updated_at = now() WHERE id = $1",
     )
     .bind(&routine.id)
     .bind(&end.status)
     .bind(&end.summary)
+    .bind(end.error.as_deref())
     .execute(&state.pool)
     .await
     .map_err(|e| e.to_string())?;
@@ -1178,60 +1302,163 @@ async fn insert_notice(state: &AppState, user: &str, kind: &str, title: &str, bo
 }
 
 async fn schedule_next(state: &AppState, id: &str, cron: &str, tz: &str) -> Result<(), String> {
-    let next = devforge_cron::next_run_time(cron, Some(tz));
+    schedule_next_pool(&state.pool, id, cron, tz).await
+}
+
+pub(crate) async fn schedule_next_pool(
+    pool: &sqlx::PgPool,
+    id: &str,
+    cron: &str,
+    tz: &str,
+) -> Result<(), String> {
+    let next = devforge_cron::next_run_time(cron, Some(tz)).unwrap_or_else(|| {
+        // Jamais laisser next_run_at vide ou dans le passé : la routine serait reprise en boucle ou oubliée.
+        chrono::Utc::now() + chrono::Duration::minutes(15)
+    });
     sqlx::query("UPDATE assistant_routines SET next_run_at = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(next)
-        .execute(&state.pool)
+        .execute(pool)
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-async fn tick(state: &AppState) -> Result<(), String> {
+/// Routines actives dont l'heure est passée, y compris celles rattachées à un bot.
+pub(crate) async fn due_routine_ids(pool: &sqlx::PgPool) -> Result<Vec<String>, String> {
     let ids: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM assistant_routines WHERE enabled AND (next_run_at IS NULL OR next_run_at <= now()) ORDER BY next_run_at NULLS FIRST LIMIT 3",
+        "SELECT id FROM assistant_routines WHERE enabled AND (next_run_at IS NULL OR next_run_at <= now()) ORDER BY next_run_at NULLS FIRST LIMIT 20",
     )
-    .fetch_all(&state.pool)
+    .fetch_all(pool)
     .await
     .map_err(|e| e.to_string())?;
-    for (id,) in ids {
-        let claimed = sqlx::query(
-            "UPDATE assistant_routines SET next_run_at = now() + interval '2 minutes', updated_at = now() WHERE id = $1 AND enabled AND (next_run_at IS NULL OR next_run_at <= now())",
-        )
-        .bind(&id)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| e.to_string())?
-        .rows_affected();
-        if claimed != 1 {
+    Ok(ids.into_iter().map(|(id,)| id).collect())
+}
+
+/// Réserve une routine due. Le bail (12 min) couvre un appel de modèle lent, sans double départ.
+pub(crate) async fn claim_due_routine(pool: &sqlx::PgPool, id: &str) -> Result<bool, String> {
+    let claimed = sqlx::query(
+        "UPDATE assistant_routines SET next_run_at = now() + interval '12 minutes', updated_at = now() WHERE id = $1 AND enabled AND (next_run_at IS NULL OR next_run_at <= now())",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .rows_affected();
+    Ok(claimed == 1)
+}
+
+pub(crate) async fn record_routine_outcome(
+    pool: &sqlx::PgPool,
+    id: &str,
+    cron: &str,
+    tz: &str,
+    status: &str,
+    summary: &str,
+    error: Option<&str>,
+) -> Result<(), String> {
+    schedule_next_pool(pool, id, cron, tz).await?;
+    sqlx::query(
+        "UPDATE assistant_routines SET last_status = $2, last_summary = $3, last_error = $4, last_run_at = now(), updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(summary)
+    .bind(error)
+    .execute(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn tick(state: &AppState) -> Result<(), String> {
+    let ids = due_routine_ids(&state.pool).await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(count = ids.len(), "routines de l'assistant à rattraper");
+    let mut joins = Vec::new();
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    for id in ids {
+        if !claim_due_routine(&state.pool, &id).await? {
             continue;
         }
-        let user = match user_of_routine(state, &id).await {
-            Some(u) => u,
-            None => continue,
-        };
-        if let Err(e) = execute_routine(state, &user, &id, "cron", None, 1).await {
-            let summary = clip(&redact_log_text(&e), 500);
-            let meta = routine_owned(state, &user, &id).await.ok();
-            if let Some(meta) = meta {
-                let _ = save_message(
-                    state,
-                    &meta.thread_id,
-                    "assistant",
-                    &summary,
-                    &json!([]),
-                )
-                .await;
-                let end = RunEnd {
-                    status: "failed".into(),
-                    summary,
-                };
-                let _ = finish_run(state, &meta, "cron", &end).await;
-            }
+        let state = state.clone();
+        let gate = gate.clone();
+        joins.push(tokio::spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            run_claimed_routine(&state, &id).await;
+        }));
+    }
+    for join in joins {
+        if let Err(e) = join.await {
+            tracing::warn!(error = %e, "routine de l'assistant interrompue");
         }
     }
     Ok(())
+}
+
+async fn run_claimed_routine(state: &AppState, id: &str) {
+    let Some(user) = user_of_routine(state, id).await else {
+        let _ = sqlx::query(
+            "UPDATE assistant_routines SET last_status = 'failed', last_error = 'Compte introuvable.', next_run_at = now() + interval '15 minutes', updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&state.pool)
+        .await;
+        return;
+    };
+    let ran = tokio::time::timeout(
+        Duration::from_secs(180),
+        execute_routine(state, &user, id, "cron", None, 1),
+    )
+    .await;
+    match ran {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            fail_claimed_routine(state, &user, id, &e).await;
+        }
+        Err(_) => {
+            fail_claimed_routine(state, &user, id, "La vérification a dépassé le délai.").await;
+        }
+    }
+}
+
+async fn fail_claimed_routine(state: &AppState, user: &str, id: &str, error: &str) {
+    let summary = clip(&redact_log_text(error), 500);
+    let meta = routine_owned(state, user, id).await.ok();
+    if let Some(meta) = meta {
+        let thread_id = publish_thread(state, &meta)
+            .await
+            .unwrap_or_else(|_| meta.thread_id.clone());
+        let _ = save_message(state, &thread_id, "assistant", &summary, &json!([])).await;
+        let _ = touch_thread(state, &thread_id, None).await;
+        let end = RunEnd {
+            status: "failed".into(),
+            summary: summary.clone(),
+            error: Some(summary),
+        };
+        if finish_run(state, &meta, "cron", &end).await.is_err() {
+            let _ = record_routine_outcome(
+                &state.pool,
+                &meta.id,
+                &meta.cron,
+                &meta.timezone,
+                "failed",
+                &end.summary,
+                end.error.as_deref(),
+            )
+            .await;
+        }
+    } else {
+        let _ = sqlx::query(
+            "UPDATE assistant_routines SET last_status = 'failed', last_error = $2, last_run_at = now(), next_run_at = now() + interval '15 minutes', updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&summary)
+        .execute(&state.pool)
+        .await;
+    }
 }
 
 fn webhook_path(token: &str) -> String {
@@ -1260,6 +1487,7 @@ struct RoutinePublic {
     last_summary: Option<String>,
     last_run_at: Option<String>,
     next_run_at: Option<String>,
+    last_error: Option<String>,
     webhook: bool,
 }
 
@@ -1275,6 +1503,7 @@ fn routine_public(r: &RoutinePublic) -> Value {
         "last_summary": r.last_summary,
         "last_run_at": r.last_run_at,
         "next_run_at": r.next_run_at,
+        "last_error": r.last_error,
         "webhook_configured": r.webhook,
     })
 }
@@ -1296,9 +1525,10 @@ async fn load_routine_rows(
         Option<String>,
         Option<String>,
         String,
+        Option<String>,
     )> = sqlx::query_as(
         r#"SELECT id, name, prompt, cron_expression, timezone, enabled, last_status, last_summary,
-                  last_run_at::text, next_run_at::text, webhook_hash
+                  last_run_at::text, next_run_at::text, webhook_hash, last_error
            FROM assistant_routines
            WHERE user_uuid = $1 AND ($2 = '' OR bot_id = $2)
            ORDER BY name"#,
@@ -1321,6 +1551,7 @@ async fn load_routine_rows(
             last_summary: r.7,
             last_run_at: r.8,
             next_run_at: r.9,
+            last_error: r.11,
             webhook: !r.10.is_empty(),
         })
         .collect())
@@ -1701,6 +1932,7 @@ fn policies_json(policies: &[ToolPolicy]) -> Value {
         "routine_upsert",
         "routine_delete",
         "routine_trigger",
+        "run_routine_now",
         "web_search",
         "web_fetch",
     ];
@@ -3381,5 +3613,111 @@ mod due_tests {
         .await
         .unwrap();
         assert_eq!(row, ("intro".into(), "queued".into()));
+    }
+
+    #[tokio::test]
+    async fn due_bot_routine_is_claimed_advanced_and_error_is_stored() {
+        let pool = devforge_database::ephemeral_pg().await;
+        super::migrate(&pool).await.expect("schéma");
+        sqlx::query(
+            "INSERT INTO assistant_bots (id, user_uuid, workspace_uuid, name) VALUES ('b-tesla', 'u1', 'w1', 'Tesla')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ('t-tesla', 'u1', 'w1', 'Tesla', 'b-tesla')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"INSERT INTO assistant_routines
+               (id, user_uuid, workspace_uuid, thread_id, name, prompt, cron_expression, timezone, next_run_at, bot_id, enabled)
+               VALUES ('r-tesla', 'u1', 'w1', 't-tesla', 'Veille actualités Tesla', 'Dis s''il y a du nouveau.', '0 9 * * *', 'Europe/Paris', now() - interval '50 minutes', 'b-tesla', TRUE)"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let due = super::due_routine_ids(&pool).await.unwrap();
+        assert!(due.iter().any(|id| id == "r-tesla"), "une routine de bot en retard doit être due");
+        assert!(super::claim_due_routine(&pool, "r-tesla").await.unwrap());
+        assert!(!super::claim_due_routine(&pool, "r-tesla").await.unwrap(), "le bail empêche un second départ");
+
+        super::record_routine_outcome(
+            &pool,
+            "r-tesla",
+            "0 9 * * *",
+            "Europe/Paris",
+            "failed",
+            "Le modèle n'a pas répondu.",
+            Some("Le modèle n'a pas répondu."),
+        )
+        .await
+        .unwrap();
+
+        let row: (Option<String>, Option<String>, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as(
+                "SELECT last_status, last_error, last_run_at, next_run_at FROM assistant_routines WHERE id = 'r-tesla'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(row.0.as_deref(), Some("failed"));
+        assert_eq!(row.1.as_deref(), Some("Le modèle n'a pas répondu."));
+        assert!(row.2.is_some(), "last_run_at doit être posé même en échec");
+        let next = row.3.expect("next_run_at");
+        assert!(next > chrono::Utc::now(), "next_run_at doit être avancé");
+        let still_due = super::due_routine_ids(&pool).await.unwrap();
+        assert!(!still_due.iter().any(|id| id == "r-tesla"));
+    }
+
+    #[tokio::test]
+    async fn unread_bot_message_is_listed_until_the_bot_is_read() {
+        let pool = devforge_database::ephemeral_pg().await;
+        super::migrate(&pool).await.expect("schéma");
+        sqlx::query(
+            "INSERT INTO assistant_bots (id, user_uuid, workspace_uuid, name, last_read_at) VALUES ('b-tesla', 'u1', 'w1', 'Tesla', now() - interval '1 hour')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ('t-tesla', 'u1', 'w1', 'Tesla', 'b-tesla')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_messages (id, thread_id, role, content) VALUES ('m-new', 't-tesla', 'assistant', 'Le prix a baissé.')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_messages (id, thread_id, role, content) VALUES ('m-quiet', 't-tesla', 'assistant', 'Rien de nouveau depuis la dernière vérification.')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let since = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let unread = super::unread_messages_since(&pool, "u1", &since).await;
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].bot_name, "Tesla");
+        assert_eq!(unread[0].message_id, "m-new");
+        sqlx::query("UPDATE assistant_bots SET last_read_at = now() WHERE id = 'b-tesla'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(super::unread_messages_since(&pool, "u1", &since).await.is_empty());
+    }
+
+    #[test]
+    fn assistant_prompt_carries_the_current_paris_clock() {
+        let prompt = devforge_assistant::system_prompt();
+        assert!(prompt.contains("Europe/Paris"), "{prompt}");
+        assert!(prompt.contains("Heure UTC"), "{prompt}");
+        assert!(prompt.contains("last_error"), "{prompt}");
     }
 }

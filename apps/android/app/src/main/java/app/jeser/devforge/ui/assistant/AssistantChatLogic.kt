@@ -27,7 +27,10 @@ internal fun speechText(message: AssistantMessage): String {
 internal fun levelFromRms(rmsdB: Float): Float = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
 
 /** Marge sous le dernier message : le compositeur flottant ne doit pas le couper. */
-internal fun threadBottomClearanceDp(): Int = 156
+internal fun threadBottomClearanceDp(): Int = 176
+
+/** Dégradé bas plus court que la marge : la dernière bulle reste nette. */
+internal fun threadBottomFadeDp(): Int = 112
 
 /** Marge au-dessus du premier message : l'en-tête flottant ne doit pas le couper. */
 internal fun threadTopClearanceDp(): Int = 112

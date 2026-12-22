@@ -49,6 +49,8 @@ pub struct InboxEvent {
     pub title: String,
     pub body: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_id: String,
 }
 
 /// `since` absent ou invalide → 24 h ; jamais plus de 7 jours en arrière.
@@ -80,6 +82,7 @@ pub fn deploy_failed_event(
         title: format!("Mise en ligne échouée · {}", project.name),
         body,
         created_at: created_at.to_string(),
+        bot_id: String::new(),
     }
 }
 
@@ -97,6 +100,7 @@ pub fn app_down_event(project: &Project, status: &str, now: &str) -> Option<Inbo
         title: format!("{} ne répond plus", project.name),
         body: body.to_string(),
         created_at: now.to_string(),
+        bot_id: String::new(),
     })
 }
 
@@ -118,6 +122,7 @@ pub fn spec_waiting_event(
             spec.title
         ),
         created_at: spec.updated_at.clone(),
+        bot_id: String::new(),
     })
 }
 
@@ -126,6 +131,7 @@ pub fn assistant_notice_kind(kind: &str) -> &'static str {
     match kind {
         "assistant_blocked" | "blocked" => "assistant_blocked",
         "assistant_status_changed" | "status_changed" => "assistant_status",
+        "assistant_message" => "assistant_message",
         _ => "assistant_decision",
     }
 }
@@ -143,6 +149,7 @@ pub fn watch_alert_event(a: &crate::page_watch::WatchAlert, watch_name: &str) ->
         title: a.title.clone(),
         body: a.body.clone(),
         created_at: a.created_at.to_rfc3339(),
+        bot_id: String::new(),
     }
 }
 
@@ -242,6 +249,21 @@ async fn inbox(
             title: n.title,
             body: n.body,
             created_at: n.created_at,
+            bot_id: String::new(),
+        });
+    }
+
+    // 5b. Nouveaux messages non lus des bots (réponse en arrière-plan, veille qui a trouvé quelque chose).
+    for msg in crate::assistant::unread_messages_since(&state.pool, &user.uuid, &since).await {
+        events.push(InboxEvent {
+            id: format!("assistant-msg:{}", msg.message_id),
+            kind: "assistant_message",
+            project_uuid: String::new(),
+            project_name: msg.bot_name.clone(),
+            title: msg.bot_name,
+            body: msg.preview,
+            created_at: msg.created_at,
+            bot_id: msg.bot_id,
         });
     }
 

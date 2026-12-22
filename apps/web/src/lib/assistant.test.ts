@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { THREAD_TOP_CLEARANCE_PX, assistantOverlay, clockLabel, composerSends, filterBots, filterMessages, pendingApproval, statusLabel, toolLabel, voiceSupport, type AssistantBot, type AssistantMessage } from './assistant';
+import { THREAD_BOTTOM_CLEARANCE_PX, THREAD_BOTTOM_FADE_PX, THREAD_TOP_CLEARANCE_PX, assistantOverlay, clockLabel, composerSends, filterBots, filterMessages, pendingApproval, statusLabel, toolLabel, voiceSupport, type AssistantBot, type AssistantMessage } from './assistant';
 
 describe('assistant', () => {
   it('repère la dernière carte d’accord et ignore les lectures', () => {
@@ -64,6 +64,7 @@ describe('assistant', () => {
 
   it('couvre le fil : modale pour les confirmations, écran pour le reste', () => {
     expect(THREAD_TOP_CLEARANCE_PX).toBeGreaterThanOrEqual(104);
+    expect(THREAD_BOTTOM_CLEARANCE_PX).toBeGreaterThan(THREAD_BOTTOM_FADE_PX);
     expect(assistantOverlay(null)).toBe('none');
     expect(assistantOverlay('')).toBe('none');
     expect(assistantOverlay('confirm')).toBe('modal');

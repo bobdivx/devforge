@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
     private var deepLinkCorrections by mutableStateOf<String?>(null)
     private var deepLinkWatches by mutableStateOf(false)
     private var deepLinkAssistant by mutableStateOf(false)
+    private var deepLinkAssistantBot by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -112,7 +113,9 @@ class MainActivity : ComponentActivity() {
                         openWatches = deepLinkWatches,
                         onWatchesOpened = { deepLinkWatches = false },
                         openAssistant = deepLinkAssistant,
+                        openAssistantBot = deepLinkAssistantBot,
                         onAssistantOpened = { deepLinkAssistant = false },
+                        onAssistantBotOpened = { deepLinkAssistantBot = null },
                     )
                 }
             }
@@ -128,6 +131,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         loginVm.browserReturnedWithoutResult()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // App fermée ou en arrière-plan : chercher tout de suite un nouveau message d'assistant.
+        if (graph.signedIn.value) InboxWorker.kickNow(this)
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -147,12 +156,17 @@ class MainActivity : ComponentActivity() {
             intent.data = null
             return
         }
+        val open = intent.getStringExtra(Notifier.EXTRA_OPEN)
+        if (open == Notifier.OPEN_ASSISTANT) {
+            deepLinkAssistant = true
+            deepLinkAssistantBot = intent.getStringExtra(Notifier.EXTRA_BOT)
+            intent.removeExtra(Notifier.EXTRA_OPEN)
+            intent.removeExtra(Notifier.EXTRA_BOT)
+            return
+        }
         intent.getStringExtra(Notifier.EXTRA_PROJECT)?.let { uuid ->
-            val open = intent.getStringExtra(Notifier.EXTRA_OPEN)
             if (open == Notifier.OPEN_WATCHES) {
                 deepLinkWatches = true
-            } else if (open == Notifier.OPEN_ASSISTANT) {
-                deepLinkAssistant = true
             } else if (open == Notifier.OPEN_CORRECTIONS) {
                 deepLinkCorrections = uuid
             } else if (uuid.isNotBlank()) {

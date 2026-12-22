@@ -7,4 +7,6 @@
     <string name="channel_waiting_desc">Une spec est prête et attend ta validation.</string>
     <string name="channel_progress">Déploiements</string>
     <string name="channel_progress_desc">Avancement d\'un build ou d\'une mise en ligne en cours.</string>
+    <string name="channel_messages">Messages de l\'assistant</string>
+    <string name="channel_messages_desc">Nouveau message d\'un bot, y compris le résultat d\'une veille.</string>
 </resources>

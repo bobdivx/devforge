@@ -68,6 +68,7 @@ class AssistantChatTest {
         val flat = blocks.joinToString(" ") { it.toString() }
         assertFalse(flat.contains("**"))
         assertTrue(threadBottomClearanceDp() >= 140)
+        assertTrue(threadBottomClearanceDp() > threadBottomFadeDp())
     }
 
     @Test

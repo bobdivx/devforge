@@ -280,6 +280,7 @@ data class InboxEvent(
     val title: String = "",
     val body: String = "",
     @SerialName("created_at") val createdAt: String = "",
+    @SerialName("bot_id") val botId: String = "",
 )
 
 @Serializable

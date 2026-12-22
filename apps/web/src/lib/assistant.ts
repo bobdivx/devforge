@@ -185,6 +185,7 @@ const TOOL_LABELS: Record<string, string> = {
   routine_upsert: 'Enregistrer une routine',
   routine_delete: 'Supprimer une routine',
   routine_trigger: 'Lancer une routine',
+  run_routine_now: 'Lancer une routine',
   routine_runs: 'Historique d’une routine',
   web_search: 'Recherche web',
   web_fetch: 'Lecture d’une page',
@@ -252,6 +253,12 @@ export function composerSends(draft: string): boolean {
 
 /** Espace au-dessus du premier message, sous l'en-tête flottant. */
 export const THREAD_TOP_CLEARANCE_PX = 112;
+
+/** Marge sous le dernier message : le compositeur et le dégradé ne doivent pas le voiler. */
+export const THREAD_BOTTOM_CLEARANCE_PX = 176;
+
+/** Hauteur du dégradé bas, plus courte que la marge pour laisser la dernière bulle nette. */
+export const THREAD_BOTTOM_FADE_PX = 112;
 
 export type AssistantOverlay = 'none' | 'modal' | 'screen';
 

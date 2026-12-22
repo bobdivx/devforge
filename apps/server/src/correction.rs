@@ -1402,6 +1402,7 @@ pub async fn inbox_events(
                 title,
                 body,
                 created_at: at,
+                bot_id: String::new(),
             });
         }
     }

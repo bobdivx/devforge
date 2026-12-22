@@ -34,6 +34,8 @@ const LOCAL_READ: &[&str] = &[
     "web_fetch",
     // Une veille se crée tout de suite : elle se modifie ou se retire ensuite.
     "routine_upsert",
+    // L'utilisateur demande explicitement de lancer ou de rattraper une veille.
+    "run_routine_now",
 ];
 
 /// Outils locaux qui écrivent, effacent ou lancent quelque chose.
@@ -176,6 +178,7 @@ mod tests {
             &json!({"name": "Veille", "prompt": "Dis s'il y a du nouveau.", "cron": "0 9 * * *"}),
             &[]
         ));
+        assert!(!requires_approval("run_routine_now", &json!({"name": "Veille"}), &[]));
         assert!(requires_approval("memory_write", &json!({"content": "x"}), &[]));
         assert!(requires_approval("memory_forget", &json!({"uuid": "a"}), &[]));
         assert!(requires_approval("routine_delete", &json!({}), &[]));

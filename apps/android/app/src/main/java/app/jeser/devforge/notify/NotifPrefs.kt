@@ -10,7 +10,7 @@ enum class NotifKind(val key: String, val title: String, val description: String
     SpecWaiting("spec_waiting", "Braise attend ton OK", "Une spec est prête à relire."),
     Corrections("corrections", "Corrections", "Correction prête, en ligne ou en échec."),
     WatchAlerts("watch_alerts", "Pages surveillées", "Une page a changé, un texte ou un prix est au rendez-vous."),
-    Assistant("assistant", "Assistant", "Routine bloquée, statut changé, ou accord nécessaire."),
+    Assistant("assistant", "Assistant", "Nouveau message d'un bot, routine bloquée, statut changé, ou accord nécessaire."),
 }
 
 interface NotifSettings {
