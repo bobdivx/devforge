@@ -1,6 +1,6 @@
 # MCP
 
-DevForge est **serveur MCP** (ses tools agent) et **client MCP** (serveurs distants pour les agents).
+DevForge est **serveur MCP** (ses tools agent) et **client MCP** (serveurs distants et stdio pour les agents).
 
 ## Serveur (tools DevForge)
 
@@ -47,20 +47,25 @@ Le dépôt embarque le plugin `devforge-mcp` (`cursor-plugin/devforge/`, manifes
 en OAuth (PKCE) ; la redirection `cursor://anysphere.cursor-mcp/oauth/callback` est acceptée.
 Mode d’emploi : [`cursor-plugin/devforge/README.md`](../cursor-plugin/devforge/README.md).
 
-## Client (serveurs distants)
+## Client (serveurs distants et stdio)
 
 Page **MCP** (`/app/mcp`) :
 
 - Catalogue (Turso, Slack, GitHub, X, …)
 - Coller une URL → `POST /api/v1/mcp/probe` (transport + auth, LAN autorisé, métadonnées cloud refusées)
-- Import `mcp.json` : `POST /api/v1/mcp/import` (HTTP/SSE seulement ; stdio annoncé pour la suite)
+- Serveur local / conteneur : `transport: stdio` avec `command`, `args`, `env`, `docker_image`
+- Import `mcp.json` : `POST /api/v1/mcp/import` (HTTP/SSE **et** entrées `command` / `args` / `env`)
 - `GET/POST /api/v1/mcp/servers`
-- Tools distants : `GET /api/v1/mcp/servers/{id}/tools`
-- Transport : Streamable HTTP, repli SSE historique (`auto` | `streamable_http` | `sse`)
+- Tools : `GET /api/v1/mcp/servers/{id}/tools`
+- Runtime stdio : `GET /api/v1/mcp/servers/{id}/runtime`, `POST /api/v1/mcp/servers/{id}/restart`
+- Transport distant : Streamable HTTP, repli SSE historique (`auto` | `streamable_http` | `sse`)
+- Transport local : JSON-RPC ligne à ligne sur stdin/stdout
 - OAuth 2.1 : CIMD (`GET /.well-known/mcp-client.json`), DCR, identifiants manuels, refresh automatique
 
+Isolation stdio : argv direct (jamais `sh -c`), `env_clear()` + PATH/HOME minimaux, secrets `env` masqués comme les autres secrets MCP. Si Docker est disponible, `npx` / `uvx` / `node` / `python3` et les images MCP tournent dans un conteneur éphémère (`--rm`, `--cap-drop=ALL`, `no-new-privileges`, 512 Mo, 1 CPU, pas de montage hôte). Sinon, processus local isolé. Variable `DEVFORGE_MCP_STDIO_ISOLATION=auto|docker|local`.
+
 Outils agent : `mcp_list_servers`, `mcp_list_remote_tools`, `mcp_call_tool`.
-L’assistant personnel appelle tous les serveurs distants activés. Si un service manque, il peut afficher une carte `connect_mcp` vers `/app/mcp`.
+L’assistant personnel appelle tous les serveurs MCP activés (distants ou stdio). Si un service manque, il peut afficher une carte `connect_mcp` vers `/app/mcp`.
 
 Sans MCP GitHub, `create_github_repo` échoue avec un hint vers Settings → MCP.
 

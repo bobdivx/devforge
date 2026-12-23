@@ -570,6 +570,10 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         ("oauth_client_secret", "TEXT NOT NULL DEFAULT ''"),
         ("oauth_token_endpoint", "TEXT NOT NULL DEFAULT ''"),
         ("oauth_registration", "TEXT NOT NULL DEFAULT ''"),
+        ("command", "TEXT NOT NULL DEFAULT ''"),
+        ("args_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("env_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("docker_image", "TEXT NOT NULL DEFAULT ''"),
     ] {
         let sql = format!("ALTER TABLE mcp_servers ADD COLUMN {col} {def}");
         let _ = sqlx::query(&sql).execute(pool).await;

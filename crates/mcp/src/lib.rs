@@ -6,13 +6,18 @@ pub mod probe;
 #[cfg(test)]
 mod smoke_test;
 mod sse;
+pub mod stdio;
+mod stdio_client;
 mod turso;
 
 pub use catalog::{
     catalog, catalog_as_json, find_preset, CatalogField, CatalogPreset, SetupSection,
 };
 pub use http_client::{error_is_unauthorized, HttpMcpRemoteClient};
-pub use mcp_json::{parse_mcp_json, parse_mcp_json_value, ImportedRemote, McpJsonImport, SkippedStdio};
+pub use mcp_json::{
+    parse_mcp_json, parse_mcp_json_value, ImportedRemote, ImportedStdio, McpJsonImport,
+    SkippedStdio,
+};
 pub use oauth::{
     build_authorization_url, build_authorization_url_with_resource, cimd_client_id, cimd_document,
     code_challenge, discover_oauth, discover_oauth_detailed, exchange_code,
@@ -23,6 +28,8 @@ pub use oauth::{
     TokenResponse,
 };
 pub use probe::{assert_probe_url, probe_remote, ProbeOauth, ProbeResult};
+pub use stdio::{is_stdio, validate_stdio_config, StdioIsolation};
+pub use stdio_client::{CompositeMcpClient, StdioMcpManager, StdioRuntimeStatus};
 pub use turso::{create_db_token, libsql_url, list_databases, TursoDatabase};
 
 use async_trait::async_trait;
@@ -86,6 +93,18 @@ pub struct McpServerConfig {
     /// `cimd` | `dcr` | `manual`
     #[serde(default)]
     pub oauth_registration: String,
+    /// Binaire stdio (`npx`, `uvx`, `python3`, …).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Arguments argv du processus stdio (jamais interpolés par un shell).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Variables d'environnement du processus stdio — traitées comme des secrets.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    /// Image Docker optionnelle pour isoler le serveur stdio.
+    #[serde(default)]
+    pub docker_image: Option<String>,
 }
 
 impl Default for McpServerConfig {
@@ -109,6 +128,10 @@ impl Default for McpServerConfig {
             oauth_client_secret: String::new(),
             oauth_token_endpoint: String::new(),
             oauth_registration: String::new(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            docker_image: None,
         }
     }
 }
@@ -140,6 +163,13 @@ impl McpServerConfig {
         secret_keys.sort();
         let mut header_keys: Vec<String> = self.headers.keys().cloned().collect();
         header_keys.sort();
+        let mut env_keys: Vec<String> = self.env.keys().cloned().collect();
+        env_keys.sort();
+        let env_masked: HashMap<String, String> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), redact::mask_secret(v)))
+            .collect();
 
         json!({
             "id": self.id,
@@ -165,7 +195,18 @@ impl McpServerConfig {
             "oauth_client_secret": { "has_value": !self.oauth_client_secret.is_empty() },
             "oauth_registration": self.oauth_registration,
             "oauth_token_endpoint": self.oauth_token_endpoint,
+            "command": self.command,
+            "args": self.args,
+            "docker_image": self.docker_image,
+            "env_keys": env_keys,
+            "env": redact::masked_map(&self.env),
+            "env_masked": env_masked,
+            "has_env": !self.env.is_empty(),
         })
+    }
+
+    pub fn is_stdio(&self) -> bool {
+        stdio::is_stdio(self)
     }
 
     pub fn api_token(&self) -> Option<&str> {
@@ -276,6 +317,18 @@ pub trait McpRemoteClient: Send + Sync {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value>;
+
+    async fn on_config_changed(&self, _server: &McpServerConfig) {}
+    async fn on_removed(&self, _id: &str) {}
+    async fn shutdown(&self) {}
+    async fn stdio_status(&self, _server: &McpServerConfig) -> Option<StdioRuntimeStatus> {
+        None
+    }
+    async fn restart_stdio(&self, _server: &McpServerConfig) -> Result<StdioRuntimeStatus> {
+        Err(DevForgeError::Message(
+            "Redémarrage stdio indisponible pour ce client.".into(),
+        ))
+    }
 }
 
 /// Client MCP distant non configuré — refuse les appels simulés.
@@ -379,7 +432,8 @@ impl McpClientRegistry {
                 "MCP server désactivé: {server_id}"
             )));
         }
-        if !server.oauth_access_token.is_empty()
+        if !server.is_stdio()
+            && !server.oauth_access_token.is_empty()
             && token_needs_refresh(&server.oauth_expires_at)
             && !server.oauth_refresh_token.is_empty()
         {
@@ -396,11 +450,44 @@ impl McpClientRegistry {
             .write()
             .await
             .insert(config.id.clone(), config.clone());
+        self.client.on_config_changed(&config).await;
         config
     }
 
     pub async fn remove(&self, id: &str) -> bool {
-        self.servers.write().await.remove(id).is_some()
+        let removed = self.servers.write().await.remove(id).is_some();
+        if removed {
+            self.client.on_removed(id).await;
+        }
+        removed
+    }
+
+    pub async fn shutdown(&self) {
+        self.client.shutdown().await;
+    }
+
+    pub async fn stdio_status(&self, server_id: &str) -> Result<StdioRuntimeStatus> {
+        let server = self
+            .get(server_id)
+            .await
+            .ok_or_else(|| DevForgeError::NotFound(format!("MCP server: {server_id}")))?;
+        self.client
+            .stdio_status(&server)
+            .await
+            .ok_or_else(|| DevForgeError::Message("Ce serveur n'utilise pas stdio.".into()))
+    }
+
+    pub async fn restart_stdio(&self, server_id: &str) -> Result<StdioRuntimeStatus> {
+        let server = self
+            .get(server_id)
+            .await
+            .ok_or_else(|| DevForgeError::NotFound(format!("MCP server: {server_id}")))?;
+        if !server.enabled {
+            return Err(DevForgeError::Message(format!(
+                "MCP server désactivé: {server_id}"
+            )));
+        }
+        self.client.restart_stdio(&server).await
     }
 
     pub async fn list(&self) -> Vec<McpServerConfig> {
@@ -446,18 +533,22 @@ impl McpClientRegistry {
     pub async fn list_remote_tools(&self, server_id: &str) -> Result<Vec<RemoteTool>> {
         let mut server = self.prepare_server(server_id).await?;
         // Préférer OAuth access token si présent
-        if let Some(tok) = server.best_auth_token() {
-            let bearer = if tok.starts_with("Bearer ") {
-                tok
-            } else {
-                format!("Bearer {tok}")
-            };
-            server.headers.insert("Authorization".into(), bearer);
+        if !server.is_stdio() {
+            if let Some(tok) = server.best_auth_token() {
+                let bearer = if tok.starts_with("Bearer ") {
+                    tok
+                } else {
+                    format!("Bearer {tok}")
+                };
+                server.headers.insert("Authorization".into(), bearer);
+            }
         }
         match self.client.list_tools(&server).await {
             Ok(tools) => Ok(tools),
             Err(e)
-                if error_is_unauthorized(&e) && !server.oauth_refresh_token.is_empty() =>
+                if !server.is_stdio()
+                    && error_is_unauthorized(&e)
+                    && !server.oauth_refresh_token.is_empty() =>
             {
                 self.refresh_oauth(&mut server).await?;
                 if let Some(tok) = server.best_auth_token() {
@@ -499,9 +590,17 @@ impl McpClientRegistry {
         arguments: Value,
     ) -> Result<Value> {
         let mut server = self.prepare_server(server_id).await?;
-        match self.client.call_tool(&server, tool_name, arguments.clone()).await {
+        match self
+            .client
+            .call_tool(&server, tool_name, arguments.clone())
+            .await
+        {
             Ok(v) => Ok(v),
-            Err(e) if error_is_unauthorized(&e) && !server.oauth_refresh_token.is_empty() => {
+            Err(e)
+                if !server.is_stdio()
+                    && error_is_unauthorized(&e)
+                    && !server.oauth_refresh_token.is_empty() =>
+            {
                 self.refresh_oauth(&mut server).await?;
                 self.client.call_tool(&server, tool_name, arguments).await
             }
@@ -526,10 +625,18 @@ impl McpFacade {
     }
 
     pub fn with_http_client() -> Self {
+        Self::with_universal_client()
+    }
+
+    pub fn with_universal_client() -> Self {
         Self {
             server: McpServerFacade::new(),
-            clients: McpClientRegistry::new(Arc::new(HttpMcpRemoteClient::new())),
+            clients: McpClientRegistry::new(Arc::new(CompositeMcpClient::new())),
         }
+    }
+
+    pub async fn shutdown(&self) {
+        self.clients.shutdown().await;
     }
 }
 
@@ -566,6 +673,8 @@ mod public_view_tests {
         cfg.meta.insert("org".into(), "acme".into());
         cfg.meta
             .insert("client_secret".into(), "meta-secret-value".into());
+        cfg.env
+            .insert("API_TOKEN".into(), "stdio-env-secret-never-leak".into());
         let v = cfg.public_view();
         let s = v.to_string();
         for leaked in [
@@ -575,6 +684,7 @@ mod public_view_tests {
             "oauth-refresh-abcdefghijklmnop",
             "meta-secret-value",
             "oauth-client-secret-never-leak",
+            "stdio-env-secret-never-leak",
         ] {
             assert!(!s.contains(leaked), "{leaked} leaked: {s}");
         }
@@ -586,6 +696,8 @@ mod public_view_tests {
         assert_eq!(v["meta"]["org"], "acme");
         assert_eq!(v["oauth_connected"], true);
         assert_eq!(v["oauth_refresh_token"]["has_value"], true);
+        assert_eq!(v["env"]["API_TOKEN"]["has_value"], true);
+        assert_eq!(v["env_keys"][0], "API_TOKEN");
     }
 }
 
@@ -611,7 +723,9 @@ mod refresh_tests {
                     parameters: json!({}),
                 }]);
             }
-            Err(DevForgeError::Message("MCP Test → HTTP 401 Unauthorized: ".into()))
+            Err(DevForgeError::Message(
+                "MCP Test → HTTP 401 Unauthorized: ".into(),
+            ))
         }
         async fn call_tool(
             &self,
@@ -622,7 +736,9 @@ mod refresh_tests {
             if server.oauth_access_token == "fresh-access" {
                 Ok(json!({"ok": true}))
             } else {
-                Err(DevForgeError::Message("MCP Test → HTTP 401 Unauthorized: ".into()))
+                Err(DevForgeError::Message(
+                    "MCP Test → HTTP 401 Unauthorized: ".into(),
+                ))
             }
         }
     }
