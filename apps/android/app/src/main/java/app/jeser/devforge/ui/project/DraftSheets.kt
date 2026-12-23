@@ -40,7 +40,7 @@ import app.jeser.devforge.data.DraftFile
 import app.jeser.devforge.data.DraftStatus
 import app.jeser.devforge.ui.components.DfTile
 import app.jeser.devforge.ui.components.relativeTime
-import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
@@ -210,7 +210,7 @@ fun WorkspaceSheet(
                     ),
                     T("preview", "Aperçu", if (state.previewStarting) "Démarrage…" else if (running) "En marche" else "Arrêté",
                         Icons.Filled.PlayCircle, if (running) DfColors.Ok else DfColors.InkMuted, onPreview),
-                    T("braise", "Braise", "Discuter du brouillon", Icons.Filled.LocalFireDepartment, DfColors.Accent, onBraise),
+                    T("bot", "Bot", "Discuter du brouillon", Icons.Filled.Chat, DfColors.Accent, onBraise),
                 )
                 tiles.chunked(cols).forEach { row ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -1,6 +1,7 @@
 package app.jeser.devforge.ui.apps
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -98,6 +99,7 @@ fun AppsScreen(
     state: AppsUiState,
     onRefresh: () -> Unit,
     onOpen: (String) -> Unit,
+    onOpenBot: (String) -> Unit = {},
     modifier: Modifier = Modifier,
     onNoticeShown: () -> Unit = {},
     initialInboxOpen: Boolean = false,
@@ -158,7 +160,7 @@ fun AppsScreen(
                             }
                         }
                         items(state.projects, key = { it.uuid }) { p ->
-                            AppTile(p, onClick = { onOpen(p.uuid) })
+                            AppTile(p, onClick = { onOpen(p.uuid) }, onOpenBot = { onOpenBot(p.uuid) })
                         }
                         item(span = { GridItemSpan(maxLineSpan) }, key = "nav-spacer") {
                             Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
@@ -256,22 +258,41 @@ private fun InboxSheet(events: List<InboxEvent>, onDismiss: () -> Unit, onOpen: 
 
 /** Tuile d'app : icône, nom, statut réel. Un toucher ouvre l'app ; les contrôles vivent dans la page de l'app. */
 @Composable
-fun AppTile(project: Project, onClick: () -> Unit) {
+fun AppTile(project: Project, onClick: () -> Unit, onOpenBot: () -> Unit = {}) {
     val status = project.appStatus
-    DfTile(
-        onClick = onClick,
-        minHeight = 148.dp,
-        tone = if (status == AppStatus.Deploying) DfColors.Warn else null,
-    ) {
-        AppIcon(project.name, project.productionUrl, project.gitRepository, status, size = 56.dp)
-        Text(
-            project.name,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center,
-        )
-        Text(status.label, color = status.color(), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    Box {
+        DfTile(
+            onClick = onClick,
+            minHeight = 188.dp,
+            tone = if (status == AppStatus.Deploying) DfColors.Warn else null,
+        ) {
+            AppIcon(project.name, project.productionUrl, project.gitRepository, status, size = 56.dp)
+            Text(
+                project.name,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+            )
+            Text(status.label, color = status.color(), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+            Spacer(Modifier.heightIn(min = 36.dp))
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .fillMaxWidth()
+                .heightIn(min = 40.dp)
+                .clickable(onClick = onOpenBot),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                "Bot",
+                color = DfColors.Ink,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
     }
 }

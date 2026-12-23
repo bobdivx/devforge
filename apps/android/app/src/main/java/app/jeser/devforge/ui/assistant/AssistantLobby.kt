@@ -184,6 +184,9 @@ fun AssistantLobbyView(
                 ) {
                     BotGlyph(featured.shape, featured.color, 112.dp)
                     Text(featured.name, color = palette.ink, fontSize = 15.sp, modifier = Modifier.padding(top = 12.dp))
+                    featured.projectName?.takeIf { it.isNotBlank() }?.let { app ->
+                        Text(app, color = palette.muted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+                    }
                 }
             }
             if (grid) {
@@ -246,6 +249,9 @@ private fun FlowGrid(bots: List<AssistantBot>, modifier: Modifier, onOpen: (Assi
             Column(Modifier.clickable { onOpen(bot) }, horizontalAlignment = Alignment.CenterHorizontally) {
                 BotGlyph(bot.shape, bot.color, 64.dp)
                 Text(bot.name, color = palette.ink, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                bot.projectName?.takeIf { it.isNotBlank() }?.let { app ->
+                    Text(app, color = palette.muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
@@ -264,7 +270,19 @@ private fun BotRow(bot: AssistantBot, modifier: Modifier, onOpen: () -> Unit, on
     ) {
         BotGlyph(bot.shape, bot.color, 46.dp)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-            Text(bot.name, color = palette.ink, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(bot.name, color = palette.ink, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                bot.projectName?.takeIf { it.isNotBlank() }?.let { app ->
+                    Text(
+                        app,
+                        color = palette.muted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clip(RoundedCornerShape(999.dp)).background(palette.field).padding(horizontal = 8.dp, vertical = 2.dp),
+                    )
+                }
+            }
             if (bot.preview.isNotBlank()) {
                 Text(bot.preview, color = palette.muted, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }

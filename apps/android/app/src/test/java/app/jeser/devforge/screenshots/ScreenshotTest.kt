@@ -29,7 +29,9 @@ import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -75,7 +77,7 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
         if (nav) assertMainNav(name)
     }
 
-    /** La navigation Apps / Braise / Réglages reste visible sur chaque écran (barre en bas ou rail). */
+    /** La navigation Apps / Bots / Réglages reste visible sur chaque écran (barre en bas ou rail). */
     private fun assertMainNav(what: String) {
         val nav = compose.onNodeWithTag("main-nav")
         nav.assertExists("navigation absente ($what)")
@@ -88,8 +90,8 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
         } else {
             assertTrue("rail pas à gauche ($what) : ${b.left}", b.left.value <= 1f)
         }
-        listOf("Apps", "Braise", "Réglages").forEach { compose.onAllNodesWithText(it).onFirst().assertExists() }
-        // Feuilles de navigation (Braise, Workspace, brouillon, déploiements, logs…) : elles ne recouvrent pas la barre.
+        listOf("Apps", "Bots", "Réglages").forEach { compose.onAllNodesWithText(it).onFirst().assertExists() }
+        // Feuilles de navigation (Workspace, brouillon, déploiements, logs…) : elles ne recouvrent pas la barre.
         val sheets = compose.onAllNodesWithTag("nav-sheet").fetchSemanticsNodes()
         sheets.forEach { n ->
             val r = n.boundsInRoot
@@ -130,19 +132,17 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
     }
 
     /**
-     * Page app : statut unique + barre d'actions + tuiles (téléphone, tablette portrait) ;
-     * grand écran paysage : la discussion reste visible à droite et occupe presque toute la hauteur.
+     * Page app : statut unique + barre d'actions + tuiles, y compris en paysage.
+     * Le chat Braise n'est plus embarqué : la tuile Bot ouvre l'espace Bots.
      */
     private fun assertProjectLayout(what: String) {
         val root = compose.onRoot().getBoundsInRoot()
         val h = (root.bottom - root.top).value
-        if (device.endsWith("land")) {
-            val chatTop = compose.onNodeWithTag("chat").getBoundsInRoot().top
-            assertTrue("en-tête trop haut ($what) : $chatTop sur $h dp", chatTop.value <= h * 0.30f)
-        } else {
-            compose.onNodeWithTag("status").assertExists()
-            compose.onNodeWithTag("tiles").assertExists()
-            val tilesBottom = compose.onNodeWithTag("tiles").getBoundsInRoot().bottom
+        compose.onNodeWithTag("status").assertExists()
+        compose.onNodeWithTag("tiles").assertExists()
+        compose.onNodeWithTag("tile-bot").assertExists()
+        val tilesBottom = compose.onNodeWithTag("tiles").getBoundsInRoot().bottom
+        if (!device.endsWith("land")) {
             assertTrue("tuiles hors écran ($what) : $tilesBottom sur $h dp", tilesBottom.value <= h)
         }
         // Cibles tactiles de la barre d'actions ≥ 48 dp.
@@ -156,14 +156,15 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
         assertProjectLayout("app")
     }
 
-    /** Braise en feuille : la zone de saisie reste entière à l'écran (pas de chat coupé). */
-    @Test fun projectChatSheet() {
-        compose.setContent { Shot { ProjectScreen(SampleData.project, ProjectActions(onBack = {}), initialSheet = ProjectSheet.Chat) } }
-        shot("project-chat-sheet")
-        // La feuille a sa propre fenêtre (2e racine) : on compare à celle-ci.
-        val root = compose.onAllNodes(isRoot()).onLast().getBoundsInRoot()
-        val input = compose.onAllNodesWithTag("chat-input").onFirst().getBoundsInRoot()
-        assertTrue("saisie coupée : ${input.bottom} > ${root.bottom}", input.bottom <= root.bottom)
+    /** La tuile Bot ouvre le bot dédié de l'app, sans chat Braise. */
+    @Test fun projectBotTile() {
+        var opened = false
+        compose.setContent { Shot { ProjectScreen(SampleData.project, ProjectActions(onBack = {}), onOpenBot = { opened = true }) } }
+        compose.onNodeWithText("Bot").assertExists()
+        compose.onNodeWithText("Bot").performClick()
+        compose.waitForIdle()
+        assertTrue("le bot de l'app doit s'ouvrir", opened)
+        shot("project-bot-tile")
     }
 
     @Test fun projectDeploysSheet() {
@@ -226,7 +227,7 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
     @Test fun workspaceSheet() {
         compose.setContent { Shot { ProjectScreen(SampleData.projectClean, ProjectActions(onBack = {}), initialSheet = ProjectSheet.Workspace) } }
         compose.onNodeWithTag("ws-tile-draft").assertExists()
-        compose.onNodeWithTag("ws-tile-braise").assertExists()
+        compose.onNodeWithTag("ws-tile-bot").assertExists()
         shot("workspace-sheet")
     }
 
@@ -253,9 +254,9 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
         shot("draft-discard")
     }
 
-    @Test fun tabBraise() {
-        compose.setContent { Shot(nav = false) { HomeRootPreview(SampleData.apps, tab = HomeTab.Braise, hub = SampleData.hub) } }
-        shot("tab-braise")
+    @Test fun tabBots() {
+        compose.setContent { Shot(nav = false) { HomeRootPreview(SampleData.apps, tab = HomeTab.Bots, hub = SampleData.hub) } }
+        shot("tab-bots")
     }
 
     @Test fun tabSettings() {
@@ -347,26 +348,22 @@ class ScreenshotTest(private val device: String, private val qualifiers: String)
         shot("memory-edit")
     }
 
-    /* Braise : cartes de job (worker délégué en cours + terminé). */
-    @Test fun projectChatJobs() {
-        compose.setContent { Shot { ProjectScreen(SampleData.projectJobs, ProjectActions(onBack = {}), initialSheet = ProjectSheet.Chat) } }
-        shot("project-chat-jobs")
-    }
-
-    /* Chat riche (P5) : question ouverte (options 48 dp), réactions, image jointe. */
-    @Test fun projectChatRich() {
-        compose.setContent { Shot { ProjectScreen(SampleData.projectRich, ProjectActions(onBack = {}), initialSheet = ProjectSheet.Chat) } }
-        compose.onAllNodesWithTag("question-card").onFirst().assertExists()
-        val opt = compose.onAllNodesWithTag("question-option-yes").onFirst().getBoundsInRoot()
-        assertTrue("option < 48 dp", (opt.bottom - opt.top).value >= 48f)
-        compose.onAllNodesWithTag("reactions").onFirst().assertExists()
-        shot("project-chat-rich")
-    }
-
-    /* Question répondue : lecture seule « Tu as choisi : … » + bulle « ✓ ». */
-    @Test fun projectChatAnswered() {
-        compose.setContent { Shot { ProjectScreen(SampleData.projectRichAnswered, ProjectActions(onBack = {}), initialSheet = ProjectSheet.Chat) } }
-        compose.onAllNodesWithTag("answer-bubble").onFirst().assertExists()
-        shot("project-chat-answered")
+    @Test fun appsBotButton() {
+        var opened: String? = null
+        compose.setContent {
+            Shot {
+                app.jeser.devforge.ui.apps.AppsScreen(
+                    SampleData.apps,
+                    onRefresh = {},
+                    onOpen = {},
+                    onOpenBot = { opened = it },
+                )
+            }
+        }
+        compose.onAllNodesWithText("Bot").onFirst().assertExists()
+        compose.onAllNodesWithText("Bot").onFirst().performClick()
+        compose.waitForIdle()
+        assertTrue("le bouton Bot doit ouvrir le bot de l'app", !opened.isNullOrBlank())
+        shot("apps-bot")
     }
 }

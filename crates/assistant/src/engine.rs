@@ -169,6 +169,31 @@ pub fn system_prompt() -> String {
     system_prompt_at(chrono::Utc::now())
 }
 
+/// Consigne selon le rôle du bot. `app_name` sert au bot dédié d'une application.
+pub fn system_prompt_for(scope: crate::scope::BotScope, app_name: &str) -> String {
+    let base = system_prompt();
+    match scope {
+        crate::scope::BotScope::Personal => base,
+        crate::scope::BotScope::Platform => format!(
+            "{base} Tu es le bot principal de DevForge. \
+Tu vois toutes les applications du compte : liste, état, logs, variables, domaines, \
+déploiements et redéploiements, création d'apps. \
+Pour une app précise, demande ou utilise son identifiant. \
+Tu ne choisis jamais de modèle : le compte s'en charge."
+        ),
+        crate::scope::BotScope::App => {
+            let name = app_name.trim();
+            let name = if name.is_empty() { "cette app" } else { name };
+            format!(
+                "{base} Tu es le bot dédié de l'application « {name} ». \
+Tu as déjà son dépôt, sa branche, ses déploiements, ses logs de build et runtime, \
+ses domaines et ses outils de code. N'agis que sur cette app. \
+Tu ne choisis jamais de modèle : le compte s'en charge."
+            )
+        }
+    }
+}
+
 /// Même consigne, à une heure donnée (tests).
 pub fn system_prompt_at(now: chrono::DateTime<chrono::Utc>) -> String {
     let clock = clock_sentence(now);

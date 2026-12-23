@@ -8,6 +8,7 @@ mod actions_routes;
 mod agent_runs;
 mod android_routes;
 mod assistant;
+mod assistant_apps;
 mod assistant_live;
 mod assistant_mcp;
 #[cfg(test)]

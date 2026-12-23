@@ -115,6 +115,33 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
         }
     }
 
+    fun openProjectBot(projectUuid: String) {
+        val epoch = chatEpoch.incrementAndGet()
+        _state.update { cur ->
+            cur.copy(
+                pane = AssistantPane.Chat,
+                busy = true,
+                pending = emptyList(),
+                library = emptyList(),
+                notice = null,
+            )
+        }
+        viewModelScope.launch {
+            runCatching { graph.api.assistantOpenProjectBot(projectUuid) }
+                .onSuccess { home ->
+                    if (epoch != chatEpoch.get()) return@onSuccess
+                    rememberHome(home)
+                    _state.update { it.copy(home = home, error = null, busy = false) }
+                    if (home.activity.running) watch(home.thread.id)
+                }
+                .onFailure { e ->
+                    if (epoch != chatEpoch.get()) return@onFailure
+                    _state.update { it.copy(pane = AssistantPane.Lobby, busy = false, notice = assistantErrorMessage(e)) }
+                }
+            load()
+        }
+    }
+
     fun openBot(id: String) {
         val epoch = chatEpoch.incrementAndGet()
         val cached = cache.getString("chat-$id", null)?.let {

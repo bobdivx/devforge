@@ -16,10 +16,10 @@ use axum::{
 };
 use devforge_agent::{memory_ctx, AgentChatContext};
 use devforge_assistant::{
-    alert_reason, builtin_definitions, dispatch_memory_scoped, dispatch_python, due,
+    alert_reason, dispatch_memory_scoped, dispatch_python, due,
     friendly_llm_error, inject_memory, new_webhook_token, quiet_routine_reply, requires_approval,
-    system_prompt, token_hash, validate_routine, AlertKind, Engine, LoopOutcome, RoutineDraft,
-    ToolHost, ToolPolicy, ToolTrace,
+    system_prompt_for, token_hash, validate_routine, AlertKind, BotScope, Engine, LoopOutcome,
+    RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
 };
 use devforge_llm::{ChatMessage, ChatRequest};
 use devforge_shared::log_redact::redact_log_text;
@@ -39,6 +39,10 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/v1/assistant/bots/{id}",
             get(open_bot).patch(update_bot).delete(delete_bot),
+        )
+        .route(
+            "/api/v1/assistant/projects/{uuid}/bot",
+            get(open_project_bot).post(open_project_bot),
         )
         .route("/api/v1/assistant/bots/{id}/library", get(library))
         .route("/api/v1/assistant/bots/{id}/template", get(template))
@@ -232,6 +236,14 @@ pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query("ALTER TABLE assistant_bots ADD COLUMN IF NOT EXISTS project_id TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_assistant_bots_project ON assistant_bots (user_uuid, project_id) WHERE project_id IS NOT NULL AND project_id <> ''",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_assistant_bots_user ON assistant_bots (user_uuid, updated_at DESC)",
     )
@@ -345,7 +357,7 @@ async fn backfill_bots(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"INSERT INTO assistant_bots
                (id, user_uuid, workspace_uuid, name, shape, color, pinned, is_default, last_read_at)
-               VALUES ($1, $2, $3, 'Assistant', 'pebble', 'teal', TRUE, TRUE, now())"#,
+               VALUES ($1, $2, $3, 'DevForge', 'pebble', 'teal', TRUE, TRUE, now())"#,
         )
         .bind(&id)
         .bind(&user)
@@ -373,6 +385,14 @@ async fn backfill_bots(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "UPDATE assistant_bots SET name = 'DevForge', pinned = TRUE, updated_at = now() WHERE is_default = TRUE AND name = 'Assistant'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE assistant_bots SET pinned = TRUE WHERE is_default = TRUE AND pinned = FALSE")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -505,14 +525,14 @@ async fn auth(state: &AppState, headers: &HeaderMap) -> Result<Identity, ApiErro
     })
 }
 
-fn not_found(msg: impl Into<String>) -> ApiError {
+pub(crate) fn not_found(msg: impl Into<String>) -> ApiError {
     ApiError {
         status: StatusCode::NOT_FOUND,
         message: msg.into(),
     }
 }
 
-fn bad(msg: impl Into<String>) -> ApiError {
+pub(crate) fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::message(msg)
 }
 
@@ -718,8 +738,8 @@ pub(crate) fn message_json(m: &MsgRow) -> Value {
     })
 }
 
-fn history_from_with(rows: &[MsgRow], instructions: &str) -> Vec<ChatMessage> {
-    let mut messages = vec![ChatMessage::system(system_prompt())];
+fn history_from_with(rows: &[MsgRow], instructions: &str, prompt: &str) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::system(prompt.to_string())];
     let extra = instructions.trim();
     if !extra.is_empty() {
         messages.push(ChatMessage::system(format!(
@@ -772,12 +792,40 @@ struct LiveHost {
     bot_id: String,
     depth: u8,
     policies: Vec<ToolPolicy>,
+    scope: crate::assistant_apps::BotScopeRow,
+}
+
+async fn live_host(
+    state: &AppState,
+    user: &str,
+    workspace: String,
+    thread_id: String,
+    bot_id: String,
+    depth: u8,
+    policies: Vec<ToolPolicy>,
+) -> LiveHost {
+    let scope = crate::assistant_apps::load_scope(state, user, &bot_id).await;
+    LiveHost {
+        state: state.clone(),
+        user: user.to_string(),
+        workspace,
+        thread_id,
+        bot_id,
+        depth,
+        policies,
+        scope,
+    }
+}
+
+async fn bot_prompt(state: &AppState, user: &str, bot_id: &str) -> String {
+    let scope = crate::assistant_apps::load_scope(state, user, bot_id).await;
+    system_prompt_for(scope.scope, &scope.project_name)
 }
 
 #[async_trait]
 impl ToolHost for LiveHost {
     fn definitions(&self) -> Vec<ToolDefinition> {
-        builtin_definitions()
+        crate::assistant_apps::definitions(self.scope.scope)
     }
     fn policies(&self) -> Vec<ToolPolicy> {
         self.policies.clone()
@@ -803,9 +851,33 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
     } else if matches!(name, "memory_search" | "memory_write" | "memory_forget") {
         return Ok(json!({"ok": false, "error": "La mémoire n'est pas disponible."}));
     }
+    if let Some(v) = crate::assistant_apps::dispatch(
+        &host.state,
+        &host.workspace,
+        &host.scope,
+        name,
+        args.clone(),
+    )
+    .await
+    {
+        return Ok(v);
+    }
     match name {
         "list_projects" => list_projects(&host.state, &host.workspace).await,
-        "get_project" => get_project(&host.state, &host.workspace, &args).await,
+        "get_project" => {
+            if host.scope.scope == BotScope::App {
+                let mut scoped = args.clone();
+                if scoped.get("project_uuid").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                    scoped["project_uuid"] = json!(host.scope.project_id);
+                } else if scoped.get("project_uuid").and_then(|v| v.as_str()) != Some(host.scope.project_id.as_str())
+                {
+                    return Ok(json!({"ok": false, "error": "Ce bot ne gère que son application."}));
+                }
+                get_project(&host.state, &host.workspace, &scoped).await
+            } else {
+                get_project(&host.state, &host.workspace, &args).await
+            }
+        }
         "mcp_list_servers" => Ok(list_mcp(&host.state, &host.workspace).await),
         "mcp_list_tools" => list_mcp_tools(&host.state, &host.workspace, &args).await,
         "mcp_call_tool" => call_mcp(&host.state, &host.workspace, &args).await,
@@ -841,7 +913,7 @@ fn arg(args: &Value, key: &str) -> String {
         .to_string()
 }
 
-async fn list_projects(state: &AppState, workspace: &str) -> Result<Value, String> {
+pub(crate) async fn list_projects(state: &AppState, workspace: &str) -> Result<Value, String> {
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT uuid, name, status, COALESCE(production_url, '') FROM projects WHERE workspace_uuid = $1 ORDER BY name LIMIT 50",
     )
@@ -1039,16 +1111,17 @@ pub(crate) async fn execute_routine(
     } else {
         routine.bot_id.clone()
     };
-    let host = LiveHost {
-        state: state.clone(),
-        user: user.to_string(),
+    let host = live_host(
+        state,
+        user,
         workspace,
-        thread_id: thread_id.clone(),
-        bot_id: bot_id.clone(),
+        thread_id.clone(),
+        bot_id.clone(),
         depth,
         policies,
-    };
-    let mut messages = vec![ChatMessage::system(system_prompt())];
+    )
+    .await;
+    let mut messages = vec![ChatMessage::system(bot_prompt(state, user, &bot_id).await)];
     if let Some(extra) = bot_instructions(state, &bot_id).await {
         messages.push(ChatMessage::system(format!("Consignes de ce bot :\n{extra}")));
     }
@@ -1823,7 +1896,7 @@ async fn compose_intro_reply(
     name: &str,
     instructions: &str,
 ) -> (String, Value) {
-    let mut messages = vec![ChatMessage::system(system_prompt())];
+    let mut messages = vec![ChatMessage::system(devforge_assistant::system_prompt())];
     let extra = instructions.trim();
     if !extra.is_empty() {
         messages.push(ChatMessage::system(format!("Consignes de ce bot :\n{extra}")));
@@ -1902,19 +1975,21 @@ async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String
         &crate::assistant_live::attachment_names(&rows[pos].attachments_json),
     );
     let instructions = bot_instructions(state, &bot_id).await.unwrap_or_default();
-    let mut messages = history_from_with(&rows[..pos], &instructions);
+    let prompt = bot_prompt(state, &user, &bot_id).await;
+    let mut messages = history_from_with(&rows[..pos], &instructions, &prompt);
     messages.push(ChatMessage::user(spoken.clone()));
     attach_memory(state, &user, &bot_id, &spoken, &mut messages).await;
     let policies = load_policies(state, &user).await;
-    let host = LiveHost {
-        state: state.clone(),
-        user: user.clone(),
+    let host = live_host(
+        state,
+        &user,
         workspace,
-        thread_id: thread_id.clone(),
-        bot_id: bot_id.clone(),
-        depth: 0,
+        thread_id.clone(),
+        bot_id.clone(),
+        0,
         policies,
-    };
+    )
+    .await;
     // Le client n'envoie jamais de modèle : la chaîne du compte est choisie ici.
     let (llm, _mode) = state.llm_for_user(&user).await;
     match Engine::default().run(llm.as_ref(), &host, messages).await {
@@ -1992,6 +2067,18 @@ pub(crate) fn policies_json(policies: &[ToolPolicy]) -> Value {
         "web_search",
         "web_fetch",
         "run_python",
+        "list_deployments",
+        "get_deployment_logs",
+        "get_container_logs",
+        "list_env_vars",
+        "upsert_env_var",
+        "list_project_domains",
+        "trigger_deploy",
+        "cancel_deployment",
+        "create_project",
+        "list_project_files",
+        "read_project_file",
+        "write_project_file",
     ];
     Value::Array(
         tools
@@ -2406,15 +2493,16 @@ async fn apply_decision(
     let result = if approved {
         let args: Value = serde_json::from_str(&arguments_json).unwrap_or_else(|_| json!({}));
         let policies = load_policies(state, user).await;
-        let host = LiveHost {
-            state: state.clone(),
-            user: user.to_string(),
-            workspace: workspace.clone(),
-            thread_id: thread_id.to_string(),
-            bot_id: bot_id.to_string(),
-            depth: 0,
+        let host = live_host(
+            state,
+            user,
+            workspace.clone(),
+            thread_id.to_string(),
+            bot_id.to_string(),
+            0,
             policies,
-        };
+        )
+        .await;
         host.call(&tool_name, args).await
     } else {
         json!({"ok": false, "denied": true, "error": "Refusé par l'utilisateur."})
@@ -2444,7 +2532,7 @@ async fn apply_decision(
     if approved {
         let mut messages: Vec<ChatMessage> = serde_json::from_str(&context_json).unwrap_or_default();
         if messages.is_empty() {
-            messages.push(ChatMessage::system(system_prompt()));
+            messages.push(ChatMessage::system(bot_prompt(state, user, bot_id).await));
         }
         messages.push(ChatMessage::tool_result(
             call_id,
@@ -2452,15 +2540,16 @@ async fn apply_decision(
             clip(&redact_json(&result).to_string(), 4000),
         ));
         let policies = load_policies(state, user).await;
-        let host = LiveHost {
-            state: state.clone(),
-            user: user.to_string(),
+        let host = live_host(
+            state,
+            user,
             workspace,
-            thread_id: thread_id.to_string(),
-            bot_id: bot_id.to_string(),
-            depth: 0,
+            thread_id.to_string(),
+            bot_id.to_string(),
+            0,
             policies,
-        };
+        )
+        .await;
         match Engine::default().run(llm.as_ref(), &host, messages).await {
             Ok(LoopOutcome::Done { reply, traces }) => {
                 let (visible, cards) = crate::assistant_live::split_cards(&reply);
@@ -2673,22 +2762,7 @@ pub(crate) async fn delete_bot_owned(
     .await
     .map_err(ApiError::from)?;
     if is_default.0 {
-        let other: Option<(String,)> = sqlx::query_as(
-            r#"SELECT id FROM assistant_bots WHERE user_uuid = $1 AND id <> $2
-               ORDER BY updated_at DESC LIMIT 1"#,
-        )
-        .bind(&idn.user)
-        .bind(&id)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(ApiError::from)?;
-        if let Some((other,)) = other {
-            sqlx::query("UPDATE assistant_bots SET is_default = TRUE, updated_at = now() WHERE id = $1")
-                .bind(&other)
-                .execute(&state.pool)
-                .await
-                .map_err(ApiError::from)?;
-        }
+        return Err(bad("Le bot principal ne peut pas être supprimé."));
     }
     let files: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM assistant_attachments WHERE user_uuid = $1 AND bot_id = $2",
@@ -3058,12 +3132,21 @@ fn one_line(text: &str, max: usize) -> String {
     clip(&flat, max)
 }
 
-/// Le bot épinglé passe devant. Sinon, le plus récemment actif.
+/// Le bot principal, puis l'épinglé, passent devant. Sinon, le plus récemment actif.
 fn arrange_bot_indices(pinned: &[bool], activity: &[String]) -> (Option<usize>, Vec<usize>) {
+    arrange_bot_indices_with_default(pinned, activity, &vec![false; pinned.len()])
+}
+
+fn arrange_bot_indices_with_default(
+    pinned: &[bool],
+    activity: &[String],
+    is_default: &[bool],
+) -> (Option<usize>, Vec<usize>) {
     let mut idx: Vec<usize> = (0..pinned.len()).collect();
     idx.sort_by(|a, b| {
-        pinned[*b]
-            .cmp(&pinned[*a])
+        is_default[*b]
+            .cmp(&is_default[*a])
+            .then_with(|| pinned[*b].cmp(&pinned[*a]))
             .then_with(|| activity[*b].cmp(&activity[*a]))
             .then_with(|| a.cmp(b))
     });
@@ -3084,6 +3167,9 @@ struct BotQuery {
     preview: String,
     activity: String,
     unread: bool,
+    is_default: bool,
+    project_id: String,
+    project_name: String,
 }
 
 fn bot_json(b: &BotQuery) -> Value {
@@ -3096,11 +3182,14 @@ fn bot_json(b: &BotQuery) -> Value {
         "unread": b.unread,
         "preview": one_line(&b.preview, 72),
         "updated_at": b.activity,
+        "is_default": b.is_default,
+        "project_id": if b.project_id.is_empty() { Value::Null } else { json!(b.project_id) },
+        "project_name": if b.project_name.is_empty() { Value::Null } else { json!(b.project_name) },
     })
 }
 
 async fn load_bot_rows(state: &AppState, user: &str) -> Result<Vec<BotQuery>, ApiError> {
-    let rows: Vec<(String, String, String, String, bool, String, String, bool)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, String, bool, String, String, bool, bool, String, String)> = sqlx::query_as(
         r#"SELECT b.id, b.name, b.shape, b.color, b.pinned,
                   COALESCE((
                     SELECT regexp_replace(m.content, '[[:space:]]+', ' ', 'g')
@@ -3124,7 +3213,10 @@ async fn load_bot_rows(state: &AppState, user: &str) -> Result<Vec<BotQuery>, Ap
                     WHERE t.bot_id = b.id
                       AND m.role = 'assistant'
                       AND (b.last_read_at IS NULL OR m.created_at > b.last_read_at)
-                  )
+                  ),
+                  b.is_default,
+                  COALESCE(b.project_id, ''),
+                  COALESCE((SELECT p.name FROM projects p WHERE p.uuid = b.project_id), '')
            FROM assistant_bots b
            WHERE b.user_uuid = $1"#,
     )
@@ -3143,6 +3235,9 @@ async fn load_bot_rows(state: &AppState, user: &str) -> Result<Vec<BotQuery>, Ap
             preview: r.5,
             activity: r.6,
             unread: r.7,
+            is_default: r.8,
+            project_id: r.9,
+            project_name: r.10,
         })
         .collect())
 }
@@ -3151,7 +3246,8 @@ async fn lobby(state: &AppState, idn: &Identity) -> Result<Value, ApiError> {
     let rows = load_bot_rows(state, &idn.user).await?;
     let pinned: Vec<bool> = rows.iter().map(|b| b.pinned).collect();
     let activity: Vec<String> = rows.iter().map(|b| b.activity.clone()).collect();
-    let (featured_at, rest) = arrange_bot_indices(&pinned, &activity);
+    let defaults: Vec<bool> = rows.iter().map(|b| b.is_default).collect();
+    let (featured_at, rest) = arrange_bot_indices_with_default(&pinned, &activity, &defaults);
     let account: Option<(String, String)> = sqlx::query_as(
         "SELECT COALESCE(name, ''), COALESCE(email, '') FROM users WHERE uuid = $1",
     )
@@ -3269,7 +3365,7 @@ pub(crate) async fn ensure_user_bot(state: &AppState, idn: &Identity) -> Result<
     let id = match existing {
         Some((id,)) => id,
         None => {
-            insert_bot(state, idn, "Assistant", "pebble", "teal", true, true).await?
+            insert_bot(state, idn, "DevForge", "pebble", "teal", true, true).await?
         }
     };
     sqlx::query(
@@ -3306,15 +3402,24 @@ pub(crate) async fn ensure_user_bot(state: &AppState, idn: &Identity) -> Result<
 }
 
 pub(crate) async fn pin_only(state: &AppState, user: &str, id: &str) -> Result<(), ApiError> {
-    sqlx::query("UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE user_uuid = $1")
-        .bind(user)
-        .execute(&state.pool)
-        .await
-        .map_err(ApiError::from)?;
+    sqlx::query(
+        "UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE user_uuid = $1 AND is_default = FALSE",
+    )
+    .bind(user)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
     sqlx::query(
         "UPDATE assistant_bots SET pinned = TRUE, updated_at = now() WHERE id = $1 AND user_uuid = $2",
     )
     .bind(id)
+    .bind(user)
+    .execute(&state.pool)
+    .await
+    .map_err(ApiError::from)?;
+    sqlx::query(
+        "UPDATE assistant_bots SET pinned = TRUE, updated_at = now() WHERE user_uuid = $1 AND is_default = TRUE",
+    )
     .bind(user)
     .execute(&state.pool)
     .await
@@ -3420,6 +3525,22 @@ async fn open_bot(
     Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
 }
 
+async fn open_project_bot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(uuid): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let idn = auth(&state, &headers).await?;
+    ensure_user_bot(&state, &idn).await?;
+    let id = crate::assistant_apps::ensure_project_bot(&state, &idn, &uuid).await?;
+    let thread = match latest_thread_for_bot(&state, &idn, &id).await? {
+        Some(t) => t,
+        None => insert_thread(&state, &idn, &id).await?,
+    };
+    mark_bot_read(&state, &id).await;
+    Ok(Json(json!({"data": payload(&state, &idn, &thread.id).await?})))
+}
+
 async fn update_bot(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3461,12 +3582,14 @@ async fn update_bot(
     if body.pinned == Some(true) {
         pin_only(&state, &idn.user, &id).await?;
     } else if body.pinned == Some(false) {
-        sqlx::query("UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE id = $1 AND user_uuid = $2")
-            .bind(&id)
-            .bind(&idn.user)
-            .execute(&state.pool)
-            .await
-            .map_err(ApiError::from)?;
+        sqlx::query(
+            "UPDATE assistant_bots SET pinned = FALSE, updated_at = now() WHERE id = $1 AND user_uuid = $2 AND is_default = FALSE",
+        )
+        .bind(&id)
+        .bind(&idn.user)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::from)?;
     }
     if let Some(raw) = body.instructions.as_deref() {
         let instructions = clean_bot_instructions(raw).map_err(bad)?;
@@ -3491,6 +3614,7 @@ pub fn routine_is_due(next_run_at: Option<&str>, now: chrono::DateTime<chrono::U
 #[cfg(test)]
 mod due_tests {
     use super::{arrange_bot_indices, bot_color, bot_shape, clean_bot_name, one_line, routine_is_due};
+    use serde_json::json;
 
     #[test]
     fn a_routine_without_a_next_run_is_due() {
@@ -3576,7 +3700,7 @@ mod due_tests {
         .unwrap();
         assert_eq!(
             bot,
-            ("Assistant".into(), "pebble".into(), "teal".into(), true, true, true)
+            ("DevForge".into(), "pebble".into(), "teal".into(), true, true, true)
         );
         let thread_bot: (String,) =
             sqlx::query_as("SELECT bot_id FROM assistant_threads WHERE id = 't1'")
@@ -3830,5 +3954,99 @@ mod due_tests {
         assert!(prompt.contains("last_error"), "{prompt}");
         assert!(prompt.contains("connect_mcp"), "{prompt}");
         assert!(prompt.contains("mcp_list_servers"), "{prompt}");
+        let platform = devforge_assistant::system_prompt_for(devforge_assistant::BotScope::Platform, "");
+        assert!(platform.contains("bot principal"), "{platform}");
+        let app = devforge_assistant::system_prompt_for(devforge_assistant::BotScope::App, "Vigie");
+        assert!(app.contains("Vigie"), "{app}");
+    }
+
+    #[tokio::test]
+    async fn project_id_migration_keeps_existing_bots_and_opens_an_app_bot_once() {
+        let pool = devforge_database::ephemeral_pg().await;
+        crate::db::migrate(&pool).await.expect("schéma");
+        super::migrate(&pool).await.expect("assistant");
+        sqlx::query(
+            "INSERT INTO assistant_bots (id, user_uuid, workspace_uuid, name, pinned, is_default) VALUES ('b-main', 'u1', 'w1', 'DevForge', TRUE, TRUE)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_threads (id, user_uuid, workspace_uuid, title, bot_id) VALUES ('t-main', 'u1', 'w1', 'Principal', 'b-main')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO assistant_messages (id, thread_id, role, content) VALUES ('m-keep', 't-main', 'user', 'souviens-toi')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        super::migrate(&pool).await.expect("rejeu");
+        let kept: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assistant_messages WHERE id = 'm-keep'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(kept.0, 1);
+        let col: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'assistant_bots' AND column_name = 'project_id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(col.0, 1);
+
+        let state = crate::state::AppState::for_tests(pool.clone()).await;
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO projects (uuid, name, slug, status, workspace_uuid, created_at, updated_at) VALUES ('p-vigie', 'Vigie', 'vigie', 'ready', 'w1', $1, $1)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let idn = super::identity("u1", "w1");
+        let first = crate::assistant_apps::ensure_project_bot(&state, &idn, "p-vigie")
+            .await
+            .unwrap_or_else(|e| panic!("création: {}", e.message));
+        let second = crate::assistant_apps::ensure_project_bot(&state, &idn, "p-vigie")
+            .await
+            .unwrap_or_else(|e| panic!("idempotent: {}", e.message));
+        assert_eq!(first, second);
+        let row: (String, String) = sqlx::query_as(
+            "SELECT name, COALESCE(project_id, '') FROM assistant_bots WHERE id = $1",
+        )
+        .bind(&first)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "Vigie");
+        assert_eq!(row.1, "p-vigie");
+        let scope = crate::assistant_apps::load_scope(&state, "u1", &first).await;
+        assert_eq!(scope.scope, devforge_assistant::BotScope::App);
+        let main = crate::assistant_apps::load_scope(&state, "u1", "b-main").await;
+        assert_eq!(main.scope, devforge_assistant::BotScope::Platform);
+        let names: Vec<_> = crate::assistant_apps::definitions(main.scope)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(names.iter().any(|n| n == "trigger_deploy"));
+        assert!(names.iter().any(|n| n == "get_container_logs"));
+        assert!(names.iter().any(|n| n == "list_env_vars"));
+        let listed = super::list_projects(&state, "w1").await.unwrap();
+        assert_eq!(listed["ok"], true);
+        let deps = crate::assistant_apps::dispatch(
+            &state,
+            "w1",
+            &main,
+            "list_deployments",
+            json!({"project_uuid": "p-vigie"}),
+        )
+        .await
+        .expect("outil plateforme");
+        assert_eq!(deps["ok"], true);
+        let denied = super::delete_bot_owned(&state, &idn, "b-main").await;
+        assert!(denied.is_err());
     }
 }

@@ -41,13 +41,14 @@ function AppCard({
   const node = nodeShortLabel(nodes, project.server_id);
 
   return (
+    <div class="flex h-full min-h-[12.5rem] w-full min-w-0 flex-col overflow-hidden rounded-2xl bg-[#1c1c1e] ring-1 ring-transparent transition-[background-color,box-shadow,ring-color] duration-200 hover:bg-[#252528] hover:ring-white/15 hover:shadow-[0_12px_40px_rgb(0_0_0/0.35)]">
     <a
       href={`/app/projects/view?uuid=${encodeURIComponent(project.uuid)}`}
-      class="group flex aspect-square h-full w-full min-w-0 cursor-pointer flex-col overflow-hidden items-center justify-center gap-2 rounded-2xl bg-[#1c1c1e] px-2.5 py-3 ring-1 ring-transparent transition-[background-color,box-shadow,ring-color] duration-200 hover:bg-[#252528] hover:ring-white/15 hover:shadow-[0_12px_40px_rgb(0_0_0/0.35)] sm:gap-3 sm:px-3 sm:py-4"
+      class="group flex min-h-0 flex-1 cursor-pointer flex-col items-center justify-center gap-2 px-2.5 pt-3 sm:gap-3 sm:px-3 sm:pt-4"
       animate={motion(settleIn(Math.min(index * 0.05, 0.32)), interactiveLift())}
     >
         <div class="relative">
-          <AppIcon project={project} statusTone={status.tone} class="group-hover:scale-[1.03]" />
+          <AppIcon project={project} statusTone={status.tone} size="md" class="group-hover:scale-[1.03]" />
 
           <span
             class={cn(
@@ -76,6 +77,14 @@ function AppCard({
           </div>
         </div>
     </a>
+    <a
+      href={`/app/assistant?project=${encodeURIComponent(project.uuid)}`}
+      class="mx-2 mb-2 inline-flex min-h-9 items-center justify-center rounded-xl bg-white/12 text-xs font-semibold text-white ring-1 ring-white/20 transition-colors hover:bg-white/20"
+      aria-label={`Ouvrir le bot de ${project.name}`}
+    >
+      Bot
+    </a>
+    </div>
   );
 }
 
@@ -426,6 +435,7 @@ export function HomePage() {
                 index={groups.length + solo.length}
                 label="Nouvelle application"
                 lines={3}
+                layout="auto"
                 onClick={() => openWizard('choice')}
               />
             )}

@@ -222,6 +222,16 @@ export function ProjectWorkspace({ projectUuid, project, builderMode, builderAge
     />
   );
 
+  useEffect(() => {
+    if (view === 'chat' && typeof window !== 'undefined') {
+      window.location.replace(`/app/assistant?project=${encodeURIComponent(projectUuid)}`);
+    }
+  }, [view, projectUuid]);
+
+  if (view === 'chat') {
+    return <p class="p-8 text-sm text-[var(--color-ink-muted)]">Ouverture du bot…</p>;
+  }
+
   if (view === 'hub') {
     const running = previewStatus === 'running';
     const cst = correctionsStatus(corrections);
@@ -267,12 +277,11 @@ export function ProjectWorkspace({ projectUuid, project, builderMode, builderAge
           />
           <HubTile
             index={3}
-            title="Braise"
+            title="Bot"
             icon={<MessageSquare size={26} aria-hidden />}
-            description="Fils de travail et workers"
+            description="Ouvrir le bot de l’app"
             onClick={() => {
-              setView('chat');
-              setQuery((u) => u.searchParams.set('view', 'chat'));
+              window.location.href = `/app/assistant?project=${encodeURIComponent(projectUuid)}`;
             }}
           />
         </HubGrid>

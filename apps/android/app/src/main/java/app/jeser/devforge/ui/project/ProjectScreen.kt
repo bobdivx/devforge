@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LocalFireDepartment
@@ -147,6 +148,7 @@ fun ProjectScreen(
     modifier: Modifier = Modifier,
     initialSheet: ProjectSheet = ProjectSheet.None,
     initialDraftPath: String? = null,
+    onOpenBot: () -> Unit = {},
 ) {
     var sheet by rememberSaveable { mutableStateOf(initialSheet) }
     var draftPath by rememberSaveable { mutableStateOf<String?>(initialDraftPath) }
@@ -232,7 +234,7 @@ fun ProjectScreen(
                     // Colonne gauche du grand écran (400 dp) : icônes seules, comme sur téléphone.
                     val labels = maxWidth >= 600.dp && !wide
                     val narrowCols = if (maxWidth >= 600.dp) 4 else 2
-                    val overview: @Composable (Int, Boolean) -> Unit = { cols, showBraise ->
+                    val overview: @Composable (Int) -> Unit = { cols ->
                         StatusCard(state)
                         ActionBar(
                             state,
@@ -252,8 +254,8 @@ fun ProjectScreen(
                         ProjectTiles(
                             state,
                             cols = cols,
-                            showBraise = showBraise,
-                            onBraise = { sheet = ProjectSheet.Chat },
+                            showBot = true,
+                            onBot = onOpenBot,
                             onPlaybooks = { actions.onOpenPlaybooks(); sheet = ProjectSheet.Playbooks },
                             onWorkspace = openCorrections,
                             onPreview = actions.onOpenPreview,
@@ -261,26 +263,13 @@ fun ProjectScreen(
                             onSettings = { sheet = ProjectSheet.Details },
                         )
                     }
-                    if (wide) {
-                        // Grand écran : vue d'ensemble à gauche, Braise toujours visible à droite.
-                        Row(Modifier.fillMaxSize()) {
-                            Column(
-                                Modifier.width(400.dp).fillMaxHeight().verticalScroll(rememberScrollState())
-                                    .padding(start = 20.dp, end = 16.dp, bottom = 16.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                            ) { overview(3, false) }
-                            VerticalDivider(color = DfColors.Line)
-                            ChatPane(state, input, { input = it }, actions, onNewFeature = { sheet = ProjectSheet.NewFeature }, modifier = Modifier.weight(1f))
-                        }
-                    } else {
-                        // Téléphone / tablette : statut, barre d'actions, tuiles. Chaque tuile ouvre une feuille.
-                        val side = if (maxWidth >= 600.dp) 24.dp else 16.dp
-                        Column(
-                            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                                .padding(horizontal = side).padding(bottom = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
-                        ) { overview(narrowCols, true) }
-                    }
+                    val side = if (maxWidth >= 600.dp) 24.dp else 16.dp
+                    val cols = if (wide) 3 else narrowCols
+                    Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                            .padding(horizontal = side).padding(bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) { overview(cols) }
                 }
             }
         }
@@ -326,12 +315,12 @@ fun ProjectScreen(
                 onDismiss = close,
                 onDraft = { draftFromWorkspace = true; openDraft() },
                 onPreview = { actions.onOpenPreview(); close() },
-                onBraise = { sheet = ProjectSheet.Chat },
+                onBraise = onOpenBot,
             )
             ProjectSheet.Draft -> DraftSheet(
                 state,
                 onDismiss = { if (draftFromWorkspace) { draftFromWorkspace = false; sheet = ProjectSheet.Workspace } else close() },
-                onOpenDiscussion = { sheet = ProjectSheet.Chat },
+                onOpenDiscussion = { onOpenBot() },
                 onOpenFile = { p -> draftPath = p; fileFromCorrections = false; sheet = ProjectSheet.DraftFile },
                 onValidate = { actions.onDraftValidatedSeen(); sheet = ProjectSheet.DraftValidate },
                 onDiscard = { sheet = ProjectSheet.DraftDiscard },
@@ -377,13 +366,8 @@ fun ProjectScreen(
                 onDismiss = { sheet = ProjectSheet.Draft },
                 onConfirm = { actions.onDraftDiscard { sheet = ProjectSheet.None } },
             )
-            // Braise dans la zone de contenu : la barre du bas reste visible, la saisie juste au-dessus.
-            ProjectSheet.Chat -> NavSheet(onDismissRequest = close) {
-                ChatPane(
-                    state, input, { input = it }, actions,
-                    onNewFeature = { sheet = ProjectSheet.NewFeature },
-                    modifier = Modifier.fillMaxHeight().padding(horizontal = 4.dp),
-                )
+            ProjectSheet.Chat -> {
+                LaunchedEffect(Unit) { onOpenBot() }
             }
             ProjectSheet.None -> Unit
         }
@@ -587,13 +571,13 @@ private data class TileSpec(
     val onClick: () -> Unit,
 )
 
-/** Braise, Workspace, Déploiements, Paramètres : chaque tuile ouvre sa feuille (jamais de détail sous la grille). */
+/** Bot, Workspace, Déploiements, Paramètres : chaque tuile ouvre sa feuille (jamais de détail sous la grille). */
 @Composable
 fun ProjectTiles(
     state: ProjectUiState,
     cols: Int,
-    showBraise: Boolean,
-    onBraise: () -> Unit,
+    showBot: Boolean,
+    onBot: () -> Unit,
     onWorkspace: () -> Unit,
     onDeploys: () -> Unit,
     onSettings: () -> Unit,
@@ -603,10 +587,10 @@ fun ProjectTiles(
     val draft = state.draft
     val latest = state.latest
     val tiles = buildList {
-        if (showBraise) {
+        if (showBot) {
             val waiting = state.waitingSpecs.isNotEmpty()
-            add(TileSpec("braise", "Braise", if (waiting) "Attend ton OK" else "Discuter, faire évoluer", Icons.Filled.LocalFireDepartment,
-                if (waiting) DfColors.Warn else DfColors.Accent, waiting, onBraise))
+            add(TileSpec("bot", "Bot", if (waiting) "Attend ton OK" else "Discuter, faire évoluer", Icons.Filled.Chat,
+                if (waiting) DfColors.Warn else DfColors.Accent, waiting, onBot))
         }
         val cur = state.corrections?.current
         val alert = cur != null && cur.stage in setOf("proposed", "conflict", "failed")

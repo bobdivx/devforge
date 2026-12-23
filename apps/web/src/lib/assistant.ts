@@ -99,6 +99,9 @@ export type AssistantBot = {
   unread: boolean;
   preview: string;
   updated_at: string;
+  is_default?: boolean;
+  project_id?: string | null;
+  project_name?: string | null;
 };
 
 export type AssistantAccount = {
@@ -195,6 +198,18 @@ const TOOL_LABELS: Record<string, string> = {
   web_search: 'Recherche web',
   web_fetch: 'Lecture d’une page',
   run_python: 'Calcul Python',
+  list_deployments: 'Lister les déploiements',
+  get_deployment_logs: 'Logs de déploiement',
+  get_container_logs: 'Logs du conteneur',
+  list_env_vars: 'Lister les variables',
+  upsert_env_var: 'Modifier une variable',
+  list_project_domains: 'Lister les domaines',
+  trigger_deploy: 'Déployer',
+  cancel_deployment: 'Annuler un déploiement',
+  create_project: 'Créer une application',
+  list_project_files: 'Lister les fichiers',
+  read_project_file: 'Lire un fichier',
+  write_project_file: 'Écrire un fichier',
 };
 
 /** Libellé français d'un outil. Une clé `serveur:outil` reste lisible telle quelle. */
@@ -228,7 +243,10 @@ export function filterBots(bots: AssistantBot[], query: string): AssistantBot[] 
   const q = query.trim().toLowerCase();
   if (!q) return bots;
   return bots.filter(
-    (bot) => bot.name.toLowerCase().includes(q) || bot.preview.toLowerCase().includes(q),
+    (bot) =>
+      bot.name.toLowerCase().includes(q) ||
+      bot.preview.toLowerCase().includes(q) ||
+      (bot.project_name || '').toLowerCase().includes(q),
   );
 }
 

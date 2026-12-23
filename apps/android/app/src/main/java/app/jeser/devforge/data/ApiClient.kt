@@ -471,6 +471,14 @@ class ApiClient(
     suspend fun assistantOpenBot(id: String): AssistantHome =
         get("/assistant/bots/${enc(id)}", DataEnvelope.serializer(AssistantHome.serializer())).data
 
+    suspend fun assistantOpenProjectBot(projectUuid: String): AssistantHome =
+        send(
+            "POST",
+            "/assistant/projects/${enc(projectUuid)}/bot",
+            buildJsonObject { },
+            DataEnvelope.serializer(AssistantHome.serializer()),
+        ).data
+
     suspend fun assistantPinBot(id: String): AssistantLobby =
         send(
             "PATCH",

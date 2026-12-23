@@ -11,7 +11,6 @@ import { projectStatusMeta, projectSyncMeta } from '../lib/status';
 import { AppIcon, statusDotClass } from './AppIcon';
 import { AppShell } from './AppShell';
 import { ProjectAgentsHub } from './ProjectAgentsHub';
-import { ProjectHome } from './ProjectHome';
 import { WakeLogPanel } from './WakeLogPanel';
 import { StatusBadge } from './StatusBadge';
 import { DeployLogSheet } from './DeployLogSheet';
@@ -275,49 +274,16 @@ export function ProjectDetailPage(props: Props) {
 
   const isHome = tab === 'home';
 
+  useEffect(() => {
+    if (isHome && uuid && typeof window !== 'undefined') {
+      window.location.replace(`/app/assistant?project=${encodeURIComponent(uuid)}`);
+    }
+  }, [isHome, uuid]);
+
   if (isHome) {
     return (
       <AppShell active="projects" sideNavLabel="" wide hideHeaderOnMobile>
-        {error && !project && !loading ? (
-          <ProjectLoadError error={error} onRetry={() => setReloadKey((k) => k + 1)} />
-        ) : (
-        <>
-        {error && (
-          <Alert tone="warn" class="mb-4">
-            {error}
-          </Alert>
-        )}
-        <ProjectHome
-          uuid={uuid}
-          project={project}
-          deployments={deployments}
-          loading={loading}
-          onDeployments={(d) => setDeployments(d)}
-          onNewFeature={() => setFeatureOpen(true)}
-          onOpenRules={() => setRulesModalOpen(true)}
-          groupSwitcher={
-            project?.group_uuid ? (
-              <GroupSiblingSwitcher
-                projectUuid={uuid}
-                groupUuid={project.group_uuid}
-                groupName={project.group_name}
-              />
-            ) : null
-          }
-        />
-        <ProjectRulesModal
-          open={rulesModalOpen}
-          onClose={() => setRulesModalOpen(false)}
-          projectUuid={uuid}
-          projectName={project?.name}
-        />
-        <ProjectSpecsModal
-          projectUuid={uuid}
-          open={featureOpen}
-          onClose={() => setFeatureOpen(false)}
-        />
-        </>
-        )}
+        <p class="p-8 text-sm text-[var(--color-ink-muted)]">Ouverture du bot…</p>
       </AppShell>
     );
   }
@@ -1169,10 +1135,10 @@ function ProjectOverview({
   const deployItem = byKey('deploy');
   const tiles: Array<{ key: string; title: string; description: string; href?: string; onClick?: () => void; icon: ComponentChildren; badge?: ComponentChildren }> = [
     {
-      key: 'braise',
-      title: 'Braise',
+      key: 'bot',
+      title: 'Bot',
       description: 'Discuter et faire évoluer l’app',
-      href: `${base}&tab=home`,
+      href: `/app/assistant?project=${encodeURIComponent(uuid)}`,
       icon: <HealthIcon kind="chat" tone="ok" />,
     },
     ...(workspaceEnabled

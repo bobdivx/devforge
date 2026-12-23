@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -40,7 +39,6 @@ import app.jeser.devforge.ui.assistant.AssistantScreen
 import app.jeser.devforge.ui.assistant.AssistantViewModel
 import app.jeser.devforge.ui.apps.AppsUiState
 import app.jeser.devforge.ui.apps.AppsViewModel
-import app.jeser.devforge.ui.hub.BraiseScreen
 import app.jeser.devforge.ui.hub.HubUiState
 import app.jeser.devforge.ui.hub.HubViewModel
 import app.jeser.devforge.ui.hub.SettingsScreen
@@ -60,13 +58,12 @@ import app.jeser.devforge.ui.project.ProjectViewModel
 import app.jeser.devforge.ui.theme.DfColors
 
 /** Onglets de la navigation principale. */
-/** Apps · Assistant · Braise · Réglages. Pas de menu latéral : quatre entrées dans la barre. */
-enum class HomeTab(val label: String) { Apps("Apps"), Assistant("Assistant"), Braise("Braise"), Settings("Réglages") }
+/** Apps · Bots · Réglages. Pas de menu latéral : trois entrées dans la barre. */
+enum class HomeTab(val label: String) { Apps("Apps"), Bots("Bots"), Settings("Réglages") }
 
 private fun HomeTab.icon(): ImageVector = when (this) {
     HomeTab.Apps -> Icons.Filled.GridView
-    HomeTab.Assistant -> Icons.Filled.Chat
-    HomeTab.Braise -> Icons.Filled.LocalFireDepartment
+    HomeTab.Bots -> Icons.Filled.Chat
     HomeTab.Settings -> Icons.Filled.Settings
 }
 
@@ -107,8 +104,7 @@ fun HomeRoot(
     LaunchedEffect(tab) {
         when (tab) {
             HomeTab.Apps -> Unit
-            HomeTab.Assistant -> Unit
-            HomeTab.Braise -> hubVm.refreshConversations()
+            HomeTab.Bots -> Unit
             HomeTab.Settings -> hubVm.refreshSettings()
         }
     }
@@ -131,13 +127,23 @@ fun HomeRoot(
             receiptsOpen = false
             watchesOpen = false
             onSelect(null)
-            tab = HomeTab.Assistant
+            tab = HomeTab.Bots
             onAssistantOpened()
         }
     }
     var pendingAssistantBot by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingProjectBot by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(openAssistantBot) {
         if (!openAssistantBot.isNullOrBlank()) pendingAssistantBot = openAssistantBot
+    }
+    fun openProjectBot(uuid: String) {
+        draftFor = null
+        memoryOpen = false
+        receiptsOpen = false
+        watchesOpen = false
+        onSelect(null)
+        pendingProjectBot = uuid
+        tab = HomeTab.Bots
     }
     // Écran plein (app, mémoire) : la barre Apps / Braise / Réglages reste visible dessous.
     val screen: (@Composable (Modifier) -> Unit)? = when {
@@ -149,6 +155,7 @@ fun HomeRoot(
                     onBack = { draftFor = null; onSelect(null) },
                     onChanged = { appsVm.refresh(); hubVm.refreshConversations() },
                     openDraft = draftFor == selected,
+                    onOpenBot = { openProjectBot(selected) },
                 )
             }
         }
@@ -183,6 +190,7 @@ fun HomeRoot(
         hub = hub,
         onRefreshApps = { appsVm.refresh() },
         onOpen = { draftFor = null; if (it.isBlank()) watchesOpen = true else onSelect(it) },
+        onOpenBot = { openProjectBot(it) },
         onOpenDraft = { draftFor = it; onSelect(it) },
         onNoticeShown = appsVm::noticeShown,
         onRefreshBraise = hubVm::refreshConversations,
@@ -205,10 +213,12 @@ fun HomeRoot(
         onSignOut = onSignOut,
         graph = graph,
         openAssistantBot = pendingAssistantBot,
+        openProjectBot = pendingProjectBot,
         onAssistantBotOpened = {
             pendingAssistantBot = null
             onAssistantBotOpened()
         },
+        onProjectBotOpened = { pendingProjectBot = null },
     )
 }
 
@@ -221,6 +231,7 @@ fun HomeShell(
     hub: HubUiState,
     onRefreshApps: () -> Unit = {},
     onOpen: (String) -> Unit = {},
+    onOpenBot: (String) -> Unit = {},
     onOpenDraft: (String) -> Unit = onOpen,
     onNoticeShown: () -> Unit = {},
     onRefreshBraise: () -> Unit = {},
@@ -238,37 +249,39 @@ fun HomeShell(
     /** Écran ouvert par-dessus l'onglet (page d'app, mémoire…) ; la navigation reste visible. */
     screen: (@Composable (Modifier) -> Unit)? = null,
     openAssistantBot: String? = null,
+    openProjectBot: String? = null,
     onAssistantBotOpened: () -> Unit = {},
+    onProjectBotOpened: () -> Unit = {},
 ) {
     var assistantImmersive by rememberSaveable { mutableStateOf(false) }
     val badges = mapOf(
-        HomeTab.Assistant to hub.alerts.count { it.kind.startsWith("assistant_") },
-        HomeTab.Braise to hub.waiting.size,
+        HomeTab.Bots to (hub.alerts.count { it.kind.startsWith("assistant_") } + hub.waiting.size),
         HomeTab.Settings to if (hub.updateAvailable) 1 else 0,
     )
     val content: @Composable (Modifier) -> Unit = screen ?: { m ->
         Box(m) {
             when (tab) {
                 HomeTab.Apps -> AppsScreen(
-                    state = apps, onRefresh = onRefreshApps, onOpen = onOpen,
+                    state = apps, onRefresh = onRefreshApps, onOpen = onOpen, onOpenBot = onOpenBot,
                     modifier = Modifier.fillMaxSize(), onNoticeShown = onNoticeShown, initialInboxOpen = initialInboxOpen,
                 )
-                HomeTab.Assistant -> {
+                HomeTab.Bots -> {
                     val g = graph
                     if (g == null) {
-                        Text("Assistant", color = DfColors.InkMuted, modifier = Modifier.padding(24.dp))
+                        Text("Bots", color = DfColors.InkMuted, modifier = Modifier.padding(24.dp))
                     } else {
                         AssistantRoute(
                             g,
                             onOpenMemory = onOpenMemory,
                             onImmersive = { assistantImmersive = it },
                             openBotId = openAssistantBot,
+                            openProjectUuid = openProjectBot,
                             onBotOpened = onAssistantBotOpened,
+                            onProjectBotOpened = onProjectBotOpened,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
                 }
-                HomeTab.Braise -> BraiseScreen(hub, onRefresh = onRefreshBraise, onOpen = onOpen, onOpenDraft = onOpenDraft)
                 HomeTab.Settings -> SettingsScreen(
                     hub, apps.me, onToggle = onToggleNotif, onOpenSystemNotif = onOpenSystemNotif,
                     onUpdate = onUpdate, onOpenWeb = onOpenWeb, onOpenMemory = onOpenMemory, onOpenReceipts = onOpenReceipts, onOpenWatches = onOpenWatches, onSignOut = onSignOut,
@@ -276,7 +289,7 @@ fun HomeShell(
             }
         }
     }
-    val immersive = tab == HomeTab.Assistant && assistantImmersive
+    val immersive = tab == HomeTab.Bots && assistantImmersive
     MainNavFrame(tab = tab, onTab = onTab, badges = badges, hideBottomBar = immersive, content = content)
 }
 
@@ -366,7 +379,9 @@ private fun AssistantRoute(
     onOpenMemory: () -> Unit,
     onImmersive: (Boolean) -> Unit = {},
     openBotId: String? = null,
+    openProjectUuid: String? = null,
     onBotOpened: () -> Unit = {},
+    onProjectBotOpened: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val vm: AssistantViewModel = viewModel(factory = viewModelFactory { initializer { AssistantViewModel(graph) } })
@@ -386,6 +401,11 @@ private fun AssistantRoute(
         val id = openBotId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         vm.openBot(id)
         onBotOpened()
+    }
+    LaunchedEffect(openProjectUuid) {
+        val uuid = openProjectUuid?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        vm.openProjectBot(uuid)
+        onProjectBotOpened()
     }
     LaunchedEffect(state.pane) {
         onImmersive(state.pane == AssistantPane.Chat || state.pane == AssistantPane.Create)
@@ -489,7 +509,7 @@ private fun WatchesRoute(graph: AppGraph, onBack: () -> Unit) {
 }
 
 @Composable
-private fun ProjectRoute(graph: AppGraph, uuid: String, onBack: (() -> Unit)?, onChanged: () -> Unit, openDraft: Boolean = false) {
+private fun ProjectRoute(graph: AppGraph, uuid: String, onBack: (() -> Unit)?, onChanged: () -> Unit, openDraft: Boolean = false, onOpenBot: () -> Unit = {}) {
     val vm: ProjectViewModel = viewModel(
         key = "project:$uuid",
         factory = viewModelFactory { initializer { ProjectViewModel(graph, uuid) } },
@@ -546,6 +566,7 @@ private fun ProjectRoute(graph: AppGraph, uuid: String, onBack: (() -> Unit)?, o
             onUndoShown = vm::undoShown,
         ),
         initialSheet = if (openDraft) ProjectSheet.Corrections else ProjectSheet.None,
+        onOpenBot = onOpenBot,
     )
 }
 

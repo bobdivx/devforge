@@ -566,7 +566,9 @@ export function ChatView({
           <MenuRow label="Rechercher dans la conversation" icon="search" onClick={() => { buzz(); setMore(false); setSheet('search'); }} />
           <MenuRow label="Bibliothèque" icon="folder" onClick={() => { buzz(); void openLibrary(); }} />
           <MenuRow label="Partager comme modèle…" icon="share" onClick={() => void share()} />
-          <MenuRow label="Supprimer" icon="trash" danger onClick={() => { buzz(); setMore(false); setSheet('confirm'); }} />
+          {!home.bot?.is_default && (
+            <MenuRow label="Supprimer" icon="trash" danger onClick={() => { buzz(); setMore(false); setSheet('confirm'); }} />
+          )}
         </div>
       )}
 
