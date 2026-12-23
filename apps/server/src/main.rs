@@ -84,11 +84,11 @@ mod runner_routes;
 mod runner_store;
 mod secret_box;
 mod security;
-mod static_web;
 mod spec_routes;
 mod sso;
 mod sso_routes;
 mod state;
+mod static_web;
 mod token_routes;
 mod tray;
 mod update_routes;
@@ -489,13 +489,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(middleware::from_fn(security::static_cache_headers))
         .layer(security::cors_layer())
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
     // Front Astro : `web/` à côté du programme, share/devforge (Flatpak), ou DEVFORGE_STATIC_DIR.
     if let Some(root) = paths::web_dir() {
         tracing::info!(path = %root.display(), "serving static web assets");
         app = static_web::with_static_dir(app, &root);
     }
+    let mcp_shutdown = state.mcp.clone();
     serve_http(app, "server").await?;
+    mcp_shutdown.shutdown().await;
     Ok(())
 }

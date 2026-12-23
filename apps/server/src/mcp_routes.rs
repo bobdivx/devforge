@@ -102,6 +102,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/mcp/servers/{id}", delete(delete_mcp_server))
         .route("/api/v1/mcp/servers/{id}/tools", get(list_mcp_remote_tools))
         .route("/api/v1/mcp/servers/{id}/test", post(test_mcp_server))
+        .route("/api/v1/mcp/servers/{id}/runtime", get(mcp_stdio_runtime))
+        .route("/api/v1/mcp/servers/{id}/restart", post(restart_mcp_stdio))
         .route(
             "/api/v1/mcp/servers/{id}/resources",
             get(list_mcp_resources),
@@ -175,12 +177,8 @@ async fn probe_mcp_url(
     Json(body): Json<ProbeBody>,
 ) -> Result<Json<Value>, ApiError> {
     let _ = workspace_uuid(&state, &headers).await?;
-    let result = devforge_mcp::probe_remote(
-        &body.url,
-        body.headers,
-        body.transport.as_deref(),
-    )
-    .await;
+    let result =
+        devforge_mcp::probe_remote(&body.url, body.headers, body.transport.as_deref()).await;
     let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
     if let Some(obj) = value.as_object_mut() {
         obj.remove("headers");
@@ -236,6 +234,30 @@ async fn import_mcp_json(
             persist_mcp(&state, &cfg).await?;
             imported.push(cfg.public_view());
         }
+        for local in &parsed.stdio {
+            let cfg = state
+                .mcp
+                .clients
+                .upsert(devforge_mcp::McpServerConfig {
+                    name: local.name.clone(),
+                    enabled: true,
+                    catalog_id: Some("custom".into()),
+                    workspace_uuid: ws.clone(),
+                    transport: "stdio".into(),
+                    command: if local.command.trim().is_empty() {
+                        None
+                    } else {
+                        Some(local.command.clone())
+                    },
+                    args: local.args.clone(),
+                    env: local.env.clone(),
+                    docker_image: local.docker_image.clone(),
+                    ..Default::default()
+                })
+                .await;
+            persist_mcp(&state, &cfg).await?;
+            imported.push(cfg.public_view());
+        }
     }
     Ok(Json(json!({
         "data": {
@@ -246,9 +268,17 @@ async fn import_mcp_json(
                 "transport": r.transport,
                 "header_keys": r.headers.keys().cloned().collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
+            "stdio": parsed.stdio.iter().map(|s| json!({
+                "name": s.name,
+                "command": s.command,
+                "args": s.args,
+                "docker_image": s.docker_image,
+                "env_keys": s.env.keys().cloned().collect::<Vec<_>>(),
+                "transport": "stdio",
+            })).collect::<Vec<_>>(),
             "skipped_stdio": parsed.skipped_stdio,
             "skipped_other": parsed.skipped_other,
-            "stdio_notice": "Les serveurs stdio (command / npx / uvx / Docker) seront pris en charge dans la prochaine mise à jour.",
+            "stdio_notice": "",
         }
     })))
 }
@@ -259,9 +289,22 @@ async fn list_mcp_servers(
 ) -> Result<Json<Value>, ApiError> {
     let ws = workspace_uuid(&state, &headers).await?;
     let servers = state.mcp.clients.list_for_workspace(&ws).await;
-    Ok(Json(json!({
-        "data": servers.iter().map(|s| s.public_view()).collect::<Vec<_>>()
-    })))
+    let mut data = Vec::new();
+    for server in servers {
+        let mut view = server.public_view();
+        if server.is_stdio() {
+            if let Ok(status) = state.mcp.clients.stdio_status(&server.id).await {
+                if let Some(obj) = view.as_object_mut() {
+                    obj.insert(
+                        "runtime".into(),
+                        serde_json::to_value(status).unwrap_or(json!({})),
+                    );
+                }
+            }
+        }
+        data.push(view);
+    }
+    Ok(Json(json!({ "data": data })))
 }
 
 /// Range un champ de formulaire : en-tête d'auth, secret, ou métadonnée.
@@ -315,6 +358,10 @@ pub struct UpsertMcpBody {
     pub transport: Option<String>,
     pub oauth_client_id: Option<String>,
     pub oauth_client_secret: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub env: Option<HashMap<String, String>>,
+    pub docker_image: Option<String>,
 }
 
 async fn upsert_mcp_server(
@@ -363,7 +410,14 @@ async fn upsert_mcp_server(
                 continue;
             }
             if let Some(val) = fields.remove(&f.key) {
-                route_mcp_field(&f.key, &val, f.secret, &mut headers_map, &mut secrets, &mut meta);
+                route_mcp_field(
+                    &f.key,
+                    &val,
+                    f.secret,
+                    &mut headers_map,
+                    &mut secrets,
+                    &mut meta,
+                );
             }
         }
     } else {
@@ -382,6 +436,30 @@ async fn upsert_mcp_server(
     if name.trim().is_empty() {
         return Err(ApiError::message("name requis"));
     }
+
+    let mut command = body
+        .command
+        .clone()
+        .or_else(|| fields.remove("command"))
+        .unwrap_or_default();
+    let mut args = body.args.clone().unwrap_or_default();
+    if args.is_empty() {
+        if let Some(raw) = fields.remove("args") {
+            args = parse_stdio_args(&raw);
+        }
+    }
+    let mut env_map = body.env.clone().unwrap_or_default();
+    env_map.retain(|_, v| !is_masked_placeholder(v));
+    if env_map.is_empty() {
+        if let Some(raw) = fields.remove("env") {
+            env_map = parse_stdio_env(&raw);
+        }
+    }
+    let mut docker_image = body
+        .docker_image
+        .clone()
+        .or_else(|| fields.remove("docker_image"))
+        .unwrap_or_default();
 
     let existing_id = body.id.clone().unwrap_or_default();
     let mut oauth = (String::new(), String::new(), String::new(), String::new());
@@ -459,6 +537,18 @@ async fn upsert_mcp_server(
             if body.transport.is_none() {
                 transport = prev.transport;
             }
+            if command.trim().is_empty() {
+                command = prev.command.clone().unwrap_or_default();
+            }
+            if args.is_empty() {
+                args = prev.args.clone();
+            }
+            if docker_image.trim().is_empty() {
+                docker_image = prev.docker_image.clone().unwrap_or_default();
+            }
+            for (k, v) in prev.env {
+                env_map.entry(k).or_insert(v);
+            }
             if oauth_client_id.is_empty() {
                 oauth_client_id = prev.oauth_client_id;
             }
@@ -470,6 +560,30 @@ async fn upsert_mcp_server(
         }
     }
     headers_map.retain(|_, v| !is_masked_placeholder(v));
+
+    if !command.trim().is_empty() || !docker_image.trim().is_empty() {
+        transport = "stdio".into();
+    }
+    if transport.eq_ignore_ascii_case("stdio") {
+        let probe = devforge_mcp::McpServerConfig {
+            name: name.clone(),
+            transport: "stdio".into(),
+            command: if command.trim().is_empty() {
+                None
+            } else {
+                Some(command.trim().to_string())
+            },
+            args: args.clone(),
+            env: env_map.clone(),
+            docker_image: if docker_image.trim().is_empty() {
+                None
+            } else {
+                Some(docker_image.trim().to_string())
+            },
+            ..Default::default()
+        };
+        devforge_mcp::validate_stdio_config(&probe).map_err(ApiError::message)?;
+    }
 
     if !url.is_empty() {
         if let Some(tok) = secrets
@@ -513,6 +627,18 @@ async fn upsert_mcp_server(
             oauth_client_secret,
             oauth_token_endpoint,
             oauth_registration,
+            command: if command.trim().is_empty() {
+                None
+            } else {
+                Some(command.trim().to_string())
+            },
+            args,
+            env: env_map,
+            docker_image: if docker_image.trim().is_empty() {
+                None
+            } else {
+                Some(docker_image.trim().to_string())
+            },
         })
         .await;
     let mut cfg = cfg;
@@ -596,13 +722,104 @@ async fn test_mcp_server(
                 }
             })))
         }
-        Err(e) => Ok(Json(json!({
-            "data": {
+        Err(e) => {
+            let mut data = json!({
                 "ok": false,
                 "message": devforge_shared::log_redact::redact_log_text(&e.to_string()),
+            });
+            if server.is_stdio() {
+                if let Ok(status) = state.mcp.clients.stdio_status(&id).await {
+                    data["runtime"] = serde_json::to_value(status).unwrap_or(json!({}));
+                }
             }
-        }))),
+            Ok(Json(json!({ "data": data })))
+        }
     }
+}
+
+async fn mcp_stdio_runtime(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = workspace_uuid(&state, &headers).await?;
+    let server = state
+        .mcp
+        .clients
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("serveur MCP"))?;
+    if !server.workspace_uuid.is_empty() && server.workspace_uuid != ws {
+        return Err(ApiError::not_found("serveur MCP"));
+    }
+    let status = state
+        .mcp
+        .clients
+        .stdio_status(&id)
+        .await
+        .map_err(|e| ApiError::message(e.to_string()))?;
+    Ok(Json(json!({ "data": status })))
+}
+
+async fn restart_mcp_stdio(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = workspace_uuid(&state, &headers).await?;
+    let server = state
+        .mcp
+        .clients
+        .get(&id)
+        .await
+        .ok_or_else(|| ApiError::not_found("serveur MCP"))?;
+    if !server.workspace_uuid.is_empty() && server.workspace_uuid != ws {
+        return Err(ApiError::not_found("serveur MCP"));
+    }
+    let status = state.mcp.clients.restart_stdio(&id).await.map_err(|e| {
+        ApiError::message(devforge_shared::log_redact::redact_log_text(&e.to_string()))
+    })?;
+    Ok(Json(json!({ "data": status })))
+}
+
+fn parse_stdio_args(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        if let Ok(v) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return v;
+        }
+    }
+    trimmed
+        .lines()
+        .flat_map(|line| {
+            let line = line.trim();
+            if line.is_empty() {
+                Vec::new()
+            } else {
+                vec![line.to_string()]
+            }
+        })
+        .collect()
+}
+
+fn parse_stdio_env(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(raw.trim()) {
+        return map;
+    }
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                out.insert(key.to_string(), v.to_string());
+            }
+        }
+    }
+    out
 }
 
 async fn list_local_mcp_tools(
@@ -1506,9 +1723,7 @@ async fn start_oauth_flow(
         ));
     }
 
-    let manual_id = server
-        .resolved_oauth_client_id()
-        .unwrap_or_default();
+    let manual_id = server.resolved_oauth_client_id().unwrap_or_default();
     let mode = devforge_mcp::pick_registration_mode(&doc, &manual_id);
     let mut server = server;
     let client_id = match mode {
@@ -1723,7 +1938,8 @@ async fn oauth_callback(
     } else if !server.oauth_token_endpoint.is_empty() {
         server.oauth_token_endpoint.clone()
     } else {
-        let base_url = devforge_mcp::oauth_origin(&server.url).unwrap_or_else(|| server.url.clone());
+        let base_url =
+            devforge_mcp::oauth_origin(&server.url).unwrap_or_else(|| server.url.clone());
         let doc = devforge_mcp::discover_oauth(&base_url, &server.url)
             .await
             .map_err(|e| ApiError::message(format!("Découverte OAuth : {}", e)))?;
@@ -1731,7 +1947,9 @@ async fn oauth_callback(
             .ok_or_else(|| ApiError::message("token_endpoint manquant"))?
     };
 
-    let app_url = resolve_public_base_url(&state, &headers).await.unwrap_or_default();
+    let app_url = resolve_public_base_url(&state, &headers)
+        .await
+        .unwrap_or_default();
     let client_id = server
         .resolved_oauth_client_id()
         .filter(|s| !s.is_empty())
@@ -1945,13 +2163,16 @@ async fn persist_mcp(
     let headers = serde_json::to_string(&cfg.headers).unwrap_or_else(|_| "{}".into());
     let meta = serde_json::to_string(&cfg.meta).unwrap_or_else(|_| "{}".into());
     let secrets = serde_json::to_string(&cfg.secrets).unwrap_or_else(|_| "{}".into());
+    let args_json = serde_json::to_string(&cfg.args).unwrap_or_else(|_| "[]".into());
+    let env_json = serde_json::to_string(&cfg.env).unwrap_or_else(|_| "{}".into());
     sqlx::query(
         r#"
         INSERT INTO mcp_servers (id, workspace_uuid, name, url, enabled, catalog_id, headers_json, meta_json, secrets_json, 
                                   oauth_access_token, oauth_refresh_token, oauth_expires_at, oauth_scopes,
                                   transport, oauth_client_id, oauth_client_secret, oauth_token_endpoint, oauth_registration,
+                                  command, args_json, env_json, docker_image,
                                   created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
         ON CONFLICT(id) DO UPDATE SET
             workspace_uuid = excluded.workspace_uuid,
             name = excluded.name,
@@ -1970,6 +2191,10 @@ async fn persist_mcp(
             oauth_client_secret = excluded.oauth_client_secret,
             oauth_token_endpoint = excluded.oauth_token_endpoint,
             oauth_registration = excluded.oauth_registration,
+            command = excluded.command,
+            args_json = excluded.args_json,
+            env_json = excluded.env_json,
+            docker_image = excluded.docker_image,
             updated_at = excluded.updated_at
         "#,
     )
@@ -1991,6 +2216,10 @@ async fn persist_mcp(
     .bind(&cfg.oauth_client_secret)
     .bind(&cfg.oauth_token_endpoint)
     .bind(&cfg.oauth_registration)
+    .bind(cfg.command.clone().unwrap_or_default())
+    .bind(&args_json)
+    .bind(&env_json)
+    .bind(cfg.docker_image.clone().unwrap_or_default())
     .bind(&now)
     .bind(&now)
     .execute(&state.pool)
@@ -2019,6 +2248,10 @@ struct McpDbRow {
     oauth_client_secret: String,
     oauth_token_endpoint: String,
     oauth_registration: String,
+    command: String,
+    args_json: String,
+    env_json: String,
+    docker_image: String,
 }
 
 pub async fn load_mcp_from_db(state: &AppState) -> Result<(), sqlx::Error> {
@@ -2032,7 +2265,11 @@ pub async fn load_mcp_from_db(state: &AppState) -> Result<(), sqlx::Error> {
                 COALESCE(oauth_client_id, '') as oauth_client_id,
                 COALESCE(oauth_client_secret, '') as oauth_client_secret,
                 COALESCE(oauth_token_endpoint, '') as oauth_token_endpoint,
-                COALESCE(oauth_registration, '') as oauth_registration
+                COALESCE(oauth_registration, '') as oauth_registration,
+                COALESCE(command, '') as command,
+                COALESCE(args_json, '[]') as args_json,
+                COALESCE(env_json, '{}') as env_json,
+                COALESCE(docker_image, '') as docker_image
          FROM mcp_servers",
     )
     .fetch_all(&state.pool)
@@ -2057,12 +2294,18 @@ pub async fn load_mcp_from_db(state: &AppState) -> Result<(), sqlx::Error> {
             oauth_client_secret,
             oauth_token_endpoint,
             oauth_registration,
+            command,
+            args_json,
+            env_json,
+            docker_image,
         } = row;
         let headers: HashMap<String, String> =
             serde_json::from_str(&headers_json).unwrap_or_default();
         let meta: HashMap<String, String> = serde_json::from_str(&meta_json).unwrap_or_default();
         let secrets: HashMap<String, String> =
             serde_json::from_str(&secrets_json).unwrap_or_default();
+        let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+        let env: HashMap<String, String> = serde_json::from_str(&env_json).unwrap_or_default();
         state
             .mcp
             .clients
@@ -2085,6 +2328,18 @@ pub async fn load_mcp_from_db(state: &AppState) -> Result<(), sqlx::Error> {
                 oauth_client_secret,
                 oauth_token_endpoint,
                 oauth_registration,
+                command: if command.trim().is_empty() {
+                    None
+                } else {
+                    Some(command)
+                },
+                args,
+                env,
+                docker_image: if docker_image.trim().is_empty() {
+                    None
+                } else {
+                    Some(docker_image)
+                },
             })
             .await;
     }
@@ -2416,13 +2671,35 @@ mod container_logs_scope_tests {
             &mut secrets,
             &mut meta,
         );
-        route_mcp_field("org", "atelier", false, &mut headers, &mut secrets, &mut meta);
-        route_mcp_field("token", "ghp_should_be_secret", true, &mut headers, &mut secrets, &mut meta);
-        assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer secret-token"));
-        assert_eq!(headers.get("X-Api-Key").map(String::as_str), Some("zima-key"));
+        route_mcp_field(
+            "org",
+            "atelier",
+            false,
+            &mut headers,
+            &mut secrets,
+            &mut meta,
+        );
+        route_mcp_field(
+            "token",
+            "ghp_should_be_secret",
+            true,
+            &mut headers,
+            &mut secrets,
+            &mut meta,
+        );
+        assert_eq!(
+            headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret-token")
+        );
+        assert_eq!(
+            headers.get("X-Api-Key").map(String::as_str),
+            Some("zima-key")
+        );
         assert_eq!(meta.get("org").map(String::as_str), Some("atelier"));
         assert!(secrets.contains_key("token"));
-        assert!(!meta.values().any(|v| v.contains("secret") || v.contains("zima")));
+        assert!(!meta
+            .values()
+            .any(|v| v.contains("secret") || v.contains("zima")));
         assert!(!secrets.values().any(|v| v == "zima-key"));
     }
 

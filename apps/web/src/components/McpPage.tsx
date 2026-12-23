@@ -50,7 +50,28 @@ type McpServer = {
   oauth_connected?: boolean;
   oauth_expires_at?: string;
   oauth_scopes?: string;
+  transport?: string;
+  command?: string | null;
+  args?: string[];
+  docker_image?: string | null;
+  env_keys?: string[];
+  runtime?: {
+    state: string;
+    isolation: string;
+    pid?: number | null;
+    last_stderr?: string;
+    last_error?: string | null;
+    restarts?: number;
+  };
 };
+
+function isStdioServer(server: McpServer): boolean {
+  return (
+    server.transport === 'stdio' ||
+    Boolean(server.command && server.command.trim()) ||
+    Boolean(server.docker_image && server.docker_image.trim())
+  );
+}
 
 const ICON_DOMAIN: Record<string, string> = {
   turso: 'turso.tech',
@@ -160,6 +181,15 @@ function statusMeta(
   toolsOk?: boolean,
 ): { label: string; tone: 'ok' | 'warn' | 'neutral' } {
   if (!server.enabled) return { label: 'Désactivé', tone: 'neutral' };
+  if (isStdioServer(server) && server.runtime?.state === 'error') {
+    return { label: 'Erreur', tone: 'warn' };
+  }
+  if (isStdioServer(server) && server.runtime?.state === 'running') {
+    return { label: 'En cours', tone: 'ok' };
+  }
+  if (isStdioServer(server) && server.runtime?.state === 'stopped') {
+    return { label: 'Arrêté', tone: 'neutral' };
+  }
   if (toolsChecked === false || toolsOk === undefined) {
     return { label: 'Connecté', tone: 'ok' };
   }
@@ -194,6 +224,7 @@ function ServerCard({
     server.meta?.project_ref ||
     server.meta?.team_id ||
     server.meta?.host ||
+    (isStdioServer(server) ? server.command || server.docker_image || 'stdio' : undefined) ||
     (server.has_secrets ? 'Secrets configurés' : undefined);
 
   return (
@@ -391,6 +422,14 @@ export function McpPage() {
   const [quickClientId, setQuickClientId] = useState('');
   const [quickClientSecret, setQuickClientSecret] = useState('');
   const [quickTransport, setQuickTransport] = useState('auto');
+  const [connectMode, setConnectMode] = useState<'remote' | 'stdio'>('remote');
+  const [stdioName, setStdioName] = useState('');
+  const [stdioCommand, setStdioCommand] = useState('npx');
+  const [stdioArgs, setStdioArgs] = useState('');
+  const [stdioImage, setStdioImage] = useState('');
+  const [stdioEnv, setStdioEnv] = useState('');
+  const [runtime, setRuntime] = useState<McpServer['runtime'] | null>(null);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [probing, setProbing] = useState(false);
   const [probe, setProbe] = useState<ProbeView | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -398,6 +437,14 @@ export function McpPage() {
   const [importBusy, setImportBusy] = useState(false);
   const [importPreview, setImportPreview] = useState<{
     remote: Array<{ name: string; url: string; transport: string; header_keys: string[] }>;
+    stdio?: Array<{
+      name: string;
+      command: string;
+      args: string[];
+      docker_image?: string | null;
+      env_keys: string[];
+      transport: string;
+    }>;
     skipped_stdio: Array<{ name: string; command: string; reason: string }>;
     skipped_other: string[];
     stdio_notice: string;
@@ -474,16 +521,29 @@ export function McpPage() {
 
   async function testConnection(id: string) {
     setTesting(true);
+    setTestResult(null);
     try {
       const r = await api.mcpTest(id);
       const ok = Boolean(r.data?.ok);
+      const message = r.data?.message || (ok ? 'Le serveur répond.' : 'Le serveur n’a pas répondu.');
+      setTestResult({ ok, message });
       toast.push({
         title: ok ? 'Connexion établie' : 'Connexion refusée',
-        detail: r.data?.message || (ok ? 'Le serveur répond.' : 'Le serveur n’a pas répondu.'),
+        detail: message,
         tone: ok ? 'ok' : 'danger',
       });
+      if (manage && isStdioServer(manage)) {
+        try {
+          const rt = await api.mcpRuntime(id);
+          setRuntime(rt.data);
+        } catch {
+          /* statut runtime optionnel */
+        }
+      }
     } catch (err) {
-      toast.push({ title: 'Test impossible', detail: String(err), tone: 'danger' });
+      const message = String(err);
+      setTestResult({ ok: false, message });
+      toast.push({ title: 'Test impossible', detail: message, tone: 'danger' });
     } finally {
       setTesting(false);
     }
@@ -493,7 +553,17 @@ export function McpPage() {
     setManage(server);
     setTools([]);
     setToolsError(null);
-    if (!server.url) {
+    setTestResult(null);
+    setRuntime(server.runtime ?? null);
+    if (isStdioServer(server)) {
+      try {
+        const rt = await api.mcpRuntime(server.id);
+        setRuntime(rt.data);
+      } catch {
+        /* statut runtime optionnel */
+      }
+    }
+    if (!server.url && !isStdioServer(server)) {
       setToolsLoading(false);
       return;
     }
@@ -516,9 +586,15 @@ export function McpPage() {
   const connectedIds = new Set(servers.map((s) => s.catalog_id).filter(Boolean));
   const manageCatalog =
     manage?.catalog_id && catalog.find((c) => c.id === manage.catalog_id);
-  const toolsHelp = manageCatalog?.tools_help || 'Liste distante JSON-RPC (tools/list).';
+  const toolsHelp = manage && isStdioServer(manage)
+    ? 'Processus local ou conteneur : JSON-RPC ligne à ligne sur stdin/stdout.'
+    : manageCatalog?.tools_help || 'Liste distante JSON-RPC (tools/list).';
   const manageToolsOk = manage ? toolsStatusMap[manage.id] : undefined;
-  const manageStatus = manage ? statusMeta(manage, manageToolsOk !== undefined, manageToolsOk) : null;
+  const manageForStatus =
+    manage && runtime ? { ...manage, runtime } : manage;
+  const manageStatus = manageForStatus
+    ? statusMeta(manageForStatus, manageToolsOk !== undefined, manageToolsOk)
+    : null;
   const isOAuthRequired =
     manageCatalog?.auth_mode === 'oauth' &&
     toolsError &&
@@ -668,8 +744,8 @@ export function McpPage() {
       const n = r.data.imported?.length ?? 0;
       const skipped = r.data.skipped_stdio?.length ?? 0;
       toast.push({
-        title: n ? `${n} serveur${n > 1 ? 's' : ''} importé${n > 1 ? 's' : ''}` : 'Aucun serveur distant',
-        detail: skipped ? r.data.stdio_notice : undefined,
+        title: n ? `${n} serveur${n > 1 ? 's' : ''} importé${n > 1 ? 's' : ''}` : 'Aucun serveur importé',
+        detail: skipped ? `${skipped} entrée${skipped > 1 ? 's' : ''} stdio refusée${skipped > 1 ? 's' : ''}` : undefined,
         tone: n ? 'ok' : 'warn',
       });
       setImportOpen(false);
@@ -680,6 +756,68 @@ export function McpPage() {
       toast.push({ title: 'Import KO', detail: String(err), tone: 'danger' });
     } finally {
       setImportBusy(false);
+    }
+  }
+
+  function parseEnvLines(raw: string): Record<string, string> {
+    const env: Record<string, string> = {};
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const idx = trimmed.indexOf('=');
+      if (idx <= 0) continue;
+      env[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1);
+    }
+    return env;
+  }
+
+  async function saveStdio() {
+    const name = stdioName.trim() || stdioCommand.trim() || 'MCP local';
+    const command = stdioCommand.trim();
+    const image = stdioImage.trim();
+    if (!command && !image) {
+      toast.push({ title: 'Indique une commande ou une image Docker', tone: 'warn' });
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.mcpUpsert({
+        catalog_id: 'custom',
+        name,
+        transport: 'stdio',
+        command: command || undefined,
+        args: stdioArgs
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean),
+        env: parseEnvLines(stdioEnv),
+        docker_image: image || undefined,
+      });
+      toast.push({ title: `${name} enregistré`, tone: 'ok' });
+      setStdioName('');
+      setStdioCommand('npx');
+      setStdioArgs('');
+      setStdioEnv('');
+      setStdioImage('');
+      await load();
+    } catch (err) {
+      toast.push({ title: 'Enregistrement KO', detail: String(err), tone: 'danger' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function restartStdio(id: string) {
+    setBusy(true);
+    try {
+      const r = await api.mcpRestart(id);
+      setRuntime(r.data);
+      toast.push({ title: 'Serveur stdio redémarré', tone: 'ok' });
+      if (manage) await openManage({ ...manage, runtime: r.data });
+    } catch (err) {
+      toast.push({ title: 'Redémarrage KO', detail: String(err), tone: 'danger' });
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -709,15 +847,34 @@ export function McpPage() {
       <section class="mb-6 rounded-2xl border border-[var(--color-line)] bg-[var(--color-surface-raised)] p-4" data-df-mcp-quick>
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h2 class="text-sm font-medium text-[var(--color-ink)]">Connecter une URL</h2>
+            <h2 class="text-sm font-medium text-[var(--color-ink)]">Connecter un serveur MCP</h2>
             <p class="mt-1 text-xs text-[var(--color-ink-muted)]">
-              Colle l’adresse d’un serveur MCP distant. DevForge détecte le transport et le mode d’auth.
+              URL distante, ou processus local / conteneur (`stdio`) comme dans Cursor et Claude Desktop.
             </p>
           </div>
           <Button type="button" variant="outline" size="sm" onClick={() => setImportOpen(true)}>
             Importer mcp.json
           </Button>
         </div>
+        <div class="mt-4 flex flex-wrap gap-2" data-df-mcp-mode>
+          <Button
+            type="button"
+            size="sm"
+            variant={connectMode === 'remote' ? 'secondary' : 'outline'}
+            onClick={() => setConnectMode('remote')}
+          >
+            Distant (URL)
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={connectMode === 'stdio' ? 'secondary' : 'outline'}
+            onClick={() => setConnectMode('stdio')}
+          >
+            Local / Conteneur (stdio)
+          </Button>
+        </div>
+        {connectMode === 'remote' ? (
         <form
           class="mt-4 grid gap-3 md:grid-cols-[1fr_auto]"
           onSubmit={(e) => {
@@ -738,7 +895,64 @@ export function McpPage() {
             </Button>
           </div>
         </form>
-        {probe && (
+        ) : (
+          <form
+            class="mt-4 grid gap-3"
+            data-df-mcp-stdio-form
+            onSubmit={(e) => {
+              e.preventDefault();
+              saveStdio();
+            }}
+          >
+            <div class="grid gap-3 md:grid-cols-2">
+              <Input
+                label="Nom"
+                placeholder="Filesystem"
+                value={stdioName}
+                onInput={(e) => setStdioName((e.target as HTMLInputElement).value)}
+              />
+              <Input
+                label="Commande"
+                placeholder="npx, uvx, python3…"
+                value={stdioCommand}
+                onInput={(e) => setStdioCommand((e.target as HTMLInputElement).value)}
+              />
+              <Input
+                label="Image Docker (optionnel)"
+                placeholder="mcp/filesystem"
+                value={stdioImage}
+                onInput={(e) => setStdioImage((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            <label class="flex flex-col gap-1.5 text-sm">
+              <span class="font-medium text-[var(--color-ink)]">Arguments</span>
+              <textarea
+                class="min-h-20 rounded-xl border border-[var(--color-line)] bg-transparent px-3 py-2 font-mono text-xs"
+                aria-label="Arguments"
+                placeholder={'-y\n@modelcontextprotocol/server-filesystem\n/data'}
+                value={stdioArgs}
+                onInput={(e) => setStdioArgs((e.target as HTMLTextAreaElement).value)}
+              />
+            </label>
+            <label class="flex flex-col gap-1.5 text-sm">
+              <span class="font-medium text-[var(--color-ink)]">Variables d’environnement secrètes</span>
+              <textarea
+                class="min-h-20 rounded-xl border border-[var(--color-line)] bg-transparent px-3 py-2 font-mono text-xs"
+                aria-label="Variables d’environnement secrètes"
+                placeholder={'API_TOKEN=…\nGITHUB_PERSONAL_ACCESS_TOKEN=…'}
+                value={stdioEnv}
+                onInput={(e) => setStdioEnv((e.target as HTMLTextAreaElement).value)}
+              />
+              <span class="text-xs text-[var(--color-ink-faint)]">Une paire clé=valeur par ligne. Les valeurs ne sont jamais réaffichées.</span>
+            </label>
+            <div>
+              <Button type="submit" variant="secondary" disabled={busy}>
+                {busy ? 'Enregistrement…' : 'Enregistrer le serveur stdio'}
+              </Button>
+            </div>
+          </form>
+        )}
+        {connectMode === 'remote' && probe && (
           <div class="mt-4 space-y-3" data-df-mcp-probe>
             <Alert tone={probe.ok || probe.auth_mode === 'oauth' ? 'info' : 'warn'} class="text-xs">
               <p class="font-medium">{probe.message || 'Serveur détecté'}</p>
@@ -858,7 +1072,7 @@ export function McpPage() {
         open={importOpen}
         onClose={() => setImportOpen(false)}
         title="Importer mcp.json"
-        description="Colle un bloc Cursor ou Claude Desktop. Les serveurs distants sont importés ; stdio arrive ensuite."
+        description="Colle un bloc Cursor ou Claude Desktop. Les serveurs distants et stdio (command / npx / uvx / Docker) sont importés."
         size="lg"
         footer={
           <>
@@ -888,6 +1102,12 @@ export function McpPage() {
             {importPreview.remote.map((item) => (
               <p key={`${item.name}-${item.url}`}>
                 {item.name} · {item.url}
+              </p>
+            ))}
+            {(importPreview.stdio ?? []).map((item) => (
+              <p key={`${item.name}-${item.command}`}>
+                {item.name} · stdio · {item.command || item.docker_image || 'conteneur'}
+                {item.env_keys?.length ? ` · ${item.env_keys.length} variable${item.env_keys.length > 1 ? 's' : ''}` : ''}
               </p>
             ))}
             {importPreview.skipped_stdio.map((item) => (
@@ -1171,6 +1391,7 @@ export function McpPage() {
         onClose={() => {
           setManage(null);
           setToolsError(null);
+          setTestResult(null);
         }}
         title={manage?.name || 'MCP'}
         description={toolsHelp}
@@ -1189,7 +1410,7 @@ export function McpPage() {
               <Button
                 type="button"
                 variant="secondary"
-                disabled={testing || !manage.url}
+                disabled={testing || (!manage.url && !isStdioServer(manage))}
                 onClick={() => testConnection(manage.id)}
               >
                 {testing ? 'Test…' : 'Tester la connexion'}
@@ -1215,7 +1436,9 @@ export function McpPage() {
                   {manage.meta?.org && <Badge tone="neutral">{manage.meta.org}</Badge>}
                 </div>
                 <p class="mt-1 truncate font-mono text-xs text-[var(--color-ink-faint)]">
-                  {manage.url || 'API / secrets'}
+                  {isStdioServer(manage)
+                    ? `${manage.command || manage.docker_image || 'stdio'}${(manage.args ?? []).length ? ` ${(manage.args ?? []).join(' ')}` : ''}`
+                    : manage.url || 'API / secrets'}
                 </p>
               </div>
             </div>
@@ -1282,11 +1505,48 @@ export function McpPage() {
               </Alert>
             )}
 
+            {isStdioServer(manage) && (
+              <section class="space-y-2" data-df-mcp-stdio-runtime>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Badge tone={runtime?.state === 'running' ? 'ok' : runtime?.state === 'error' ? 'warn' : 'neutral'}>
+                    {runtime?.state === 'running'
+                      ? 'Processus en cours'
+                      : runtime?.state === 'error'
+                        ? 'Erreur de démarrage'
+                        : 'Processus arrêté'}
+                  </Badge>
+                  {runtime?.isolation && <Badge tone="neutral">{runtime.isolation === 'docker' ? 'Conteneur' : 'Local'}</Badge>}
+                  <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => restartStdio(manage.id)}>
+                    Redémarrer
+                  </Button>
+                </div>
+                {(runtime?.last_error || runtime?.last_stderr) && (
+                  <Alert tone="warn" class="text-xs">
+                    <p class="font-medium">Journaux (secrets masqués)</p>
+                    {runtime?.last_error && <p class="mt-1 whitespace-pre-wrap">{runtime.last_error}</p>}
+                    {runtime?.last_stderr && (
+                      <pre class="mt-2 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-[var(--color-ink-muted)]">
+                        {runtime.last_stderr}
+                      </pre>
+                    )}
+                  </Alert>
+                )}
+              </section>
+            )}
+
+            {testResult && (
+              <div data-df-mcp-test-result>
+                <Alert tone={testResult.ok ? 'ok' : 'warn'} class="text-xs">
+                  {testResult.message}
+                </Alert>
+              </div>
+            )}
+
             <section>
               <h3 class="mb-2 text-xs font-medium uppercase tracking-wider text-[var(--color-ink-faint)]">
                 Tools
               </h3>
-              {!manage.url ? (
+              {!manage.url && !isStdioServer(manage) ? (
                 <p class="text-sm text-[var(--color-ink-muted)]">
                   Ce connecteur n’expose pas d’URL tools/list (secrets API uniquement).
                 </p>

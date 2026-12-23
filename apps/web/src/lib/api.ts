@@ -2066,6 +2066,19 @@ export const api = {
         meta: Record<string, string>;
         has_secrets: boolean;
         secret_keys: string[];
+        transport?: string;
+        command?: string | null;
+        args?: string[];
+        docker_image?: string | null;
+        env_keys?: string[];
+        runtime?: {
+          state: string;
+          isolation: string;
+          pid?: number | null;
+          last_stderr?: string;
+          last_error?: string | null;
+          restarts?: number;
+        };
       }>;
     }>('/mcp/servers'),
   mcpUpsert: (body: {
@@ -2079,6 +2092,10 @@ export const api = {
     transport?: string;
     oauth_client_id?: string;
     oauth_client_secret?: string;
+    command?: string;
+    args?: string[];
+    env?: Record<string, string>;
+    docker_image?: string;
   }) =>
     request<{ data: { id: string; name: string; catalog_id?: string | null } }>('/mcp/servers', {
       method: 'POST',
@@ -2110,6 +2127,14 @@ export const api = {
       data: {
         imported: Array<{ id: string; name: string; url: string }>;
         remote: Array<{ name: string; url: string; transport: string; header_keys: string[] }>;
+        stdio: Array<{
+          name: string;
+          command: string;
+          args: string[];
+          docker_image?: string | null;
+          env_keys: string[];
+          transport: string;
+        }>;
         skipped_stdio: Array<{ name: string; command: string; reason: string }>;
         skipped_other: string[];
         stdio_notice: string;
@@ -2126,6 +2151,26 @@ export const api = {
       `/mcp/servers/${encodeURIComponent(id)}/test`,
       { method: 'POST' },
     ),
+  mcpRuntime: (id: string) =>
+    request<{
+      data: {
+        state: string;
+        isolation: string;
+        pid?: number | null;
+        last_stderr?: string;
+        last_error?: string | null;
+        restarts?: number;
+      };
+    }>(`/mcp/servers/${encodeURIComponent(id)}/runtime`),
+  mcpRestart: (id: string) =>
+    request<{
+      data: {
+        state: string;
+        isolation: string;
+        last_stderr?: string;
+        last_error?: string | null;
+      };
+    }>(`/mcp/servers/${encodeURIComponent(id)}/restart`, { method: 'POST' }),
   assistantHome: () => request<{ data: AssistantLobby }>('/assistant'),
   assistantCreateBot: (body: { name: string; shape: string; color: string }) =>
     request<{ data: AssistantLobby }>('/assistant/bots', {
