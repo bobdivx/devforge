@@ -12,6 +12,8 @@ devforge-cron = { workspace = true }
 devforge-llm = { workspace = true }
 devforge-memory = { workspace = true }
 devforge-shared = { workspace = true }
+monty = "=1.7.0"
+monty-types = "=1.7.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

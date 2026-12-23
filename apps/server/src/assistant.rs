@@ -16,9 +16,10 @@ use axum::{
 };
 use devforge_agent::{memory_ctx, AgentChatContext};
 use devforge_assistant::{
-    alert_reason, builtin_definitions, dispatch_memory_scoped, due, friendly_llm_error, inject_memory,
-    new_webhook_token, quiet_routine_reply, requires_approval, system_prompt, token_hash,
-    validate_routine, AlertKind, Engine, LoopOutcome, RoutineDraft, ToolHost, ToolPolicy, ToolTrace,
+    alert_reason, builtin_definitions, dispatch_memory_scoped, dispatch_python, due,
+    friendly_llm_error, inject_memory, new_webhook_token, quiet_routine_reply, requires_approval,
+    system_prompt, token_hash, validate_routine, AlertKind, Engine, LoopOutcome, RoutineDraft,
+    ToolHost, ToolPolicy, ToolTrace,
 };
 use devforge_llm::{ChatMessage, ChatRequest};
 use devforge_shared::log_redact::redact_log_text;
@@ -814,6 +815,9 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         "routine_delete" => routine_delete_tool(host, &args).await,
         "web_search" => Ok(crate::assistant_web::web_search(&arg(&args, "query")).await),
         "web_fetch" => Ok(crate::assistant_web::web_fetch(&arg(&args, "url")).await),
+        "run_python" => Ok(dispatch_python(name, &args)
+            .await
+            .unwrap_or_else(|| json!({"ok": false, "error": "Exécution Python indisponible."}))),
         "routine_trigger" | "run_routine_now" => {
             if host.depth > 0 {
                 return Ok(json!({"ok": false, "error": "Déjà dans une routine : je ne lance pas une routine depuis une routine."}));
@@ -1987,6 +1991,7 @@ pub(crate) fn policies_json(policies: &[ToolPolicy]) -> Value {
         "run_routine_now",
         "web_search",
         "web_fetch",
+        "run_python",
     ];
     Value::Array(
         tools

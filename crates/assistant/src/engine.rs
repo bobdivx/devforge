@@ -180,6 +180,9 @@ Deux à quatre phrases suffisent, sauf s'il demande le détail. \
 Tu peux chercher sur le web (web_search, puis web_fetch pour lire une page), \
 retrouver ce que tu sais déjà de lui, voir ses applications, ses connecteurs, \
 et mettre en place une veille. \
+Pour un calcul exact, un tri, un parsing JSON ou texte, des dates ou un petit \
+raisonnement, exécute un extrait Python pur (run_python) : pas de paquets pip, \
+pas de fichiers, pas de réseau. \
 Quand le sujet t'est inconnu, ou qu'un sigle peut vouloir dire plusieurs choses, \
 cherche d'abord sur le web avant de répondre ou de poser une question. \
 Quand on te demande une veille ou un suivi, choisis des défauts sensés \
@@ -268,6 +271,7 @@ pub fn friendly_llm_error(err: &DevForgeError) -> String {
 mod tests {
     use super::*;
     use crate::memory_tools::{builtin_definitions, dispatch_memory};
+    use crate::python::dispatch_python;
     use crate::policy::ToolPolicy;
     use devforge_llm::ScriptedLlmProvider;
     use devforge_memory::InMemoryStore;
@@ -290,6 +294,9 @@ mod tests {
         async fn call(&self, name: &str, args: Value) -> Value {
             self.calls.lock().unwrap().push(name.to_string());
             if let Some(v) = dispatch_memory(&self.store, "user-1", name, &args).await {
+                return v;
+            }
+            if let Some(v) = dispatch_python(name, &args).await {
                 return v;
             }
             if name == "mcp_call_tool" {
@@ -419,6 +426,34 @@ mod tests {
         assert!(blob.contains("Aime le café"), "la mémoire doit entrer dans le prompt");
     }
 
+    #[tokio::test]
+    async fn run_python_is_dispatched_by_the_tool_host() {
+        let host = Host {
+            store: InMemoryStore::new(),
+            policies: vec![],
+            calls: Mutex::new(vec![]),
+        };
+        let llm = ScriptedLlmProvider::new(vec![
+            ScriptedLlmProvider::tool("c1", "run_python", json!({"code": "6 * 7"})),
+            ScriptedLlmProvider::text("Le produit vaut 42."),
+        ]);
+        let out = engine()
+            .run(&llm, &host, vec![ChatMessage::user("Combien font 6 fois 7 ?")])
+            .await
+            .unwrap();
+        match out {
+            LoopOutcome::Done { reply, traces } => {
+                assert_eq!(reply, "Le produit vaut 42.");
+                assert_eq!(traces.len(), 1);
+                assert!(traces[0].ok);
+            }
+            LoopOutcome::Paused { pending, .. } => {
+                panic!("run_python ne doit pas attendre d'accord : {}", pending.name)
+            }
+        }
+        assert_eq!(host.calls.lock().unwrap().as_slice(), ["run_python"]);
+    }
+
     #[test]
     fn system_prompt_includes_paris_and_utc_clock() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T08:53:00Z")
@@ -429,6 +464,7 @@ mod tests {
         assert!(prompt.contains("Heure UTC : 08:53"), "{prompt}");
         assert!(prompt.contains("raté son horaire"), "{prompt}");
         assert!(prompt.contains("last_error"), "{prompt}");
+        assert!(prompt.contains("run_python"), "{prompt}");
         assert!(!prompt.contains("si c'est avant cette heure / si c'est après"));
     }
 

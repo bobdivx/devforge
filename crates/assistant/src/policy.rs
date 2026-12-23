@@ -32,6 +32,8 @@ const LOCAL_READ: &[&str] = &[
     "routine_runs",
     "web_search",
     "web_fetch",
+    // Calcul local dans un bac à sable : aucun accès hôte.
+    "run_python",
     // Une veille se crée tout de suite : elle se modifie ou se retire ensuite.
     "routine_upsert",
     // L'utilisateur demande explicitement de lancer ou de rattraper une veille.
@@ -173,6 +175,7 @@ mod tests {
         assert!(!requires_approval("routine_list", &json!({}), &[]));
         assert!(!requires_approval("web_search", &json!({"query": "TAD Tesla"}), &[]));
         assert!(!requires_approval("web_fetch", &json!({"url": "https://example.com"}), &[]));
+        assert!(!requires_approval("run_python", &json!({"code": "1+1"}), &[]));
         assert!(!requires_approval(
             "routine_upsert",
             &json!({"name": "Veille", "prompt": "Dis s'il y a du nouveau.", "cron": "0 9 * * *"}),

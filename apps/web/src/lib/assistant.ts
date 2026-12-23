@@ -189,6 +189,7 @@ const TOOL_LABELS: Record<string, string> = {
   routine_runs: 'Historique d’une routine',
   web_search: 'Recherche web',
   web_fetch: 'Lecture d’une page',
+  run_python: 'Calcul Python',
 };
 
 /** Libellé français d'un outil. Une clé `serveur:outil` reste lisible telle quelle. */

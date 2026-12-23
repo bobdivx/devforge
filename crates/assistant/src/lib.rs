@@ -7,6 +7,7 @@ mod engine;
 mod memory_tools;
 mod notify;
 mod policy;
+mod python;
 mod routine;
 
 pub use engine::{
@@ -14,6 +15,11 @@ pub use engine::{
     PendingCall, ToolHost, ToolTrace,
 };
 pub use memory_tools::{builtin_definitions, dispatch_memory, dispatch_memory_scoped, BuiltinTool};
+pub use python::{
+    dispatch_python, execute_python, run_python_tool, GC_INTERVAL, MAX_CODE_BYTES, MAX_FEED_DURATION,
+    MAX_INPUTS_BYTES, MAX_MEMORY_BYTES, MAX_RECURSION_DEPTH, MAX_RESULT_BYTES, MAX_STDOUT_BYTES,
+    OUTER_TIMEOUT,
+};
 pub use notify::{alert_reason, quiet_routine_reply, AlertKind};
 pub use policy::{approval_message, policy_key, requires_approval, ToolPolicy};
 pub use routine::{
