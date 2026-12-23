@@ -2179,6 +2179,10 @@ export const api = {
     }),
   assistantOpenBot: (id: string) =>
     request<{ data: AssistantHome }>(`/assistant/bots/${encodeURIComponent(id)}`),
+  assistantOpenProjectBot: (projectUuid: string) =>
+    request<{ data: AssistantHome }>(`/assistant/projects/${encodeURIComponent(projectUuid)}/bot`, {
+      method: 'POST',
+    }),
   assistantPinBot: (id: string) =>
     request<{ data: AssistantLobby }>(`/assistant/bots/${encodeURIComponent(id)}`, {
       method: 'PATCH',

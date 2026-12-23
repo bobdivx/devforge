@@ -38,6 +38,21 @@ const LOCAL_READ: &[&str] = &[
     "routine_upsert",
     // L'utilisateur demande explicitement de lancer ou de rattraper une veille.
     "run_routine_now",
+    "list_deployments",
+    "get_deployment_logs",
+    "get_container_logs",
+    "list_env_vars",
+    "list_project_domains",
+    "http_smoke",
+    "list_project_files",
+    "read_project_file",
+    "read_github_file",
+    "github_list_prs",
+    "local_preview_status",
+    "list_project_agents",
+    "list_agent_messages",
+    "run_application_tests",
+    "review_project_security",
 ];
 
 /// Outils locaux qui écrivent, effacent ou lancent quelque chose.
@@ -46,6 +61,15 @@ const LOCAL_WRITE: &[&str] = &[
     "memory_forget",
     "routine_delete",
     "routine_trigger",
+    "upsert_env_var",
+    "trigger_deploy",
+    "cancel_deployment",
+    "create_project",
+    "write_project_file",
+    "start_local_preview",
+    "stop_local_preview",
+    "run_workdir_command",
+    "create_project_agent",
 ];
 
 fn tokens(name: &str) -> Vec<String> {
@@ -156,6 +180,12 @@ pub fn approval_message(tool: &str, args: &Value) -> String {
         "routine_upsert" => "enregistrer une routine".to_string(),
         "routine_delete" => "supprimer une routine".to_string(),
         "routine_trigger" => "lancer une routine maintenant".to_string(),
+        "trigger_deploy" => "lancer un déploiement".to_string(),
+        "cancel_deployment" => "annuler un déploiement".to_string(),
+        "upsert_env_var" => "modifier une variable d'environnement".to_string(),
+        "create_project" => "créer une application".to_string(),
+        "write_project_file" => "écrire un fichier".to_string(),
+        "run_workdir_command" => "exécuter une commande".to_string(),
         "mcp_call_tool" => format!("appeler {label}"),
         _ => format!("exécuter {label}"),
     };
@@ -186,6 +216,13 @@ mod tests {
         assert!(requires_approval("memory_forget", &json!({"uuid": "a"}), &[]));
         assert!(requires_approval("routine_delete", &json!({}), &[]));
         assert!(requires_approval("run_workdir_command", &json!({}), &[]));
+        assert!(!requires_approval("list_deployments", &json!({}), &[]));
+        assert!(!requires_approval("get_container_logs", &json!({}), &[]));
+        assert!(!requires_approval("list_env_vars", &json!({}), &[]));
+        assert!(requires_approval("trigger_deploy", &json!({}), &[]));
+        assert!(requires_approval("upsert_env_var", &json!({}), &[]));
+        assert!(requires_approval("create_project", &json!({}), &[]));
+        assert!(requires_approval("write_project_file", &json!({}), &[]));
     }
 
     #[test]

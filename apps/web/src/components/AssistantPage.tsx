@@ -137,6 +137,20 @@ function AssistantBody() {
       .finally(() => setLoading(false));
   }, []);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const q = new URLSearchParams(window.location.search);
+    const project = q.get('project');
+    const bot = q.get('bot');
+    if (project) {
+      void openProjectBot(project);
+    } else if (bot) {
+      void openBot(bot);
+    }
+    // Ouverture depuis une app ou un ancien lien : une seule fois au montage.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const appearance = prefs.appearance === 'system' ? (systemDark ? 'dark' : 'light') : prefs.appearance;
 
   async function openBot(id: string) {
@@ -154,6 +168,25 @@ function AssistantBody() {
     } catch (err) {
       toast.push({ title: 'Discussion indisponible', detail: (err as Error).message, tone: 'danger' });
       if (!cachedHome) setView('lobby');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function openProjectBot(projectUuid: string) {
+    buzz(prefs.haptic);
+    setView('chat');
+    setBusy(true);
+    try {
+      const r = await api.assistantOpenProjectBot(projectUuid);
+      setHome(r.data);
+      const id = r.data.bot?.id || r.data.thread.bot_id || r.data.thread.id;
+      if (id) writeJson(chatKey(id), r.data);
+      setError('');
+      void loadLobby();
+    } catch (err) {
+      toast.push({ title: 'Bot indisponible', detail: (err as Error).message, tone: 'danger' });
+      setView('lobby');
     } finally {
       setBusy(false);
     }
@@ -390,6 +423,9 @@ function AssistantBody() {
               <button type="button" class="mx-auto mt-8 flex flex-col items-center gap-3" aria-label={featured.name} onClick={() => openBot(featured.id)}>
                 <BotGlyph shape={featured.shape} color={featured.color} size={112} />
                 <span class="text-sm">{featured.name}</span>
+                {featured.project_name && (
+                  <span class="rounded-full bg-[var(--ab-field)] px-2 py-0.5 text-[10px] text-[var(--ab-muted)]">{featured.project_name}</span>
+                )}
               </button>
             )}
             {grid ? (
@@ -398,6 +434,9 @@ function AssistantBody() {
                   <button key={bot.id} type="button" class="df-in flex flex-col items-center gap-2" style={{ animationDelay: `${i * 30}ms` }} aria-label={bot.name} onClick={() => openBot(bot.id)} onDblClick={() => pin(bot.id)}>
                     <BotGlyph shape={bot.shape} color={bot.color} size={64} />
                     <span class="max-w-full truncate text-xs">{bot.name}</span>
+                    {bot.project_name && (
+                      <span class="max-w-full truncate text-[10px] text-[var(--ab-faint)]">{bot.project_name}</span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -453,7 +492,12 @@ function BotRow({ bot, onOpen, onPin }: { bot: AssistantBot; onOpen: () => void;
     <button type="button" class="flex w-full items-center gap-3 rounded-2xl px-2 py-2.5 text-left transition-colors hover:bg-white/5" onClick={onOpen} onDblClick={(e) => { e.preventDefault(); onPin(); }}>
       <BotGlyph shape={bot.shape} color={bot.color} size={46} />
       <span class="min-w-0 flex-1">
-        <span class="block truncate text-[15px] font-medium">{bot.name}</span>
+        <span class="flex min-w-0 items-center gap-2">
+          <span class="truncate text-[15px] font-medium">{bot.name}</span>
+          {bot.project_name && (
+            <span class="shrink-0 rounded-full bg-[var(--ab-field)] px-2 py-0.5 text-[10px] text-[var(--ab-muted)]">{bot.project_name}</span>
+          )}
+        </span>
         {bot.preview && <span class="block truncate text-sm text-[var(--ab-muted)]">{bot.preview}</span>}
       </span>
       <span class="flex flex-col items-end gap-2">

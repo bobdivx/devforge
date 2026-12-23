@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -54,7 +55,7 @@ class AssistantDeleteUiTest {
         compose.waitForIdle()
         compose.onNodeWithTag("assistant-lobby").assertIsDisplayed()
         compose.onNodeWithText("Recettes").assertIsDisplayed()
-        compose.onNodeWithText("Supprimer TAD tesla ?").assertDoesNotExist()
+        compose.onNodeWithText("Supprimer TAD tesla ?").assertIsNotDisplayed()
     }
 
     @Test
@@ -72,6 +73,23 @@ class AssistantDeleteUiTest {
         compose.onNodeWithTag("pill-Supprimer").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Suppression…").assertIsDisplayed()
+    }
+
+    @Test
+    fun defaultBotCannotBeDeleted() {
+        val main = bot.copy(name = "DevForge", isDefault = true)
+        val state = AssistantUiState(
+            pane = AssistantPane.Chat,
+            loading = false,
+            lobby = lobby.copy(featured = main),
+            home = home.copy(bot = main),
+        )
+        compose.setContent {
+            DevForgeTheme { Screen(state) }
+        }
+        compose.onNodeWithTag("assistant-Menu").performClick()
+        compose.onNodeWithText("Renommer").assertIsDisplayed()
+        compose.onNodeWithTag("menu-Supprimer").assertIsNotDisplayed()
     }
 
     @Test
@@ -95,7 +113,7 @@ class AssistantDeleteUiTest {
         compose.onNodeWithTag("pill-OK").performClick()
         compose.waitForIdle()
         compose.onNodeWithText("Tesla").assertIsDisplayed()
-        compose.onNodeWithTag("assistant-rename").assertDoesNotExist()
+        compose.onNodeWithTag("assistant-rename").assertIsNotDisplayed()
     }
 
     @androidx.compose.runtime.Composable

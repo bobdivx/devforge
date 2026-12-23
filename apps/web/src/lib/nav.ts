@@ -3,7 +3,7 @@ export type NavItem = { href: string; label: string; key: string; beta?: boolean
 /** Navigation produit, visible pour chaque compte. */
 const USER_NAV: NavItem[] = [
   { href: '/app', label: 'Apps', key: 'home' },
-  { href: '/app/assistant', label: 'Assistant', key: 'assistant' },
+  { href: '/app/assistant', label: 'Bots', key: 'assistant' },
   { href: '/app/mcp', label: 'MCP', key: 'mcp' },
   { href: '/app/tokens', label: 'Tokens', key: 'tokens' },
   { href: '/app/team', label: 'Compte', key: 'team' },
@@ -13,7 +13,7 @@ const USER_NAV: NavItem[] = [
 /** Infra et opérateur — `instance_admin` uniquement. */
 const ADMIN_NAV: NavItem[] = [
   { href: '/app', label: 'Apps', key: 'home' },
-  { href: '/app/assistant', label: 'Assistant', key: 'assistant' },
+  { href: '/app/assistant', label: 'Bots', key: 'assistant' },
   { href: '/app/runners', label: 'Runners', key: 'runners' },
   { href: '/app/mcp', label: 'MCP', key: 'mcp' },
   { href: '/app/tokens', label: 'Tokens', key: 'tokens' },
@@ -47,7 +47,7 @@ export function globalNavForRole(role?: string | null): NavItem[] {
 export function mobileBottomNav(_role?: string | null): NavItem[] {
   return [
     { href: '/app', label: 'Apps', key: 'home' },
-    { href: '/app/assistant', label: 'Assistant', key: 'assistant' },
+    { href: '/app/assistant', label: 'Bots', key: 'assistant' },
     { href: '#agents', label: 'Agents', key: 'agents' },
     { href: '/app/settings', label: 'Paramètres', key: 'settings' },
   ];
@@ -60,7 +60,7 @@ export function mobileAvatarNav(role?: string | null): NavItem[] {
 }
 
 const PROJECT_PRIMARY_KEYS = ['overview', 'workspace', 'agents', 'deployments'] as const;
-const PROJECT_MORE_KEYS = ['logs', 'domains', 'git', 'actions', 'database', 'env', 'backups', 'settings', 'home'] as const;
+const PROJECT_MORE_KEYS = ['logs', 'domains', 'git', 'actions', 'database', 'env', 'backups', 'settings', 'bot'] as const;
 
 function projectNavItems(uuid: string, opts?: { workspace?: boolean }): NavItem[] {
   const base = `/app/projects/view?uuid=${encodeURIComponent(uuid)}`;
@@ -77,8 +77,7 @@ function projectNavItems(uuid: string, opts?: { workspace?: boolean }): NavItem[
     { href: `${base}&tab=env`, label: 'Env', key: 'env' },
     { href: `${base}&tab=backups`, label: 'Sauvegardes', key: 'backups' },
     { href: `${base}&tab=settings`, label: 'Paramètres', key: 'settings' },
-    // Ancien home (chat Braise) reste accessible explicitement.
-    { href: `${base}&tab=home`, label: 'Chat (Braise)', key: 'home' },
+    { href: `/app/assistant?project=${encodeURIComponent(uuid)}`, label: 'Bot', key: 'bot' },
   ];
   if (opts?.workspace === false) return items.filter((item) => item.key !== 'workspace');
   return items;

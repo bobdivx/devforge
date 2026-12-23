@@ -22,6 +22,14 @@ class AssistantLobbyTest {
         assertEquals(2, filterBots(bots, "  ").size)
     }
 
+    @Test fun search_matches_the_app_badge() {
+        val bots = listOf(
+            AssistantBot(id = "app", name = "Nova", projectId = "p-vigie", projectName = "Vigie"),
+            bot("Recettes"),
+        )
+        assertEquals(listOf("Nova"), filterBots(bots, "vigie").map { it.name })
+    }
+
     @Test fun clock_is_the_hour_today_and_the_day_otherwise() {
         assertEquals("19:00", clockLabel("2026-12-21T18:00:00Z", now, zone))
         assertEquals("20 déc.", clockLabel("2026-12-20T18:00:00Z", now, zone))

@@ -10,7 +10,9 @@ internal fun filterBots(bots: List<AssistantBot>, query: String): List<Assistant
     val q = query.trim().lowercase()
     if (q.isEmpty()) return bots
     return bots.filter { bot ->
-        bot.name.lowercase().contains(q) || bot.preview.lowercase().contains(q)
+        bot.name.lowercase().contains(q) ||
+            bot.preview.lowercase().contains(q) ||
+            bot.projectName.orEmpty().lowercase().contains(q)
     }
 }
 

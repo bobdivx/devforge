@@ -1,5 +1,5 @@
 import { fireEvent, render, waitFor } from '@testing-library/preact';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AssistantHome, AssistantLobby } from '../lib/assistant';
 
 const lobby: AssistantLobby = {
@@ -73,6 +73,7 @@ const { api } = vi.hoisted(() => ({
     })),
     assistantHome: vi.fn(),
     assistantOpenBot: vi.fn(),
+    assistantOpenProjectBot: vi.fn(),
     assistantCreateBot: vi.fn(),
     assistantPinBot: vi.fn(),
     assistantReadNotices: vi.fn(async () => ({ data: { ok: true } })),
@@ -100,6 +101,10 @@ vi.mock('../lib/api', () => ({ api }));
 import { AssistantPage } from './AssistantPage';
 
 describe('AssistantPage', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/app/assistant');
+  });
+
   it('ouvre un bot puis la carte d’accord, sans exécuter avant Approuver', async () => {
     api.assistantHome.mockResolvedValue({ data: lobby });
     api.assistantOpenBot.mockResolvedValue({ data: home });
@@ -116,7 +121,7 @@ describe('AssistantPage', () => {
     expect(await view.findByRole('button', { name: 'Brise' })).toBeTruthy();
     expect(view.getByPlaceholderText('Rechercher')).toBeTruthy();
     expect(view.getByLabelText('Non lu')).toBeTruthy();
-    expect(view.getAllByRole('link', { name: 'Assistant' }).length).toBeGreaterThan(0);
+    expect(view.getAllByRole('link', { name: 'Bots' }).length).toBeGreaterThan(0);
     fireEvent.click(view.getByRole('button', { name: 'Brise' }));
     expect(await view.findByText('Ton accord est nécessaire')).toBeTruthy();
     expect(api.assistantDecide).not.toHaveBeenCalled();
@@ -318,5 +323,74 @@ describe('AssistantPage', () => {
     await waitFor(() => expect(view.queryByTestId('assistant-modal')).toBeNull());
     expect(view.getByText('Tesla')).toBeTruthy();
     expect(view.getByPlaceholderText('Demander à Tesla')).toBeTruthy();
+  });
+
+  it('affiche le badge de l’app et ouvre le bot dédié depuis ?project=', async () => {
+    const withApp: AssistantLobby = {
+      ...lobby,
+      bots: [
+        ...lobby.bots,
+        {
+          id: 'bot-app',
+          name: 'Vigie',
+          shape: 'tile',
+          color: 'blue',
+          pinned: false,
+          unread: false,
+          preview: '',
+          updated_at: '2026-12-21T17:33:00Z',
+          project_id: 'p-vigie',
+          project_name: 'Vigie',
+        },
+      ],
+    };
+    api.assistantHome.mockResolvedValue({ data: withApp });
+    api.assistantOpenProjectBot.mockResolvedValue({
+      data: {
+        ...home,
+        thread: { id: 'th-app', title: 'Vigie', bot_id: 'bot-app' },
+        bot: withApp.bots[1],
+        messages: [],
+      },
+    });
+    window.history.replaceState(null, '', '/app/assistant?project=p-vigie');
+    const view = render(<AssistantPage />);
+    await waitFor(() => expect(api.assistantOpenProjectBot).toHaveBeenCalledWith('p-vigie'));
+    window.history.replaceState(null, '', '/app/assistant');
+    expect(view.queryByText(/modèle/i)).toBeNull();
+  });
+
+  it('montre le nom de l’app sur la liste des bots', async () => {
+    api.assistantHome.mockResolvedValue({
+      data: {
+        ...lobby,
+        bots: [
+          {
+            ...lobby.bots[0],
+            project_id: 'p-vigie',
+            project_name: 'Vigie',
+          },
+        ],
+      },
+    });
+    const view = render(<AssistantPage />);
+    expect(await view.findByText('Vigie')).toBeTruthy();
+  });
+
+  it('ne propose pas de supprimer le bot principal', async () => {
+    api.assistantHome.mockResolvedValue({
+      data: {
+        ...lobby,
+        featured: { ...lobby.featured!, name: 'DevForge', is_default: true },
+      },
+    });
+    api.assistantOpenBot.mockResolvedValue({
+      data: { ...home, bot: { ...lobby.featured!, name: 'DevForge', is_default: true } },
+    });
+    const view = render(<AssistantPage />);
+    fireEvent.click(await view.findByRole('button', { name: 'DevForge' }));
+    fireEvent.click(await view.findByLabelText('Menu'));
+    expect(view.queryByRole('menuitem', { name: 'Supprimer' })).toBeNull();
+    expect(view.getByRole('menuitem', { name: 'Renommer' })).toBeTruthy();
   });
 });

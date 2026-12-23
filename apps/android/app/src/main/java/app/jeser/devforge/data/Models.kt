@@ -762,6 +762,9 @@ data class AssistantBot(
     val unread: Boolean = false,
     val preview: String = "",
     @SerialName("updated_at") val updatedAt: String = "",
+    @SerialName("is_default") val isDefault: Boolean = false,
+    @SerialName("project_id") val projectId: String? = null,
+    @SerialName("project_name") val projectName: String? = null,
 )
 
 @Serializable

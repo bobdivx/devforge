@@ -339,7 +339,9 @@ internal fun AssistantConversation(
                             MenuItem("Rechercher dans la conversation") { haptic(); more = false; sheet = Sheet.Search }
                             MenuItem("Bibliothèque") { haptic(); more = false; onLibrary(); sheet = Sheet.Library }
                             MenuItem("Partager comme modèle…") { haptic(); more = false; onShare(); sheet = Sheet.Share }
-                            MenuItem("Supprimer", danger = true) { haptic(); more = false; sheet = Sheet.Confirm }
+                            if (bot?.isDefault != true) {
+                                MenuItem("Supprimer", danger = true) { haptic(); more = false; sheet = Sheet.Confirm }
+                            }
                         }
                     }
                     Column(Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
