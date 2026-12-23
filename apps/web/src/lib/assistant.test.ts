@@ -28,6 +28,7 @@ describe('assistant', () => {
 
   it('nomme les outils et filtre les bots sans appel réseau', () => {
     expect(toolLabel('memory_forget')).toBe('Oublier un souvenir');
+    expect(toolLabel('run_python')).toBe('Calcul Python');
     expect(toolLabel('ha:turn_on')).toBe('ha:turn_on');
     expect(statusLabel('needs_decision')).toBe('Accord en attente');
     expect(statusLabel(null)).toBe('Pas encore lancée');

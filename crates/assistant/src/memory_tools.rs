@@ -23,6 +23,7 @@ pub enum BuiltinTool {
     RunRoutineNow,
     WebSearch,
     WebFetch,
+    RunPython,
 }
 
 impl BuiltinTool {
@@ -44,6 +45,7 @@ impl BuiltinTool {
             BuiltinTool::RunRoutineNow => "run_routine_now",
             BuiltinTool::WebSearch => "web_search",
             BuiltinTool::WebFetch => "web_fetch",
+            BuiltinTool::RunPython => "run_python",
         }
     }
 
@@ -65,6 +67,7 @@ impl BuiltinTool {
             "run_routine_now" => BuiltinTool::RunRoutineNow,
             "web_search" => BuiltinTool::WebSearch,
             "web_fetch" => BuiltinTool::WebFetch,
+            "run_python" => BuiltinTool::RunPython,
             _ => return None,
         })
     }
@@ -200,6 +203,17 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
             "web_fetch",
             "Lit le texte d'une page http(s) publique déjà trouvée.",
             obj(json!({"url": {"type": "string"}}), &["url"]),
+        ),
+        def(
+            "run_python",
+            "Exécute un court extrait Python pur dans un bac à sable (calculs exacts, tri, dates, JSON, texte, logique). Pas de paquets pip, pas de fichiers, pas de réseau, pas de variables d'environnement. `print(...)` est renvoyé dans stdout. `inputs` injecte des variables nommées. Limites : 2 s, 16 Mio, sortie 16 Kio.",
+            obj(
+                json!({
+                    "code": {"type": "string", "description": "Code Python à exécuter"},
+                    "inputs": {"type": "object", "description": "Variables nommées injectées dans le script"}
+                }),
+                &["code"],
+            ),
         ),
     ]
 }
@@ -416,6 +430,7 @@ mod tests {
             BuiltinTool::McpCallTool,
             BuiltinTool::RoutineTrigger,
             BuiltinTool::RunRoutineNow,
+            BuiltinTool::RunPython,
         ] {
             assert!(names.iter().any(|n| n == tool.name()));
         }
