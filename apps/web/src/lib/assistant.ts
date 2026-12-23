@@ -32,6 +32,11 @@ export type AssistantCard = {
   kind: string;
   prompt: string;
   options: AssistantChoice[];
+  service?: string;
+  preset_id?: string;
+  url?: string;
+  label?: string;
+  href?: string;
 };
 
 export type AssistantActivity = {
@@ -280,8 +285,10 @@ export function filterMessages(messages: AssistantMessage[], query: string): Ass
     return Boolean(
       message.cards?.some(
         (card) =>
-          card.prompt.toLowerCase().includes(q) ||
-          card.options.some((option) => option.label.toLowerCase().includes(q)),
+          (card.prompt || '').toLowerCase().includes(q) ||
+          (card.options || []).some((option) => option.label.toLowerCase().includes(q)) ||
+          (card.label || '').toLowerCase().includes(q) ||
+          (card.service || '').toLowerCase().includes(q),
       ),
     );
   });

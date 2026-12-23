@@ -637,6 +637,7 @@ private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Uni
     val mine = message.role == "user"
     val pending = if (!mine) pendingApproval(message.toolCalls) else null
     val choice = message.cards.firstOrNull { it.kind == "choice" && it.options.size >= 2 }
+    val connect = message.cards.firstOrNull { it.kind == "connect_mcp" }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
         if (message.content.isNotBlank() || message.attachments.isNotEmpty()) {
             Column(
@@ -646,6 +647,14 @@ private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Uni
                     AssistantMarkdown(message.content, if (mine) Color(0xFF18181B) else palette.ink)
                 }
                 message.attachments.forEach { file -> FileRow(file, onFile) }
+            }
+        }
+        if (connect != null) {
+            val title = connect.label.ifBlank { if (connect.service.isBlank()) "Connecter le service" else "Connecter ${connect.service}" }
+            Column(Modifier.padding(top = 8.dp).fillMaxWidth(0.92f).clip(RoundedCornerShape(18.dp)).background(palette.card).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (connect.service.isBlank()) "Connecteur manquant" else "${connect.service} n’est pas encore connecté", color = palette.ink, fontSize = 15.sp)
+                Text("Ouvre MCP dans DevForge web pour relier ce service, puis reviens ici.", color = palette.muted, fontSize = 14.sp)
+                Text(title, color = palette.ink, fontSize = 14.sp, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(palette.field).padding(10.dp))
             }
         }
         if (choice != null) {

@@ -13,15 +13,19 @@ internal fun filterThread(messages: List<AssistantMessage>, query: String): List
         message.content.lowercase().contains(q) ||
             message.attachments.any { it.name.lowercase().contains(q) } ||
             message.cards.any { card ->
-                card.prompt.lowercase().contains(q) || card.options.any { it.label.lowercase().contains(q) }
+                card.prompt.lowercase().contains(q) ||
+                    card.options.any { it.label.lowercase().contains(q) } ||
+                    card.label.lowercase().contains(q) ||
+                    card.service.lowercase().contains(q)
             }
     }
 }
 
 /** Texte lu à voix haute : le message, sinon la question à choix. */
 internal fun speechText(message: AssistantMessage): String {
-    val card = message.cards.firstOrNull { it.kind == "choice" }?.prompt.orEmpty()
-    return message.content.ifBlank { card }.take(500)
+    val choice = message.cards.firstOrNull { it.kind == "choice" }?.prompt.orEmpty()
+    val connect = message.cards.firstOrNull { it.kind == "connect_mcp" }?.let { it.label.ifBlank { it.service } }.orEmpty()
+    return message.content.ifBlank { choice.ifBlank { connect } }.take(500)
 }
 
 internal fun levelFromRms(rmsdB: Float): Float = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)

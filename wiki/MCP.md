@@ -51,12 +51,16 @@ Mode d’emploi : [`cursor-plugin/devforge/README.md`](../cursor-plugin/devforge
 
 Page **MCP** (`/app/mcp`) :
 
-- Catalogue (Turso, Slack, GitHub, …)
+- Catalogue (Turso, Slack, GitHub, X, …)
+- Coller une URL → `POST /api/v1/mcp/probe` (transport + auth, LAN autorisé, métadonnées cloud refusées)
+- Import `mcp.json` : `POST /api/v1/mcp/import` (HTTP/SSE seulement ; stdio annoncé pour la suite)
 - `GET/POST /api/v1/mcp/servers`
 - Tools distants : `GET /api/v1/mcp/servers/{id}/tools`
-- OAuth : start / callback / disconnect + `client-metadata.json`
+- Transport : Streamable HTTP, repli SSE historique (`auto` | `streamable_http` | `sse`)
+- OAuth 2.1 : CIMD (`GET /.well-known/mcp-client.json`), DCR, identifiants manuels, refresh automatique
 
 Outils agent : `mcp_list_servers`, `mcp_list_remote_tools`, `mcp_call_tool`.
+L’assistant personnel appelle tous les serveurs distants activés. Si un service manque, il peut afficher une carte `connect_mcp` vers `/app/mcp`.
 
 Sans MCP GitHub, `create_github_repo` échoue avec un hint vers Settings → MCP.
 

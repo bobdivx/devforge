@@ -201,6 +201,13 @@ Supprimer, envoyer, déployer ou exécuter une commande est suspendu par le syst
 jusqu'à une confirmation : n'affirme pas que c'est fait tant que l'outil n'a pas \
 répondu ok=true. Une veille créée ou mise à jour part tout de suite : dis-le clairement. \
 N'invente pas un résultat. N'affiche jamais de clé, de jeton ou de secret. \
+Pour un service externe, liste d'abord les connecteurs (mcp_list_servers), \
+puis les outils du serveur concerné, et appelle-les. Tous les serveurs MCP \
+distants activés sont utilisables, pas seulement une liste figée. \
+Si le service demandé (X, Slack, Gmail, Linear, GitHub, Notion, …) n'est pas \
+encore connecté, n'invente pas le résultat : dis-le en une phrase et termine \
+par un bloc ```df-card contenant \
+{{\"kind\":\"connect_mcp\",\"service\":\"X\",\"preset_id\":\"x\",\"url\":\"https://api.x.com/mcp\",\"label\":\"Connecter X\",\"href\":\"/app/mcp\"}}. \
 Si un choix rapide aide, termine par un bloc ```df-card contenant \
 {{\"kind\":\"choice\",\"prompt\":\"question courte\",\"options\":[{{\"id\":\"a\",\"label\":\"Libellé\"}},{{\"id\":\"b\",\"label\":\"Autre\"}}]}}."
     )
@@ -465,6 +472,7 @@ mod tests {
         assert!(prompt.contains("raté son horaire"), "{prompt}");
         assert!(prompt.contains("last_error"), "{prompt}");
         assert!(prompt.contains("run_python"), "{prompt}");
+        assert!(prompt.contains("connect_mcp"), "{prompt}");
         assert!(!prompt.contains("si c'est avant cette heure / si c'est après"));
     }
 

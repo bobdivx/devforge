@@ -69,7 +69,30 @@ const ICON_DOMAIN: Record<string, string> = {
   notion: 'notion.so',
   stripe: 'stripe.com',
   github: 'github.com',
+  x: 'x.com',
 };
+
+export type ProbeView = {
+  ok: boolean;
+  url: string;
+  transport: string;
+  auth_mode: string;
+  oauth?: {
+    issuer?: string | null;
+    scopes?: string[];
+    cimd?: boolean;
+    dcr?: boolean;
+  } | null;
+  tools: string[];
+  tool_count: number;
+  message: string;
+};
+
+export function probeActionLabel(authMode: string): string {
+  if (authMode === 'oauth') return 'Connecter avec OAuth';
+  if (authMode === 'bearer_or_headers') return 'Enregistrer avec un jeton';
+  return 'Enregistrer';
+}
 
 function iconCandidates(id: string): string[] {
   const domain = ICON_DOMAIN[id];
@@ -361,6 +384,24 @@ export function McpPage() {
   const [toolsLoading, setToolsLoading] = useState(false);
   const [testing, setTesting] = useState(false);
   const [toolsStatusMap, setToolsStatusMap] = useState<Record<string, boolean>>({});
+  const [quickUrl, setQuickUrl] = useState('');
+  const [quickName, setQuickName] = useState('');
+  const [quickHeader, setQuickHeader] = useState('');
+  const [quickApiKey, setQuickApiKey] = useState('');
+  const [quickClientId, setQuickClientId] = useState('');
+  const [quickClientSecret, setQuickClientSecret] = useState('');
+  const [quickTransport, setQuickTransport] = useState('auto');
+  const [probing, setProbing] = useState(false);
+  const [probe, setProbe] = useState<ProbeView | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [importPreview, setImportPreview] = useState<{
+    remote: Array<{ name: string; url: string; transport: string; header_keys: string[] }>;
+    skipped_stdio: Array<{ name: string; command: string; reason: string }>;
+    skipped_other: string[];
+    stdio_notice: string;
+  } | null>(null);
 
   async function load() {
     try {
@@ -378,6 +419,14 @@ export function McpPage() {
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    if (!catalog.length) return;
+    const presetId = new URLSearchParams(window.location.search).get('preset');
+    if (!presetId) return;
+    const item = catalog.find((entry) => entry.id === presetId);
+    if (item) openPreset(item);
+  }, [catalog]);
 
   function openPreset(p: CatalogItem) {
     setPickerOpen(false);
@@ -516,6 +565,124 @@ export function McpPage() {
     }
   }
 
+  function quickHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (quickHeader.trim()) headers.Authorization = quickHeader.trim();
+    if (quickApiKey.trim()) headers['X-Api-Key'] = quickApiKey.trim();
+    return headers;
+  }
+
+  async function detectUrl() {
+    const url = quickUrl.trim();
+    if (!url) {
+      toast.push({ title: 'Colle une URL MCP', tone: 'warn' });
+      return;
+    }
+    setProbing(true);
+    setProbe(null);
+    try {
+      const r = await api.mcpProbe({
+        url,
+        headers: quickHeaders(),
+        transport: quickTransport,
+      });
+      setProbe(r.data);
+      if (!quickName.trim()) {
+        try {
+          setQuickName(new URL(url).hostname.replace(/^www\./, ''));
+        } catch {
+          setQuickName('MCP');
+        }
+      }
+    } catch (err) {
+      toast.push({ title: 'Détection impossible', detail: String(err), tone: 'danger' });
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  async function saveQuick(startOauth: boolean) {
+    const url = (probe?.url || quickUrl).trim();
+    if (!url) return;
+    setBusy(true);
+    try {
+      const fields: Record<string, string> = {
+        name: quickName.trim() || 'MCP',
+        url,
+      };
+      if (quickHeader.trim()) fields.auth_header = quickHeader.trim();
+      if (quickApiKey.trim()) fields['header:X-Api-Key'] = quickApiKey.trim();
+      if (quickClientId.trim()) fields.oauth_client_id = quickClientId.trim();
+      if (quickClientSecret.trim()) fields.oauth_client_secret = quickClientSecret.trim();
+      const saved = await api.mcpUpsert({
+        catalog_id: 'custom',
+        name: fields.name,
+        url,
+        transport: probe?.transport || quickTransport,
+        fields,
+      });
+      if (startOauth && saved.data?.id) {
+        const { auth_url } = await api.mcpOAuthStart(saved.data.id);
+        const popup = window.open(auth_url, 'mcp_oauth', 'width=600,height=700,popup=yes,scrollbars=yes');
+        if (!popup) {
+          window.location.assign(auth_url);
+          return;
+        }
+        const handleMessage = (event: MessageEvent) => {
+          if (event.data?.type === 'mcp_oauth_success') {
+            window.removeEventListener('message', handleMessage);
+            toast.push({ title: 'OAuth connecté', tone: 'ok' });
+            load();
+          }
+        };
+        window.addEventListener('message', handleMessage);
+      } else {
+        toast.push({ title: `${fields.name} enregistré`, tone: 'ok' });
+      }
+      setProbe(null);
+      setQuickUrl('');
+      await load();
+    } catch (err) {
+      toast.push({ title: 'Enregistrement KO', detail: String(err), tone: 'danger' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function previewImport() {
+    setImportBusy(true);
+    try {
+      const r = await api.mcpImport({ json: importText, save: false });
+      setImportPreview(r.data);
+    } catch (err) {
+      toast.push({ title: 'Import illisible', detail: String(err), tone: 'danger' });
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
+  async function confirmImport() {
+    setImportBusy(true);
+    try {
+      const r = await api.mcpImport({ json: importText, save: true });
+      const n = r.data.imported?.length ?? 0;
+      const skipped = r.data.skipped_stdio?.length ?? 0;
+      toast.push({
+        title: n ? `${n} serveur${n > 1 ? 's' : ''} importé${n > 1 ? 's' : ''}` : 'Aucun serveur distant',
+        detail: skipped ? r.data.stdio_notice : undefined,
+        tone: n ? 'ok' : 'warn',
+      });
+      setImportOpen(false);
+      setImportText('');
+      setImportPreview(null);
+      await load();
+    } catch (err) {
+      toast.push({ title: 'Import KO', detail: String(err), tone: 'danger' });
+    } finally {
+      setImportBusy(false);
+    }
+  }
+
   async function disconnectOAuth() {
     if (!manage) return;
     setBusy(true);
@@ -538,6 +705,123 @@ export function McpPage() {
           {error}
         </Alert>
       )}
+
+      <section class="mb-6 rounded-2xl border border-[var(--color-line)] bg-[var(--color-surface-raised)] p-4" data-df-mcp-quick>
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-sm font-medium text-[var(--color-ink)]">Connecter une URL</h2>
+            <p class="mt-1 text-xs text-[var(--color-ink-muted)]">
+              Colle l’adresse d’un serveur MCP distant. DevForge détecte le transport et le mode d’auth.
+            </p>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={() => setImportOpen(true)}>
+            Importer mcp.json
+          </Button>
+        </div>
+        <form
+          class="mt-4 grid gap-3 md:grid-cols-[1fr_auto]"
+          onSubmit={(e) => {
+            e.preventDefault();
+            detectUrl();
+          }}
+        >
+          <Input
+            label="URL MCP"
+            type="url"
+            placeholder="https://exemple.com/mcp"
+            value={quickUrl}
+            onInput={(e) => setQuickUrl((e.target as HTMLInputElement).value)}
+          />
+          <div class="flex items-end">
+            <Button type="submit" variant="secondary" disabled={probing}>
+              {probing ? 'Détection…' : 'Détecter'}
+            </Button>
+          </div>
+        </form>
+        {probe && (
+          <div class="mt-4 space-y-3" data-df-mcp-probe>
+            <Alert tone={probe.ok || probe.auth_mode === 'oauth' ? 'info' : 'warn'} class="text-xs">
+              <p class="font-medium">{probe.message || 'Serveur détecté'}</p>
+              <p class="mt-1 text-[var(--color-ink-muted)]">
+                Transport {probe.transport || 'auto'} · Auth {probe.auth_mode || 'inconnu'}
+                {probe.tool_count ? ` · ${probe.tool_count} outil${probe.tool_count > 1 ? 's' : ''}` : ''}
+              </p>
+              {probe.tools?.length ? (
+                <p class="mt-1 font-mono text-[11px] text-[var(--color-ink-faint)]">{probe.tools.slice(0, 8).join(', ')}</p>
+              ) : null}
+              {probe.oauth?.issuer ? (
+                <p class="mt-1 text-[var(--color-ink-muted)]">
+                  Émetteur {probe.oauth.issuer}
+                  {probe.oauth.cimd ? ' · CIMD' : ''}
+                  {probe.oauth.dcr ? ' · DCR' : ''}
+                </p>
+              ) : null}
+            </Alert>
+            <div class="grid gap-3 md:grid-cols-2">
+              <Input
+                label="Nom"
+                value={quickName}
+                onInput={(e) => setQuickName((e.target as HTMLInputElement).value)}
+              />
+              <label class="flex min-w-0 w-full flex-col gap-1.5 text-sm">
+                <span class="font-medium text-[var(--color-ink)]">Transport</span>
+                <select
+                  class="rounded-xl border border-[var(--color-line)] bg-transparent px-3 py-2 text-sm"
+                  value={quickTransport}
+                  onChange={(e) => setQuickTransport((e.target as HTMLSelectElement).value)}
+                >
+                  <option value="auto">Auto</option>
+                  <option value="streamable_http">Streamable HTTP</option>
+                  <option value="sse">SSE historique</option>
+                </select>
+              </label>
+              {(probe.auth_mode === 'bearer_or_headers' || probe.auth_mode === 'oauth') && (
+                <>
+                  <Input
+                    label="Authorization (optionnel)"
+                    type="password"
+                    placeholder="Bearer …"
+                    value={quickHeader}
+                    onInput={(e) => setQuickHeader((e.target as HTMLInputElement).value)}
+                  />
+                  <Input
+                    label="X-Api-Key (optionnel)"
+                    type="password"
+                    value={quickApiKey}
+                    onInput={(e) => setQuickApiKey((e.target as HTMLInputElement).value)}
+                  />
+                </>
+              )}
+              {probe.auth_mode === 'oauth' && !probe.oauth?.cimd && !probe.oauth?.dcr && (
+                <>
+                  <Input
+                    label="Client ID OAuth"
+                    value={quickClientId}
+                    onInput={(e) => setQuickClientId((e.target as HTMLInputElement).value)}
+                  />
+                  <Input
+                    label="Client Secret (optionnel)"
+                    type="password"
+                    value={quickClientSecret}
+                    onInput={(e) => setQuickClientSecret((e.target as HTMLInputElement).value)}
+                  />
+                </>
+              )}
+            </div>
+            <div class="flex flex-wrap gap-2">
+              {probe.auth_mode === 'oauth' ? (
+                <Button type="button" variant="primary" disabled={busy} onClick={() => saveQuick(true)}>
+                  {probeActionLabel(probe.auth_mode)}
+                </Button>
+              ) : (
+                <Button type="button" variant="secondary" disabled={busy} onClick={() => saveQuick(false)}>
+                  {probeActionLabel(probe.auth_mode)}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {loading ? (
         <HubGrid cols={5}>
@@ -569,6 +853,56 @@ export function McpPage() {
           Aucune intégration pour l’instant. Ajoute-en une pour commencer.
         </p>
       )}
+
+      <Modal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Importer mcp.json"
+        description="Colle un bloc Cursor ou Claude Desktop. Les serveurs distants sont importés ; stdio arrive ensuite."
+        size="lg"
+        footer={
+          <>
+            <Button type="button" variant="ghost" onClick={() => setImportOpen(false)}>
+              Annuler
+            </Button>
+            <Button type="button" variant="outline" disabled={importBusy || !importText.trim()} onClick={previewImport}>
+              {importBusy ? 'Lecture…' : 'Prévisualiser'}
+            </Button>
+            <Button type="button" variant="secondary" disabled={importBusy || !importText.trim()} onClick={confirmImport}>
+              Importer
+            </Button>
+          </>
+        }
+      >
+        <label class="flex flex-col gap-1.5 text-sm">
+          <span class="font-medium">mcp.json</span>
+          <textarea
+            class="min-h-40 rounded-xl border border-[var(--color-line)] bg-transparent px-3 py-2 font-mono text-xs"
+            value={importText}
+            onInput={(e) => setImportText((e.target as HTMLTextAreaElement).value)}
+            placeholder='{"mcpServers":{"github":{"url":"https://api.githubcopilot.com/mcp/"}}}'
+          />
+        </label>
+        {importPreview && (
+          <div class="mt-4 space-y-2 text-sm" data-df-mcp-import-preview>
+            {importPreview.remote.map((item) => (
+              <p key={`${item.name}-${item.url}`}>
+                {item.name} · {item.url}
+              </p>
+            ))}
+            {importPreview.skipped_stdio.map((item) => (
+              <Alert key={item.name} tone="warn" class="text-xs">
+                {item.name} : {item.reason}
+              </Alert>
+            ))}
+            {importPreview.skipped_other.map((item) => (
+              <p key={item} class="text-xs text-[var(--color-ink-muted)]">
+                Ignoré : {item}
+              </p>
+            ))}
+          </div>
+        )}
+      </Modal>
 
       {/* Catalogue — choisir une intégration */}
       <Modal

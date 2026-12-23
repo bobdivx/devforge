@@ -3828,5 +3828,7 @@ mod due_tests {
         assert!(prompt.contains("Europe/Paris"), "{prompt}");
         assert!(prompt.contains("Heure UTC"), "{prompt}");
         assert!(prompt.contains("last_error"), "{prompt}");
+        assert!(prompt.contains("connect_mcp"), "{prompt}");
+        assert!(prompt.contains("mcp_list_servers"), "{prompt}");
     }
 }

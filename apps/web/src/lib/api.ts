@@ -2075,11 +2075,46 @@ export const api = {
     url?: string;
     enabled?: boolean;
     fields?: Record<string, string>;
+    headers?: Record<string, string>;
+    transport?: string;
+    oauth_client_id?: string;
+    oauth_client_secret?: string;
   }) =>
     request<{ data: { id: string; name: string; catalog_id?: string | null } }>('/mcp/servers', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  mcpProbe: (body: { url: string; headers?: Record<string, string>; transport?: string }) =>
+    request<{
+      data: {
+        ok: boolean;
+        url: string;
+        transport: string;
+        auth_mode: string;
+        oauth?: {
+          issuer?: string | null;
+          authorization_endpoint?: string | null;
+          token_endpoint?: string | null;
+          registration_endpoint?: string | null;
+          scopes?: string[];
+          cimd?: boolean;
+          dcr?: boolean;
+        } | null;
+        tools: string[];
+        tool_count: number;
+        message: string;
+      };
+    }>('/mcp/probe', { method: 'POST', body: JSON.stringify(body) }),
+  mcpImport: (body: { json?: string; mcp_json?: unknown; save?: boolean }) =>
+    request<{
+      data: {
+        imported: Array<{ id: string; name: string; url: string }>;
+        remote: Array<{ name: string; url: string; transport: string; header_keys: string[] }>;
+        skipped_stdio: Array<{ name: string; command: string; reason: string }>;
+        skipped_other: string[];
+        stdio_notice: string;
+      };
+    }>('/mcp/import', { method: 'POST', body: JSON.stringify(body) }),
   mcpDelete: (id: string) =>
     request<{ ok: boolean }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   mcpTools: (id: string) =>

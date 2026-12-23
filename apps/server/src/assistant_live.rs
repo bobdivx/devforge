@@ -125,7 +125,7 @@ pub fn split_cards(content: &str) -> (String, Value) {
     };
     let raw = after[..end].trim();
     let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    let card = normalize_choice(&parsed);
+    let card = normalize_card(&parsed);
     let mut visible = content[..start].trim().to_string();
     let rest = after[end + 3..].trim();
     if !rest.is_empty() {
@@ -136,6 +136,53 @@ pub fn split_cards(content: &str) -> (String, Value) {
     }
     let cards = if card.is_null() { json!([]) } else { json!([card]) };
     (visible.trim().to_string(), cards)
+}
+
+fn normalize_card(v: &Value) -> Value {
+    match v.get("kind").and_then(|k| k.as_str()) {
+        Some("connect_mcp") => normalize_connect(v),
+        Some("choice") => normalize_choice(v),
+        _ => Value::Null,
+    }
+}
+
+fn clip(raw: &str, max: usize) -> String {
+    raw.trim().chars().take(max).collect()
+}
+
+fn normalize_connect(v: &Value) -> Value {
+    let service = clip(v.get("service").and_then(|s| s.as_str()).unwrap_or(""), 40);
+    let label_raw = v.get("label").and_then(|s| s.as_str()).unwrap_or("");
+    let label = if label_raw.trim().is_empty() {
+        if service.is_empty() {
+            "Connecter le service".into()
+        } else {
+            format!("Connecter {service}")
+        }
+    } else {
+        clip(label_raw, 80)
+    };
+    if service.is_empty() && label.is_empty() {
+        return Value::Null;
+    }
+    let preset = clip(v.get("preset_id").and_then(|s| s.as_str()).unwrap_or(""), 40);
+    let url = clip(v.get("url").and_then(|s| s.as_str()).unwrap_or(""), 240);
+    let href_raw = v.get("href").and_then(|s| s.as_str()).unwrap_or("/app/mcp");
+    let href = if href_raw.starts_with("/app/") {
+        clip(href_raw, 120)
+    } else {
+        "/app/mcp".into()
+    };
+    json!({
+        "kind": "connect_mcp",
+        "service": service,
+        "preset_id": preset,
+        "url": url,
+        "label": label,
+        "href": href,
+        "prompt": label,
+        "options": [],
+    })
 }
 
 fn normalize_choice(v: &Value) -> Value {
@@ -183,7 +230,12 @@ pub fn card_prompts(raw: &str) -> Vec<String> {
     v.as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|c| c.get("prompt").and_then(|p| p.as_str()).map(|s| s.to_string()))
+                .filter_map(|c| {
+                    c.get("prompt")
+                        .or_else(|| c.get("label"))
+                        .and_then(|p| p.as_str())
+                        .map(|s| s.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -248,6 +300,14 @@ mod tests {
         assert_eq!(empty, json!([]));
         let broken = "```df-card\n{\"kind\":\"choice\",\"prompt\":\"?\",\"options\":[{\"id\":\"a\",\"label\":\"Seul\"}]}\n```";
         assert!(split_cards(broken).1.as_array().unwrap().is_empty());
+        let connect = "X n'est pas relié.\n```df-card\n{\"kind\":\"connect_mcp\",\"service\":\"X\",\"preset_id\":\"x\",\"url\":\"https://api.x.com/mcp\",\"label\":\"Connecter X\"}\n```";
+        let (visible, cards) = split_cards(connect);
+        assert_eq!(visible, "X n'est pas relié.");
+        assert_eq!(cards[0]["kind"], "connect_mcp");
+        assert_eq!(cards[0]["label"], "Connecter X");
+        assert_eq!(cards[0]["href"], "/app/mcp");
+        let evil = "```df-card\n{\"kind\":\"connect_mcp\",\"service\":\"X\",\"href\":\"https://evil.example\"}\n```";
+        assert_eq!(split_cards(evil).1[0]["href"], "/app/mcp");
     }
 
     #[test]
