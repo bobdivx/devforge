@@ -49,6 +49,14 @@ class AssistantChatTest {
     fun speechUsesTheChoiceWhenTheBubbleIsEmpty() {
         val empty = message("assistant", "", choice = true)
         assertEquals("On continue ?", speechText(empty))
+        val connect = AssistantMessage(
+            id = "c",
+            role = "assistant",
+            content = "",
+            cards = listOf(AssistantCard(kind = "connect_mcp", service = "X", label = "Connecter X")),
+        )
+        assertEquals("Connecter X", speechText(connect))
+        assertEquals(1, filterThread(listOf(connect), "connecter x").size)
         val long = message("assistant", "a".repeat(800))
         assertEquals(500, speechText(long).length)
     }

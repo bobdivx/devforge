@@ -812,6 +812,11 @@ data class AssistantCard(
     val kind: String = "",
     val prompt: String = "",
     val options: List<AssistantChoice> = emptyList(),
+    val service: String = "",
+    val preset_id: String = "",
+    val url: String = "",
+    val label: String = "",
+    val href: String = "",
 )
 
 @Serializable

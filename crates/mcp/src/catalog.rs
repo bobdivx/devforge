@@ -756,6 +756,73 @@ pub fn catalog() -> Vec<CatalogPreset> {
                     auth_mode: Some("oauth".into()),
         },
         CatalogPreset {
+            id: "x".into(),
+            name: "X".into(),
+            description: "Posts, utilisateurs, bookmarks et tendances — MCP officiel X (OAuth).".into(),
+            category: "messaging".into(),
+            docs_url: Some("https://docs.x.com/tools/mcp".into()),
+            default_url: Some("https://api.x.com/mcp".into()),
+            fields: vec![
+                field(
+                    "oauth_client_id",
+                    "Client ID OAuth (app X)",
+                    false,
+                    false,
+                    Some("xxxxxxxx"),
+                    Some("X n'enregistre pas les clients dynamiquement. Crée une app OAuth 2.0 (Native / PKCE) dans la console développeur X, puis colle le Client ID."),
+                ),
+                field(
+                    "oauth_client_secret",
+                    "Client Secret (optionnel)",
+                    true,
+                    false,
+                    Some("…"),
+                    Some("Requis seulement pour une app confidentielle. Une Native App PKCE n'en a pas besoin."),
+                ),
+                field(
+                    "api_token",
+                    "Bearer App-only (optionnel, lecture)",
+                    true,
+                    false,
+                    Some("AAAAAAAA…"),
+                    Some("Jeton Bearer de l'app pour un accès lecture seule, sans connexion utilisateur."),
+                ),
+                field(
+                    "url",
+                    "URL MCP",
+                    false,
+                    false,
+                    Some("https://api.x.com/mcp"),
+                    Some("Endpoint hébergé officiel. Variante lecture : https://api.x.com/mcp?read_only=true"),
+                ),
+            ],
+            resource_kind: None,
+            popular: true,
+            setup_intro: Some(
+                "OAuth recommandé. X exige un Client ID d'application (pas de Dynamic Client Registration)."
+                    .into(),
+            ),
+            setup_sections: Some(vec![
+                section(
+                    "1. Créer une app X",
+                    "Ouvre la console développeur X → crée un projet et une app.\nActive OAuth 2.0. Type Native App pour PKCE, ou Web App si tu as un secret.",
+                ),
+                section(
+                    "2. Redirect URI",
+                    "Ajoute l'URL de callback DevForge :\nhttps://<ton-domaine>/api/v1/mcp/oauth/callback",
+                ),
+                section(
+                    "3. Coller le Client ID",
+                    "Copie le Client ID (et le secret si l'app est confidentielle) dans les champs ci-dessous, puis lance OAuth.",
+                ),
+            ]),
+            tools_help: Some(
+                "Le MCP X hébergé (https://api.x.com/mcp) utilise OAuth 2.1 avec PKCE. Renseigne le Client ID de ton app, puis clique « Se connecter avec OAuth »."
+                    .into(),
+            ),
+            auth_mode: Some("oauth".into()),
+        },
+        CatalogPreset {
             id: "custom".into(),
             name: "MCP personnalisé".into(),
             description:
@@ -790,6 +857,22 @@ pub fn catalog() -> Vec<CatalogPreset> {
                     Some("clé du serveur"),
                     Some("Deuxième en-tête, par exemple pour ZimaTools."),
                 ),
+                field(
+                    "oauth_client_id",
+                    "Client ID OAuth (optionnel)",
+                    false,
+                    false,
+                    Some("si le fournisseur n'accepte ni CIMD ni DCR"),
+                    Some("Laisse vide pour la détection automatique CIMD puis DCR."),
+                ),
+                field(
+                    "oauth_client_secret",
+                    "Client Secret OAuth (optionnel)",
+                    true,
+                    false,
+                    Some("…"),
+                    Some("Uniquement si l'application OAuth est confidentielle."),
+                ),
             ],
             resource_kind: None,
             popular: false,
@@ -799,7 +882,7 @@ pub fn catalog() -> Vec<CatalogPreset> {
             ),
             setup_sections: None,
             tools_help: Some(
-                "Le client parle Streamable HTTP et lit aussi les réponses SSE.".into(),
+                "Le client parle Streamable HTTP, bascule tout seul vers le SSE historique, et accepte des en-têtes personnalisés.".into(),
             ),
             auth_mode: Some("self_hosted".into()),
         },

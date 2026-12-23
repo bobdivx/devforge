@@ -799,6 +799,7 @@ impl AppState {
         if let Err(e) = crate::mcp_routes::load_mcp_from_db(&state).await {
             tracing::warn!(error = %e, "chargement MCP depuis SQLite");
         }
+        crate::mcp_routes::bind_mcp_store(&state).await;
 
         Ok(state)
     }
@@ -898,6 +899,7 @@ impl AppState {
         };
         project_store.bind_app(state.clone());
         crate::mcp_routes::advertise_local_tools(&state).await;
+        crate::mcp_routes::bind_mcp_store(&state).await;
         state
     }
 

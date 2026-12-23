@@ -93,6 +93,8 @@ pub(crate) async fn resolve_public_base_url(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/mcp/catalog", get(list_catalog))
+        .route("/api/v1/mcp/probe", post(probe_mcp_url))
+        .route("/api/v1/mcp/import", post(import_mcp_json))
         .route(
             "/api/v1/mcp/servers",
             get(list_mcp_servers).post(upsert_mcp_server),
@@ -130,6 +132,7 @@ pub fn router() -> Router<AppState> {
         )
         // Client ID Metadata Document (CIMD)
         .route("/.well-known/oauth-client", get(oauth_client_metadata))
+        .route("/.well-known/mcp-client.json", get(oauth_client_metadata))
         .route(
             "/api/v1/mcp/oauth/client-metadata.json",
             get(oauth_client_metadata),
@@ -156,6 +159,98 @@ async fn list_catalog(
 ) -> Result<Json<Value>, ApiError> {
     let _ = workspace_uuid(&state, &headers).await?;
     Ok(Json(devforge_mcp::catalog_as_json()))
+}
+
+#[derive(Deserialize)]
+struct ProbeBody {
+    url: String,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    transport: Option<String>,
+}
+
+async fn probe_mcp_url(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ProbeBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _ = workspace_uuid(&state, &headers).await?;
+    let result = devforge_mcp::probe_remote(
+        &body.url,
+        body.headers,
+        body.transport.as_deref(),
+    )
+    .await;
+    let mut value = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("headers");
+    }
+    Ok(Json(json!({ "data": value })))
+}
+
+#[derive(Deserialize)]
+struct ImportBody {
+    #[serde(default)]
+    json: Option<String>,
+    #[serde(default)]
+    mcp_json: Option<Value>,
+    #[serde(default)]
+    save: Option<bool>,
+}
+
+async fn import_mcp_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ImportBody>,
+) -> Result<Json<Value>, ApiError> {
+    let ws = workspace_uuid(&state, &headers).await?;
+    let parsed = if let Some(raw) = body.json.as_deref().filter(|s| !s.trim().is_empty()) {
+        devforge_mcp::parse_mcp_json(raw).map_err(ApiError::message)?
+    } else if let Some(v) = body.mcp_json.as_ref() {
+        devforge_mcp::parse_mcp_json_value(v).map_err(ApiError::message)?
+    } else {
+        return Err(ApiError::message("Colle un bloc mcp.json."));
+    };
+    let save = body.save.unwrap_or(true);
+    let mut imported = Vec::new();
+    if save {
+        for remote in &parsed.remote {
+            let cfg = state
+                .mcp
+                .clients
+                .upsert(devforge_mcp::McpServerConfig {
+                    name: remote.name.clone(),
+                    url: remote.url.clone(),
+                    enabled: true,
+                    headers: remote.headers.clone(),
+                    catalog_id: Some("custom".into()),
+                    workspace_uuid: ws.clone(),
+                    transport: if remote.transport.is_empty() {
+                        "auto".into()
+                    } else {
+                        remote.transport.clone()
+                    },
+                    ..Default::default()
+                })
+                .await;
+            persist_mcp(&state, &cfg).await?;
+            imported.push(cfg.public_view());
+        }
+    }
+    Ok(Json(json!({
+        "data": {
+            "imported": imported,
+            "remote": parsed.remote.iter().map(|r| json!({
+                "name": r.name,
+                "url": r.url,
+                "transport": r.transport,
+                "header_keys": r.headers.keys().cloned().collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "skipped_stdio": parsed.skipped_stdio,
+            "skipped_other": parsed.skipped_other,
+            "stdio_notice": "Les serveurs stdio (command / npx / uvx / Docker) seront pris en charge dans la prochaine mise à jour.",
+        }
+    })))
 }
 
 async fn list_mcp_servers(
@@ -217,6 +312,9 @@ pub struct UpsertMcpBody {
     pub meta: Option<HashMap<String, String>>,
     pub secrets: Option<HashMap<String, String>>,
     pub fields: Option<HashMap<String, String>>,
+    pub transport: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub oauth_client_secret: Option<String>,
 }
 
 async fn upsert_mcp_server(
@@ -275,9 +373,9 @@ async fn upsert_mcp_server(
         if let Some(n) = fields.remove("name") {
             name = n;
         }
-        for (k, v) in fields {
+        for (k, v) in &fields {
             let secret = k.contains("token") || k.contains("key") || k.contains("secret");
-            route_mcp_field(&k, &v, secret, &mut headers_map, &mut secrets, &mut meta);
+            route_mcp_field(k, v, secret, &mut headers_map, &mut secrets, &mut meta);
         }
     }
 
@@ -287,6 +385,38 @@ async fn upsert_mcp_server(
 
     let existing_id = body.id.clone().unwrap_or_default();
     let mut oauth = (String::new(), String::new(), String::new(), String::new());
+    let mut transport = body
+        .transport
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "auto".into());
+    let mut oauth_client_id = body.oauth_client_id.clone().unwrap_or_default();
+    let mut oauth_client_secret = body.oauth_client_secret.clone().unwrap_or_default();
+    if is_masked_placeholder(&oauth_client_secret) {
+        oauth_client_secret.clear();
+    }
+    let mut oauth_token_endpoint = String::new();
+    let mut oauth_registration = String::new();
+    if let Some(v) = fields.remove("oauth_client_id") {
+        if oauth_client_id.is_empty() {
+            oauth_client_id = v;
+        }
+    }
+    if let Some(v) = fields.remove("oauth_client_secret") {
+        if oauth_client_secret.is_empty() && !is_masked_placeholder(&v) {
+            oauth_client_secret = v;
+        }
+    }
+    if let Some(v) = secrets.remove("oauth_client_secret") {
+        if oauth_client_secret.is_empty() {
+            oauth_client_secret = v;
+        }
+    }
+    if let Some(v) = meta.remove("oauth_client_id") {
+        if oauth_client_id.is_empty() {
+            oauth_client_id = v;
+        }
+    }
     if !existing_id.is_empty() {
         if let Some(prev) = state.mcp.clients.get(&existing_id).await {
             if !prev.workspace_uuid.is_empty() && prev.workspace_uuid != ws {
@@ -326,6 +456,17 @@ async fn upsert_mcp_server(
                 prev.oauth_expires_at,
                 prev.oauth_scopes,
             );
+            if body.transport.is_none() {
+                transport = prev.transport;
+            }
+            if oauth_client_id.is_empty() {
+                oauth_client_id = prev.oauth_client_id;
+            }
+            if oauth_client_secret.is_empty() {
+                oauth_client_secret = prev.oauth_client_secret;
+            }
+            oauth_token_endpoint = prev.oauth_token_endpoint;
+            oauth_registration = prev.oauth_registration;
         }
     }
     headers_map.retain(|_, v| !is_masked_placeholder(v));
@@ -367,8 +508,20 @@ async fn upsert_mcp_server(
             oauth_refresh_token: oauth.1,
             oauth_expires_at: oauth.2,
             oauth_scopes: oauth.3,
+            transport,
+            oauth_client_id,
+            oauth_client_secret,
+            oauth_token_endpoint,
+            oauth_registration,
         })
         .await;
+    let mut cfg = cfg;
+    if cfg.oauth_scopes.trim().is_empty() {
+        if let Some(scopes) = cfg.meta.get("oauth_scopes").cloned() {
+            cfg.oauth_scopes = scopes;
+            state.mcp.clients.upsert(cfg.clone()).await;
+        }
+    }
 
     persist_mcp(&state, &cfg).await?;
     Ok(Json(json!({ "data": cfg.public_view() })))
@@ -1237,12 +1390,7 @@ async fn start_oauth_flow(
         return Err(ApiError::not_found("mcp server"));
     }
 
-    let catalog = server.catalog_id.as_deref().unwrap_or("");
-    if catalog.is_empty() {
-        return Err(ApiError::message(
-            "catalog_id requis pour déterminer le flux OAuth",
-        ));
-    }
+    let catalog = server.catalog_id.clone().unwrap_or_default();
 
     // === CAS SPÉCIAL SLACK : Vérifier config AVANT toute tentative OAuth ===
     // Slack MCP ne supporte PAS Dynamic Client Registration (DCR/CIMD).
@@ -1342,15 +1490,13 @@ async fn start_oauth_flow(
         })));
     }
 
-    // === FLUX GÉNÉRIQUE (Turso, Cloudflare, etc.) avec découverte OAuth ===
-    let base_url = if !server.url.is_empty() {
-        let url = server.url.trim_end_matches("/mcp");
-        url.to_string()
-    } else {
+    // === FLUX GÉNÉRIQUE : découverte + CIMD / DCR / identifiants manuels ===
+    if server.url.trim().is_empty() {
         return Err(ApiError::message("URL MCP vide — configure le serveur"));
-    };
+    }
+    let base_url = devforge_mcp::oauth_origin(&server.url).unwrap_or_else(|| server.url.clone());
 
-    let doc = devforge_mcp::discover_oauth(&base_url, &server.url)
+    let (doc, prm) = devforge_mcp::discover_oauth_detailed(&base_url, &server.url)
         .await
         .map_err(|e| ApiError::message(format!("Découverte OAuth échouée : {}", e)))?;
 
@@ -1360,41 +1506,87 @@ async fn start_oauth_flow(
         ));
     }
 
-    // Déterminer client_id : CIMD si supporté, sinon erreur claire
-    let client_id = if doc.client_id_metadata_document_supported {
-        format!("{}/.well-known/oauth-client", app_url)
-    } else {
-        // Provider ne supporte pas DCR — doit avoir client_id pré-enregistré en config
-        return Err(ApiError::message(format!(
-            "Le serveur OAuth de {} ne supporte pas Dynamic Client Registration (CIMD). Configure un client_id pré-enregistré dans les champs avancés, ou contacte le support si ce provider devrait supporter DCR.",
-            catalog
-        )));
+    let manual_id = server
+        .resolved_oauth_client_id()
+        .unwrap_or_default();
+    let mode = devforge_mcp::pick_registration_mode(&doc, &manual_id);
+    let mut server = server;
+    let client_id = match mode {
+        devforge_mcp::ClientRegistrationMode::Cimd => {
+            let id = devforge_mcp::cimd_client_id(&app_url);
+            server.oauth_client_id = id.clone();
+            server.oauth_client_secret.clear();
+            server.oauth_registration = "cimd".into();
+            id
+        }
+        devforge_mcp::ClientRegistrationMode::Dcr => {
+            if !server.oauth_client_id.is_empty() && server.oauth_registration == "dcr" {
+                server.oauth_client_id.clone()
+            } else {
+                let registered = devforge_mcp::register_client_dcr(
+                    doc.registration_endpoint.as_deref().unwrap_or(""),
+                    &redirect_uri,
+                    "DevForge",
+                )
+                .await
+                .map_err(|e| ApiError::message(format!("Enregistrement DCR : {e}")))?;
+                server.oauth_client_id = registered.client_id.clone();
+                server.oauth_client_secret = registered.client_secret;
+                server.oauth_registration = "dcr".into();
+                registered.client_id
+            }
+        }
+        devforge_mcp::ClientRegistrationMode::Manual => {
+            if manual_id.is_empty() {
+                return Err(ApiError::message(
+                    "Ce fournisseur n'accepte ni CIMD ni DCR. Renseigne un Client ID OAuth (et le secret si l'app est confidentielle), puis relance la connexion.",
+                ));
+            }
+            server.oauth_client_id = manual_id.clone();
+            server.oauth_registration = "manual".into();
+            manual_id
+        }
     };
+    if let Some(endpoint) = doc.token_endpoint.clone() {
+        server.oauth_token_endpoint = endpoint;
+    }
+    state.mcp.clients.upsert(server.clone()).await;
+    persist_mcp(&state, &server).await?;
 
-    // Scopes suggérés selon le preset
-    let scopes = if catalog == "turso" {
-        vec!["read", "write"]
-    } else {
-        vec![]
-    };
+    let mut scope_owned: Vec<String> = Vec::new();
+    if let Some(meta) = server.meta.get("oauth_scopes") {
+        scope_owned.extend(meta.split_whitespace().map(str::to_string));
+    }
+    if scope_owned.is_empty() {
+        if let Some(scopes) = doc.scopes_supported.clone() {
+            scope_owned = scopes;
+        } else if let Some(p) = prm.as_ref() {
+            scope_owned = p.scopes_supported.clone().unwrap_or_default();
+        }
+    }
+    if scope_owned.is_empty() && catalog == "turso" {
+        scope_owned = vec!["read".into(), "write".into()];
+    }
+    let scope_refs: Vec<&str> = scope_owned.iter().map(String::as_str).collect();
 
-    let auth_url = devforge_mcp::build_authorization_url(
+    let auth_url = devforge_mcp::build_authorization_url_with_resource(
         &doc,
         &client_id,
         &redirect_uri,
         &state_param,
         &challenge,
-        &scopes,
+        &scope_refs,
+        Some(server.url.as_str()),
     )
     .map_err(|e| ApiError::message(format!("Construction URL OAuth : {}", e)))?;
 
-    // Stocker l'état en attente (expire 10min)
     let now = Utc::now();
     let expires_at = (now + chrono::Duration::minutes(10)).to_rfc3339();
+    let token_endpoint = doc.token_endpoint.clone().unwrap_or_default();
     sqlx::query(
         r#"
-        INSERT INTO mcp_oauth_pending (state, server_id, workspace_uuid, code_verifier, redirect_uri, auth_url, created_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        INSERT INTO mcp_oauth_pending (state, server_id, workspace_uuid, code_verifier, redirect_uri, auth_url, created_at, expires_at, token_endpoint)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
     )
     .bind(&state_param)
@@ -1405,6 +1597,7 @@ async fn start_oauth_flow(
     .bind(&auth_url)
     .bind(now.to_rfc3339())
     .bind(expires_at)
+    .bind(&token_endpoint)
     .execute(&state.pool)
     .await
     .map_err(ApiError::from)?;
@@ -1412,6 +1605,7 @@ async fn start_oauth_flow(
     Ok(Json(json!({
         "auth_url": auth_url,
         "state": state_param,
+        "registration": server.oauth_registration,
     })))
 }
 
@@ -1523,42 +1717,50 @@ async fn oauth_callback(
         return Ok(axum::response::Html(success_html().to_string()));
     }
 
-    // === FLUX GÉNÉRIQUE (Turso, Cloudflare, etc.) ===
-    let base_url = if !server.url.is_empty() {
-        let url = server.url.trim_end_matches("/mcp");
-        url.to_string()
+    // === FLUX GÉNÉRIQUE ===
+    let token_endpoint = if !stored_token_endpoint.is_empty() {
+        stored_token_endpoint.clone()
+    } else if !server.oauth_token_endpoint.is_empty() {
+        server.oauth_token_endpoint.clone()
     } else {
-        return Err(ApiError::message("URL MCP vide"));
+        let base_url = devforge_mcp::oauth_origin(&server.url).unwrap_or_else(|| server.url.clone());
+        let doc = devforge_mcp::discover_oauth(&base_url, &server.url)
+            .await
+            .map_err(|e| ApiError::message(format!("Découverte OAuth : {}", e)))?;
+        doc.token_endpoint
+            .ok_or_else(|| ApiError::message("token_endpoint manquant"))?
     };
 
-    let doc = devforge_mcp::discover_oauth(&base_url, &server.url)
-        .await
-        .map_err(|e| ApiError::message(format!("Découverte OAuth : {}", e)))?;
+    let app_url = resolve_public_base_url(&state, &headers).await.unwrap_or_default();
+    let client_id = server
+        .resolved_oauth_client_id()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if app_url.is_empty() {
+                format!("devforge-{}", catalog)
+            } else {
+                devforge_mcp::cimd_client_id(&app_url)
+            }
+        });
+    let client_secret = server.oauth_client_secret_opt().map(str::to_string);
 
-    let token_endpoint = doc
-        .token_endpoint
-        .as_deref()
-        .ok_or_else(|| ApiError::message("token_endpoint manquant"))?;
-
-    // Résoudre URL publique (DB settings, headers, ou APP_URL fallback)
-    let app_url = resolve_public_base_url(&state, &headers).await?;
-
-    let client_id = if doc.client_id_metadata_document_supported {
-        format!("{}/.well-known/oauth-client", app_url)
-    } else {
-        format!("devforge-{}", catalog)
-    };
-
-    // Échanger code → tokens (PKCE sans client_secret)
-    let token_resp = devforge_mcp::exchange_code(
-        token_endpoint,
+    let token_resp = devforge_mcp::exchange_code_with_secret(
+        &token_endpoint,
         &client_id,
+        client_secret.as_deref(),
         &redirect_uri,
         &params.code,
         &verifier,
     )
     .await
     .map_err(|e| ApiError::message(format!("Échange OAuth échoué : {}", e)))?;
+
+    if server.oauth_token_endpoint.is_empty() {
+        server.oauth_token_endpoint = token_endpoint;
+    }
+    if server.oauth_client_id.is_empty() {
+        server.oauth_client_id = client_id;
+    }
 
     // Calculer expiration
     let expires_at = if let Some(exp) = token_resp.expires_in {
@@ -1731,19 +1933,8 @@ async fn oauth_client_metadata(
     // Résoudre URL publique (DB settings, headers, ou APP_URL fallback)
     let app_url = resolve_public_base_url(&state, &headers).await?;
 
-    let redirect_uri = format!("{}/api/v1/mcp/oauth/callback", app_url);
-    let client_metadata_url = format!("{}/.well-known/oauth-client", app_url);
-
-    Ok(Json(json!({
-        "client_id": client_metadata_url,
-        "client_name": "DevForge",
-        "redirect_uris": [redirect_uri],
-        "token_endpoint_auth_method": "none",
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-        "client_uri": app_url,
-        "logo_uri": crate::mcp_brand::logo_uri(&app_url),
-    })))
+    let logo = crate::mcp_brand::logo_uri(&app_url);
+    Ok(Json(devforge_mcp::cimd_document(&app_url, Some(&logo))))
 }
 
 async fn persist_mcp(
@@ -1757,8 +1948,10 @@ async fn persist_mcp(
     sqlx::query(
         r#"
         INSERT INTO mcp_servers (id, workspace_uuid, name, url, enabled, catalog_id, headers_json, meta_json, secrets_json, 
-                                  oauth_access_token, oauth_refresh_token, oauth_expires_at, oauth_scopes, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                                  oauth_access_token, oauth_refresh_token, oauth_expires_at, oauth_scopes,
+                                  transport, oauth_client_id, oauth_client_secret, oauth_token_endpoint, oauth_registration,
+                                  created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
         ON CONFLICT(id) DO UPDATE SET
             workspace_uuid = excluded.workspace_uuid,
             name = excluded.name,
@@ -1772,6 +1965,11 @@ async fn persist_mcp(
             oauth_refresh_token = excluded.oauth_refresh_token,
             oauth_expires_at = excluded.oauth_expires_at,
             oauth_scopes = excluded.oauth_scopes,
+            transport = excluded.transport,
+            oauth_client_id = excluded.oauth_client_id,
+            oauth_client_secret = excluded.oauth_client_secret,
+            oauth_token_endpoint = excluded.oauth_token_endpoint,
+            oauth_registration = excluded.oauth_registration,
             updated_at = excluded.updated_at
         "#,
     )
@@ -1788,6 +1986,11 @@ async fn persist_mcp(
     .bind(&cfg.oauth_refresh_token)
     .bind(&cfg.oauth_expires_at)
     .bind(&cfg.oauth_scopes)
+    .bind(if cfg.transport.trim().is_empty() { "auto" } else { cfg.transport.as_str() })
+    .bind(&cfg.oauth_client_id)
+    .bind(&cfg.oauth_client_secret)
+    .bind(&cfg.oauth_token_endpoint)
+    .bind(&cfg.oauth_registration)
     .bind(&now)
     .bind(&now)
     .execute(&state.pool)
@@ -1796,47 +1999,65 @@ async fn persist_mcp(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct McpDbRow {
+    id: String,
+    workspace_uuid: String,
+    name: String,
+    url: String,
+    enabled: i64,
+    catalog_id: Option<String>,
+    headers_json: String,
+    meta_json: String,
+    secrets_json: String,
+    oauth_access_token: String,
+    oauth_refresh_token: String,
+    oauth_expires_at: String,
+    oauth_scopes: String,
+    transport: String,
+    oauth_client_id: String,
+    oauth_client_secret: String,
+    oauth_token_endpoint: String,
+    oauth_registration: String,
+}
+
 pub async fn load_mcp_from_db(state: &AppState) -> Result<(), sqlx::Error> {
-    let rows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        i64,
-        Option<String>,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-    )> = sqlx::query_as(
+    let rows: Vec<McpDbRow> = sqlx::query_as(
         "SELECT id, workspace_uuid, name, url, enabled, catalog_id, headers_json, meta_json, secrets_json, 
                 COALESCE(oauth_access_token, '') as oauth_access_token,
                 COALESCE(oauth_refresh_token, '') as oauth_refresh_token,
                 COALESCE(oauth_expires_at, '') as oauth_expires_at,
-                COALESCE(oauth_scopes, '') as oauth_scopes
+                COALESCE(oauth_scopes, '') as oauth_scopes,
+                COALESCE(transport, 'auto') as transport,
+                COALESCE(oauth_client_id, '') as oauth_client_id,
+                COALESCE(oauth_client_secret, '') as oauth_client_secret,
+                COALESCE(oauth_token_endpoint, '') as oauth_token_endpoint,
+                COALESCE(oauth_registration, '') as oauth_registration
          FROM mcp_servers",
     )
     .fetch_all(&state.pool)
     .await?;
-    for (
-        id,
-        ws,
-        name,
-        url,
-        enabled,
-        catalog_id,
-        headers_json,
-        meta_json,
-        secrets_json,
-        oauth_access,
-        oauth_refresh,
-        oauth_expires,
-        oauth_scopes,
-    ) in rows
-    {
+    for row in rows {
+        let McpDbRow {
+            id,
+            workspace_uuid: ws,
+            name,
+            url,
+            enabled,
+            catalog_id,
+            headers_json,
+            meta_json,
+            secrets_json,
+            oauth_access_token: oauth_access,
+            oauth_refresh_token: oauth_refresh,
+            oauth_expires_at: oauth_expires,
+            oauth_scopes,
+            transport,
+            oauth_client_id,
+            oauth_client_secret,
+            oauth_token_endpoint,
+            oauth_registration,
+        } = row;
         let headers: HashMap<String, String> =
             serde_json::from_str(&headers_json).unwrap_or_default();
         let meta: HashMap<String, String> = serde_json::from_str(&meta_json).unwrap_or_default();
@@ -1859,10 +2080,65 @@ pub async fn load_mcp_from_db(state: &AppState) -> Result<(), sqlx::Error> {
                 oauth_refresh_token: oauth_refresh,
                 oauth_expires_at: oauth_expires,
                 oauth_scopes,
+                transport,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_token_endpoint,
+                oauth_registration,
             })
             .await;
     }
     Ok(())
+}
+
+struct McpPgStore {
+    pool: sqlx::PgPool,
+}
+
+#[async_trait::async_trait]
+impl devforge_mcp::McpConfigStore for McpPgStore {
+    async fn persist_server(&self, server: &devforge_mcp::McpServerConfig) {
+        let now = Utc::now().to_rfc3339();
+        let headers = serde_json::to_string(&server.headers).unwrap_or_else(|_| "{}".into());
+        let meta = serde_json::to_string(&server.meta).unwrap_or_else(|_| "{}".into());
+        let secrets = serde_json::to_string(&server.secrets).unwrap_or_else(|_| "{}".into());
+        let _ = sqlx::query(
+            r#"UPDATE mcp_servers SET
+                oauth_access_token = $1,
+                oauth_refresh_token = $2,
+                oauth_expires_at = $3,
+                oauth_scopes = $4,
+                oauth_token_endpoint = $5,
+                oauth_client_id = $6,
+                oauth_client_secret = $7,
+                oauth_registration = $8,
+                updated_at = $9
+               WHERE id = $10"#,
+        )
+        .bind(&server.oauth_access_token)
+        .bind(&server.oauth_refresh_token)
+        .bind(&server.oauth_expires_at)
+        .bind(&server.oauth_scopes)
+        .bind(&server.oauth_token_endpoint)
+        .bind(&server.oauth_client_id)
+        .bind(&server.oauth_client_secret)
+        .bind(&server.oauth_registration)
+        .bind(&now)
+        .bind(&server.id)
+        .execute(&self.pool)
+        .await;
+        let _ = (headers, meta, secrets);
+    }
+}
+
+pub async fn bind_mcp_store(state: &AppState) {
+    state
+        .mcp
+        .clients
+        .set_store(std::sync::Arc::new(McpPgStore {
+            pool: state.pool.clone(),
+        }))
+        .await;
 }
 
 /// Extrait org claim du JWT OAuth (décodage base64 non-vérifié, lecture seule)

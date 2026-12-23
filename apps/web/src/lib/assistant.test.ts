@@ -54,10 +54,12 @@ describe('assistant', () => {
     const messages: AssistantMessage[] = [
       { id: '1', role: 'user', content: 'photo du jardin', tool_calls: [], attachments: [{ id: 'f', name: 'jardin.jpg', mime: 'image/jpeg', size_bytes: 10 }], created_at: '' },
       { id: '2', role: 'assistant', content: 'Noté.', tool_calls: [], cards: [{ kind: 'choice', prompt: 'On démarre ?', options: [{ id: 'a', label: 'Plus tard' }] }], created_at: '' },
+      { id: '3', role: 'assistant', content: '', tool_calls: [], cards: [{ kind: 'connect_mcp', prompt: 'Connecter X', options: [], service: 'X', label: 'Connecter X' }], created_at: '' },
     ];
     expect(filterMessages(messages, 'jardin').map((m) => m.id)).toEqual(['1']);
     expect(filterMessages(messages, 'démarre').map((m) => m.id)).toEqual(['2']);
-    expect(filterMessages(messages, '').length).toBe(2);
+    expect(filterMessages(messages, 'connecter x').map((m) => m.id)).toEqual(['3']);
+    expect(filterMessages(messages, '').length).toBe(3);
     expect(voiceSupport(null)).toEqual({ listen: false, speak: false });
     expect(voiceSupport({ speechSynthesis: {} })).toEqual({ listen: false, speak: true });
     expect(voiceSupport({ webkitSpeechRecognition: function Recognition() {}, speechSynthesis: {} }).listen).toBe(true);

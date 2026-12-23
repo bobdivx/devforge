@@ -10,6 +10,9 @@ mod tests {
     #[test]
     fn catalog_preset_summary() {
         let presets = catalog();
+        let x = presets.iter().find(|p| p.id == "x").expect("preset X");
+        assert_eq!(x.default_url.as_deref(), Some("https://api.x.com/mcp"));
+        assert_eq!(x.auth_mode.as_deref(), Some("oauth"));
         println!(
             "\n╔════════════════════════════════════════════════════════════════════════════╗"
         );

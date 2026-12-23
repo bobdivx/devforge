@@ -21,6 +21,7 @@ import { cn } from '../../lib/cn';
 import { Markdown } from '../../lib/markdown';
 import { Portal, useToast } from '../ui';
 import { BotGlyph } from './BotGlyph';
+import { ConnectMcpCard } from './ConnectMcpCard';
 
 type Sheet = 'profile' | 'memory' | 'routines' | 'policies' | 'library' | 'rename' | 'search' | 'confirm' | 'share' | null;
 
@@ -347,8 +348,8 @@ export function ChatView({
     const last = fresh[fresh.length - 1];
     if (!last) return;
     spoken.current.add(last.id);
-    const card = last.cards?.find((item) => item.kind === 'choice');
-    speak(last.content || card?.prompt || '');
+    const card = last.cards?.find((item) => item.kind === 'choice' || item.kind === 'connect_mcp');
+    speak(last.content || card?.prompt || card?.label || '');
   }, [calling, home.messages]);
 
   function startCall() {
@@ -760,7 +761,8 @@ function MessageBubble({
   onDecide: (id: string, decision: 'approve' | 'deny') => void;
 }) {
   const pending = message.role === 'assistant' ? pendingApproval(message.tool_calls) : null;
-  const choice = message.cards?.find((card) => card.kind === 'choice' && card.options.length >= 2);
+  const choice = message.cards?.find((card) => card.kind === 'choice' && (card.options || []).length >= 2);
+  const connect = message.cards?.find((card) => card.kind === 'connect_mcp');
   const mine = message.role === 'user';
   return (
     <div class={cn('df-bubble max-w-[92%]', mine ? 'self-end' : 'self-start')}>
@@ -775,6 +777,7 @@ function MessageBubble({
           {message.attachments?.map((file) => <AttachmentView key={file.id} file={file} />)}
         </div>
       )}
+      {connect && <ConnectMcpCard card={connect} />}
       {choice && (
         <div class="mt-2 rounded-2xl bg-[var(--ab-card)] p-3">
           <p class="text-sm">{choice.prompt}</p>
