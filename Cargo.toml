@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.303"
+version = "2.0.304"
 edition = "2021"
 license = "proprietary"
 authors = ["DevForge"]
