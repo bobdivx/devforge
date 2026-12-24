@@ -890,6 +890,8 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         "run_python" => Ok(dispatch_python(name, &args)
             .await
             .unwrap_or_else(|| json!({"ok": false, "error": "Exécution Python indisponible."}))),
+        "list_nodes" => list_nodes(&host.state).await,
+        "node_exec" => node_exec(&host.state, &args).await,
         "routine_trigger" | "run_routine_now" => {
             if host.depth > 0 {
                 return Ok(json!({"ok": false, "error": "Déjà dans une routine : je ne lance pas une routine depuis une routine."}));
@@ -926,6 +928,87 @@ pub(crate) async fn list_projects(state: &AppState, workspace: &str) -> Result<V
         "projects": rows.into_iter().map(|(uuid, name, status, url)| json!({
             "uuid": uuid, "name": name, "status": status, "url": url,
         })).collect::<Vec<_>>()
+    }))
+}
+
+async fn list_nodes(state: &AppState) -> Result<Value, String> {
+    let nodes = state.cluster.list_nodes().await.map_err(|e| e.to_string())?;
+    if nodes.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "nodes": [{
+                "id": "default",
+                "name": "local",
+                "role": "leader",
+                "status": "online",
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "drained": false,
+            }]
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "nodes": nodes.into_iter().map(|n| json!({
+            "id": n.id,
+            "name": n.name,
+            "role": n.role,
+            "status": n.status,
+            "os": n.os,
+            "arch": n.arch,
+            "drained": n.drained,
+            "last_seen_at": n.last_seen_at,
+        })).collect::<Vec<_>>()
+    }))
+}
+
+async fn node_exec(state: &AppState, args: &Value) -> Result<Value, String> {
+    let node_ref = arg(args, "node");
+    let command = arg(args, "command");
+    if command.is_empty() {
+        return Ok(json!({"ok": false, "error": "Indique la commande à exécuter."}));
+    }
+    let workdir = arg(args, "workdir");
+    let timeout = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30)
+        .clamp(1, 120);
+
+    let (target_id, target_name) = if node_ref.is_empty()
+        || node_ref.eq_ignore_ascii_case("default")
+        || node_ref.eq_ignore_ascii_case("local")
+    {
+        ("default".to_string(), "local".to_string())
+    } else {
+        let nodes = state.cluster.list_nodes().await.map_err(|e| e.to_string())?;
+        let found = nodes
+            .iter()
+            .find(|n| n.id == node_ref)
+            .or_else(|| nodes.iter().find(|n| n.name.eq_ignore_ascii_case(&node_ref)));
+        let Some(node) = found else {
+            return Ok(json!({"ok": false, "error": format!("Machine introuvable : {node_ref}.") }));
+        };
+        if node.status == devforge_cluster::NodeStatus::Offline {
+            return Ok(json!({"ok": false, "error": format!("La machine « {} » est hors ligne.", node.name)}));
+        }
+        if node.drained {
+            return Ok(json!({"ok": false, "error": format!("La machine « {} » est en maintenance (drain).", node.name)}));
+        }
+        (node.id.clone(), node.name.clone())
+    };
+
+    let res = state
+        .deploy
+        .exec(&target_id, &workdir, &command, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({
+        "ok": res.ok,
+        "exit_code": res.exit_code,
+        "output": res.output,
+        "node_id": target_id,
+        "node_name": target_name,
     }))
 }
 

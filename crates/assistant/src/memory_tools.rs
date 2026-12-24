@@ -24,6 +24,8 @@ pub enum BuiltinTool {
     WebSearch,
     WebFetch,
     RunPython,
+    ListNodes,
+    NodeExec,
 }
 
 impl BuiltinTool {
@@ -46,6 +48,8 @@ impl BuiltinTool {
             BuiltinTool::WebSearch => "web_search",
             BuiltinTool::WebFetch => "web_fetch",
             BuiltinTool::RunPython => "run_python",
+            BuiltinTool::ListNodes => "list_nodes",
+            BuiltinTool::NodeExec => "node_exec",
         }
     }
 
@@ -68,6 +72,8 @@ impl BuiltinTool {
             "web_search" => BuiltinTool::WebSearch,
             "web_fetch" => BuiltinTool::WebFetch,
             "run_python" => BuiltinTool::RunPython,
+            "list_nodes" => BuiltinTool::ListNodes,
+            "node_exec" => BuiltinTool::NodeExec,
             _ => return None,
         })
     }
@@ -213,6 +219,24 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
                     "inputs": {"type": "object", "description": "Variables nommées injectées dans le script"}
                 }),
                 &["code"],
+            ),
+        ),
+        def(
+            "list_nodes",
+            "Liste les machines connectées à DevForge (PC, NAS, serveurs : identifiant, nom, rôle, OS, état en ligne/hors ligne).",
+            obj(json!({}), &[]),
+        ),
+        def(
+            "node_exec",
+            "Exécute une commande shell sur une machine connectée (PC, NAS, serveur). Demande un accord.",
+            obj(
+                json!({
+                    "node": {"type": "string", "description": "Identifiant ou nom de la machine (obtenu via list_nodes, ou \"default\" pour cette machine)"},
+                    "command": {"type": "string", "description": "Commande shell à exécuter"},
+                    "workdir": {"type": "string", "description": "Dossier de travail optionnel"},
+                    "timeout_secs": {"type": "integer", "description": "Délai max en secondes (défaut 30, max 120)"}
+                }),
+                &["node", "command"],
             ),
         ),
     ]

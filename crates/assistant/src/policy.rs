@@ -53,6 +53,7 @@ const LOCAL_READ: &[&str] = &[
     "list_agent_messages",
     "run_application_tests",
     "review_project_security",
+    "list_nodes",
 ];
 
 /// Outils locaux qui écrivent, effacent ou lancent quelque chose.
@@ -70,6 +71,7 @@ const LOCAL_WRITE: &[&str] = &[
     "stop_local_preview",
     "run_workdir_command",
     "create_project_agent",
+    "node_exec",
 ];
 
 fn tokens(name: &str) -> Vec<String> {
@@ -186,6 +188,7 @@ pub fn approval_message(tool: &str, args: &Value) -> String {
         "create_project" => "créer une application".to_string(),
         "write_project_file" => "écrire un fichier".to_string(),
         "run_workdir_command" => "exécuter une commande".to_string(),
+        "node_exec" => "exécuter une commande sur une machine".to_string(),
         "mcp_call_tool" => format!("appeler {label}"),
         _ => format!("exécuter {label}"),
     };
@@ -223,6 +226,8 @@ mod tests {
         assert!(requires_approval("upsert_env_var", &json!({}), &[]));
         assert!(requires_approval("create_project", &json!({}), &[]));
         assert!(requires_approval("write_project_file", &json!({}), &[]));
+        assert!(!requires_approval("list_nodes", &json!({}), &[]));
+        assert!(requires_approval("node_exec", &json!({"node": "default", "command": "ls"}), &[]));
     }
 
     #[test]
