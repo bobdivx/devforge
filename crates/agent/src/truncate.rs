@@ -24,6 +24,8 @@ const LONG_TEXT_KEYS: &[&str] = &[
     "diff",
     "excerpt",
     "body",
+    "html",
+    "text",
 ];
 
 /// Budget configurable : `DEVFORGE_TOOL_RESULT_BUDGET`.
@@ -153,6 +155,29 @@ pub fn for_model(tool: &str, args: &Value, result: &Value, budget: usize) -> Str
             .and_then(|p| p.as_str())
             .map(is_lockfile)
             .unwrap_or(false);
+
+    // Lecture web : HTML et texte utiles, dans la limite d'un fichier lu.
+    if tool == "web_fetch" {
+        if full.chars().count() <= READ_FILE_BUDGET + 4_000 {
+            return full;
+        }
+        let mut v = result.clone();
+        if let Some(obj) = v.as_object_mut() {
+            for key in ["html", "text"] {
+                if let Some(c) = obj.get(key).and_then(|c| c.as_str()).map(str::to_string) {
+                    obj.insert(key.into(), Value::String(head_tail(&c, 4_000, 6_000)));
+                }
+            }
+            obj.insert("truncated".into(), Value::Bool(true));
+            obj.insert(
+                "hint".into(),
+                Value::String(
+                    "Page longue : enregistre-la avec web_save puis lis le fichier, ou relis une URL d'asset.".into(),
+                ),
+            );
+        }
+        return serde_json::to_string(&v).unwrap_or(full);
+    }
 
     // Lecture de fichier : jusqu'à 12 000 caractères intacts (sauf lockfile).
     if tool == "read_project_file" && !lockfile {

@@ -24,6 +24,12 @@ Chat toujours scoped `project_uuid`. Historique persisté.
 
 Les agents **agissent** : diagnostiquer → corriger (fichiers, env, deploy) → vérifier → rapporter. Ils ne se contentent pas de « tu devrais… ». Confirmation seulement pour actions destructives, choix produit ambigus, ou credentials manquants.
 
+## Accès web
+
+Les agents de projet et les bots assistant peuvent chercher sur le web (`web_search`) et ouvrir une page publique (`web_fetch`) : texte, HTML source, liste des CSS, JS et images liés. Les agents qui écrivent dans le projet, et le bot dédié d'une app, peuvent enregistrer ces fichiers avec `web_save`.
+
+Limites : HTTP(S) public uniquement ; adresses privées, locales et métadonnées cloud refusées ; pas d'identifiants envoyés ; taille et délai plafonnés. Pas de navigateur headless : le HTML initial est visible, le DOM après JavaScript ne l'est pas.
+
 ## Scaffold depuis un prompt
 
 1. Wizard builder → `POST /api/v1/projects/scaffold` `{ title, prompt }`

@@ -886,7 +886,12 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         "routine_upsert" => routine_upsert_tool(host, &args).await,
         "routine_delete" => routine_delete_tool(host, &args).await,
         "web_search" => Ok(crate::assistant_web::web_search(&arg(&args, "query")).await),
-        "web_fetch" => Ok(crate::assistant_web::web_fetch(&arg(&args, "url")).await),
+        "web_fetch" => Ok(crate::assistant_web::web_fetch(
+            &arg(&args, "url"),
+            args.get("include_html").and_then(|v| v.as_bool()).unwrap_or(true),
+            args.get("include_assets").and_then(|v| v.as_bool()).unwrap_or(true),
+        )
+        .await),
         "run_python" => Ok(dispatch_python(name, &args)
             .await
             .unwrap_or_else(|| json!({"ok": false, "error": "Exécution Python indisponible."}))),
@@ -2107,6 +2112,7 @@ pub(crate) fn policies_json(policies: &[ToolPolicy]) -> Value {
         "run_routine_now",
         "web_search",
         "web_fetch",
+        "web_save",
         "run_python",
         "list_deployments",
         "get_deployment_logs",

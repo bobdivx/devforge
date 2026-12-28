@@ -7,6 +7,7 @@ pub mod roles;
 pub mod sdd;
 mod tools;
 pub mod truncate;
+pub mod web;
 
 use async_trait::async_trait;
 use devforge_deploy::DeployFacade;
@@ -30,7 +31,8 @@ use tools::{
     MemoryForgetTool, MemorySearchTool, MemoryWriteTool, ProposePlanTool, PublishToGitHubTool,
     ReadGitHubFileTool, ReadProjectFileTool, ReviewProjectSecurityTool, RunApplicationTestsTool,
     RunWorkdirCommandTool, SddLoopTool, StartLocalPreviewTool, StopLocalPreviewTool,
-    SyncWorkdirToGitHubTool, TriggerDeployTool, UpsertEnvVarsTool, WriteProjectFileTool,
+    SyncWorkdirToGitHubTool, TriggerDeployTool, UpsertEnvVarsTool, WebFetchTool, WebSaveTool,
+    WebSearchTool, WriteProjectFileTool,
 };
 
 pub use tokio_util::sync::CancellationToken;
@@ -215,6 +217,9 @@ pub fn build_core_registry(
         github: github.clone(),
     }));
     registry.register(Arc::new(HttpSmokeTool));
+    registry.register(Arc::new(WebSearchTool));
+    registry.register(Arc::new(WebFetchTool));
+    registry.register(Arc::new(WebSaveTool { pool: pool.clone() }));
     registry.register(Arc::new(McpListServersTool { mcp: mcp.clone() }));
     registry.register(Arc::new(McpListRemoteToolsTool { mcp: mcp.clone() }));
     registry.register(Arc::new(McpCallTool { mcp: mcp.clone() }));
@@ -1689,6 +1694,13 @@ fn mcp_guidance(role: &str, kind: Option<&str>, security_review: bool) -> String
     }
     if roles::role_allows(role, kind, "mcp_call_tool", false) {
         out.push_str("\nMCP distants (mcp_list_servers / mcp_call_tool) : uniquement GitHub, Turso, Slack… ; les écritures GitHub passent par la validation. Pas besoin de lister les serveurs MCP à chaque tour.");
+    }
+    if roles::role_allows(role, kind, "web_fetch", false) {
+        out.push_str("\nWeb public : web_search puis web_fetch pour lire une page (texte + HTML + CSS/JS/images liés).");
+        if roles::role_allows(role, kind, "web_save", false) {
+            out.push_str(" Pour récupérer la page et ses fichiers dans le projet : web_save.");
+        }
+        out.push_str(" Pas de navigateur : le rendu après JavaScript n'est pas visible. Adresses privées refusées.");
     }
     out
 }

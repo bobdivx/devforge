@@ -73,6 +73,18 @@ export function pillText(call: LiveAction): string {
       const url = clip(str(call, 'url').replace(/^https?:\/\//, ''), 30);
       return running ? `Vérifie ${url || 'le site'}…` : `A vérifié ${url || 'le site'}${dur}`;
     }
+    case 'web_search': {
+      const q = clip(str(call, 'query'), 40);
+      return running ? `Cherche ${q || 'sur le web'}…` : `A cherché ${q || 'sur le web'}${dur}`;
+    }
+    case 'web_fetch': {
+      const url = clip(str(call, 'url').replace(/^https?:\/\//, ''), 30);
+      return running ? `Lit ${url || 'la page'}…` : `A lu ${url || 'la page'}${dur}`;
+    }
+    case 'web_save': {
+      const url = clip(str(call, 'url').replace(/^https?:\/\//, ''), 30);
+      return running ? `Enregistre ${url || 'la page'}…` : `A enregistré ${url || 'la page'}${dur}`;
+    }
     case 'get_project':
       return running ? 'Lit le projet…' : 'A lu le projet';
     case 'propose_plan':

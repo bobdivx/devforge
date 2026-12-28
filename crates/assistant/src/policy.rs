@@ -67,6 +67,7 @@ const LOCAL_WRITE: &[&str] = &[
     "cancel_deployment",
     "create_project",
     "write_project_file",
+    "web_save",
     "start_local_preview",
     "stop_local_preview",
     "run_workdir_command",
@@ -289,6 +290,7 @@ mod tests {
         assert!(!requires_approval("routine_list", &json!({}), &[]));
         assert!(!requires_approval("web_search", &json!({"query": "TAD Tesla"}), &[]));
         assert!(!requires_approval("web_fetch", &json!({"url": "https://example.com"}), &[]));
+        assert!(requires_approval("web_save", &json!({"url": "https://example.com"}), &[]));
         assert!(!requires_approval("run_python", &json!({"code": "1+1"}), &[]));
         assert!(!requires_approval(
             "routine_upsert",

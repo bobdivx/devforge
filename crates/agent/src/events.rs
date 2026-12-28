@@ -92,6 +92,30 @@ pub fn tool_label(name: &str, args: &Value) -> String {
                 format!("Smoke HTTP {}", clip(u, 60))
             }
         }
+        "web_search" => {
+            let q = arg(args, "query");
+            if q.is_empty() {
+                "Recherche web".into()
+            } else {
+                format!("Recherche « {} »", clip(q, 50))
+            }
+        }
+        "web_fetch" => {
+            let u = arg(args, "url");
+            if u.is_empty() {
+                "Lecture d'une page".into()
+            } else {
+                format!("Lecture de {}", clip(u, 60))
+            }
+        }
+        "web_save" => {
+            let u = arg(args, "url");
+            if u.is_empty() {
+                "Enregistrement d'une page".into()
+            } else {
+                format!("Enregistrement de {}", clip(u, 60))
+            }
+        }
         "sync_workdir_to_github" => "Envoi sur GitHub".into(),
         "create_github_fix" => {
             let t = arg(args, "pr_title");
@@ -260,6 +284,7 @@ pub fn milestone_for(name: &str, args: &Value) -> Option<&'static str> {
         "sync_workdir_to_github" | "create_github_fix" | "publish_to_github" => Some("Publication"),
         "trigger_deploy" => Some("Déploiement"),
         "http_smoke" => Some("Vérification en ligne"),
+        "web_search" | "web_fetch" | "web_save" => Some("Web"),
         "delegate_task" => Some("Délégation"),
         _ => None,
     }
