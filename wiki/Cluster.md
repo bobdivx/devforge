@@ -104,6 +104,7 @@ Les adresses restent modifiables ensuite :
 
 - `server_id` vide / `default` / `*` → executor local (ou SSH Settings)
 - autre id → `POST {advertise_url}/internal/exec` sur le worker, authentifié par le secret de nœud
+- accès hôte des bots → `POST {advertise_url}/internal/host`, puis l'agent `devforge-host` de cette machine ([[Accès hôte des bots|Acces-hote]])
 
 ## Tokens
 

@@ -36,6 +36,10 @@ services:
       DEVFORGE_UPDATE_IMAGE: bobdivx/devforge
       DEVFORGE_UPDATE_REPO: ${DEVFORGE_UPDATE_REPO:-bobdivx/devforge}
       DEVFORGE_EXECUTOR: local
+      # Agent hôte : socket et jeton dans le volume de données déjà monté.
+      # Installation sur la machine : wiki Accès hôte.
+      DEVFORGE_HOST_SOCKET: /data/host/host.sock
+      DEVFORGE_HOST_TOKEN_FILE: /data/host/token
       DEVFORGE_STATIC_DIR: /app/web
       DEVFORGE_CORS_ORIGINS: ${DEVFORGE_CORS_ORIGINS:-}
       DEVFORGE_GITHUB_WEBHOOK_SECRET: ${DEVFORGE_GITHUB_WEBHOOK_SECRET:-}

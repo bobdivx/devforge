@@ -50,6 +50,7 @@ Leader Postgres, réplique physique sur chaque worker, workers HTTP exec. `node.
 | `update` | Self-update |
 | `mcp` | Serveur + client |
 | `cluster` | Nœuds, invites, exec HTTP |
+| `host` | Agent hôte authentifié (socket Unix, dossiers autorisés) |
 | `database` | Postgres par projet (conteneur) + copie du SQLite |
 | `runner` | GitHub runners |
 | `cron` | Crons projet |

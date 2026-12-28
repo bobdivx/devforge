@@ -3,7 +3,7 @@
 use devforge_shared::ToolDefinition;
 use serde_json::{json, Value};
 
-use crate::memory_tools::builtin_definitions;
+use crate::memory_tools::{builtin_definitions, host_definitions};
 
 /// Rôle d'un bot dans l'espace unifié.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +259,7 @@ pub fn app_code_definitions() -> Vec<ToolDefinition> {
 /// Outils du bot principal pour créer et voir le parc d'apps.
 pub fn platform_definitions() -> Vec<ToolDefinition> {
     let mut tools = builtin_definitions();
+    tools.extend(host_definitions());
     tools.extend(app_ops_definitions(true));
     tools.push(def(
         "create_project",
@@ -286,7 +287,11 @@ pub fn app_bot_definitions() -> Vec<ToolDefinition> {
 /// Schémas présentés au modèle selon le rôle du bot.
 pub fn definitions_for(scope: BotScope) -> Vec<ToolDefinition> {
     match scope {
-        BotScope::Personal => builtin_definitions(),
+        BotScope::Personal => {
+            let mut tools = builtin_definitions();
+            tools.extend(host_definitions());
+            tools
+        }
         BotScope::Platform => platform_definitions(),
         BotScope::App => app_bot_definitions(),
     }
@@ -354,6 +359,8 @@ mod tests {
             .collect();
         assert!(names.contains(&"list_projects".into()));
         assert!(names.contains(&"run_python".into()));
+        assert!(names.contains(&"node_exec".into()));
+        assert!(names.contains(&"node_write_file".into()));
         assert!(!names.contains(&"trigger_deploy".into()));
         assert!(!names.contains(&"write_project_file".into()));
     }
@@ -404,7 +411,11 @@ mod tests {
         ] {
             assert!(names.iter().any(|n| n == need), "manque {need}");
         }
+        assert!(names.iter().any(|n| n == "list_project_files"));
         assert!(!names.iter().any(|n| n == "create_project"));
+        assert!(!names.iter().any(|n| n == "node_exec"));
+        assert!(!names.iter().any(|n| n == "node_write_file"));
+        assert!(!names.iter().any(|n| n == "node_delete"));
     }
 
     #[test]

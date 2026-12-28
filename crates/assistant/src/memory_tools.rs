@@ -26,6 +26,12 @@ pub enum BuiltinTool {
     RunPython,
     ListNodes,
     NodeExec,
+    NodeListFiles,
+    NodeReadFile,
+    NodeWriteFile,
+    NodeMkdir,
+    NodeMove,
+    NodeDelete,
 }
 
 impl BuiltinTool {
@@ -50,6 +56,12 @@ impl BuiltinTool {
             BuiltinTool::RunPython => "run_python",
             BuiltinTool::ListNodes => "list_nodes",
             BuiltinTool::NodeExec => "node_exec",
+            BuiltinTool::NodeListFiles => "node_list_files",
+            BuiltinTool::NodeReadFile => "node_read_file",
+            BuiltinTool::NodeWriteFile => "node_write_file",
+            BuiltinTool::NodeMkdir => "node_mkdir",
+            BuiltinTool::NodeMove => "node_move",
+            BuiltinTool::NodeDelete => "node_delete",
         }
     }
 
@@ -74,6 +86,12 @@ impl BuiltinTool {
             "run_python" => BuiltinTool::RunPython,
             "list_nodes" => BuiltinTool::ListNodes,
             "node_exec" => BuiltinTool::NodeExec,
+            "node_list_files" => BuiltinTool::NodeListFiles,
+            "node_read_file" => BuiltinTool::NodeReadFile,
+            "node_write_file" => BuiltinTool::NodeWriteFile,
+            "node_mkdir" => BuiltinTool::NodeMkdir,
+            "node_move" => BuiltinTool::NodeMove,
+            "node_delete" => BuiltinTool::NodeDelete,
             _ => return None,
         })
     }
@@ -226,20 +244,85 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
             "Liste les machines connectées à DevForge (PC, NAS, serveurs : identifiant, nom, rôle, OS, état en ligne/hors ligne).",
             obj(json!({}), &[]),
         ),
+    ]
+}
+
+/// Outils d'accès à la machine réelle. Réservés aux bots personnels et au bot principal.
+pub fn host_definitions() -> Vec<ToolDefinition> {
+    let node = json!({"type": "string", "description": "Identifiant ou nom de la machine (list_nodes, ou \"default\")"});
+    let path = json!({"type": "string", "description": "Chemin absolu dans un dossier autorisé de cette machine"});
+    vec![
         def(
             "node_exec",
-            "Exécute une commande shell sur une machine connectée (PC, NAS, serveur). Demande un accord.",
+            "Exécute une commande ou un script sur la machine réelle (hors conteneur Docker et hors Flatpak), dans un dossier autorisé. Demande un accord.",
             obj(
                 json!({
-                    "node": {"type": "string", "description": "Identifiant ou nom de la machine (obtenu via list_nodes, ou \"default\" pour cette machine)"},
-                    "command": {"type": "string", "description": "Commande shell à exécuter"},
-                    "workdir": {"type": "string", "description": "Dossier de travail optionnel"},
+                    "node": node.clone(),
+                    "command": {"type": "string", "description": "Commande shell à exécuter sur l'hôte"},
+                    "workdir": {"type": "string", "description": "Dossier de travail absolu, dans les dossiers autorisés"},
                     "timeout_secs": {"type": "integer", "description": "Délai max en secondes (défaut 30, max 120)"}
                 }),
                 &["node", "command"],
             ),
         ),
+        def(
+            "node_list_files",
+            "Liste un dossier de la machine réelle. Demande un accord.",
+            obj(json!({"node": node.clone(), "path": path.clone()}), &["node", "path"]),
+        ),
+        def(
+            "node_read_file",
+            "Lit un fichier texte de la machine réelle. Demande un accord.",
+            obj(json!({"node": node.clone(), "path": path.clone()}), &["node", "path"]),
+        ),
+        def(
+            "node_write_file",
+            "Écrit ou crée un fichier sur la machine réelle. Demande un accord.",
+            obj(
+                json!({"node": node.clone(), "path": path.clone(), "content": {"type": "string"}}),
+                &["node", "path", "content"],
+            ),
+        ),
+        def(
+            "node_mkdir",
+            "Crée un dossier sur la machine réelle. Demande un accord.",
+            obj(json!({"node": node.clone(), "path": path.clone()}), &["node", "path"]),
+        ),
+        def(
+            "node_move",
+            "Déplace ou renomme un fichier ou un dossier sur la machine réelle. Demande un accord.",
+            obj(
+                json!({"node": node.clone(), "from": path.clone(), "to": path.clone()}),
+                &["node", "from", "to"],
+            ),
+        ),
+        def(
+            "node_delete",
+            "Supprime un fichier, ou un dossier vide, sur la machine réelle. recursive=true supprime un dossier et son contenu. Demande un accord.",
+            obj(
+                json!({
+                    "node": node,
+                    "path": path,
+                    "recursive": {"type": "boolean", "description": "Supprimer un dossier non vide"}
+                }),
+                &["node", "path"],
+            ),
+        ),
     ]
+}
+
+/// Vrai pour une commande ou une opération de fichier sur l'hôte.
+pub fn is_host_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "node_exec"
+            | "node_list_files"
+            | "node_read_file"
+            | "node_write_file"
+            | "node_mkdir"
+            | "node_move"
+            | "node_delete"
+    )
 }
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {

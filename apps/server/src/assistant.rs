@@ -891,7 +891,15 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
             .await
             .unwrap_or_else(|| json!({"ok": false, "error": "Exécution Python indisponible."}))),
         "list_nodes" => list_nodes(&host.state).await,
-        "node_exec" => node_exec(&host.state, &args).await,
+        name if crate::host_access::is_host_tool(name) => {
+            if host.scope.scope == devforge_assistant::BotScope::App {
+                return Ok(json!({"ok": false, "error": "Ce bot d'application ne commande pas la machine."}));
+            }
+            match crate::host_access::dispatch(&host.state, name, &args).await {
+                Ok(v) => Ok(v),
+                Err(e) => Ok(json!({"ok": false, "error": e})),
+            }
+        }
         "routine_trigger" | "run_routine_now" => {
             if host.depth > 0 {
                 return Ok(json!({"ok": false, "error": "Déjà dans une routine : je ne lance pas une routine depuis une routine."}));
@@ -959,56 +967,6 @@ async fn list_nodes(state: &AppState) -> Result<Value, String> {
             "drained": n.drained,
             "last_seen_at": n.last_seen_at,
         })).collect::<Vec<_>>()
-    }))
-}
-
-async fn node_exec(state: &AppState, args: &Value) -> Result<Value, String> {
-    let node_ref = arg(args, "node");
-    let command = arg(args, "command");
-    if command.is_empty() {
-        return Ok(json!({"ok": false, "error": "Indique la commande à exécuter."}));
-    }
-    let workdir = arg(args, "workdir");
-    let timeout = args
-        .get("timeout_secs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(30)
-        .clamp(1, 120);
-
-    let (target_id, target_name) = if node_ref.is_empty()
-        || node_ref.eq_ignore_ascii_case("default")
-        || node_ref.eq_ignore_ascii_case("local")
-    {
-        ("default".to_string(), "local".to_string())
-    } else {
-        let nodes = state.cluster.list_nodes().await.map_err(|e| e.to_string())?;
-        let found = nodes
-            .iter()
-            .find(|n| n.id == node_ref)
-            .or_else(|| nodes.iter().find(|n| n.name.eq_ignore_ascii_case(&node_ref)));
-        let Some(node) = found else {
-            return Ok(json!({"ok": false, "error": format!("Machine introuvable : {node_ref}.") }));
-        };
-        if node.status == devforge_cluster::NodeStatus::Offline {
-            return Ok(json!({"ok": false, "error": format!("La machine « {} » est hors ligne.", node.name)}));
-        }
-        if node.drained {
-            return Ok(json!({"ok": false, "error": format!("La machine « {} » est en maintenance (drain).", node.name)}));
-        }
-        (node.id.clone(), node.name.clone())
-    };
-
-    let res = state
-        .deploy
-        .exec(&target_id, &workdir, &command, timeout)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(json!({
-        "ok": res.ok,
-        "exit_code": res.exit_code,
-        "output": res.output,
-        "node_id": target_id,
-        "node_name": target_name,
     }))
 }
 

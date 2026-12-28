@@ -16,7 +16,7 @@ WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
   && rm -rf /var/lib/apt/lists/*
 COPY . .
-RUN cargo build -p devforge-server --release
+RUN cargo build -p devforge-server -p devforge-host --release
 
 FROM docker:27-cli AS dockercli
 
@@ -28,6 +28,7 @@ RUN apt-get update \
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=dockercli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 COPY --from=builder /src/target/release/devforge-server /usr/local/bin/devforge-server
+COPY --from=builder /src/target/release/devforge-host /usr/local/bin/devforge-host
 COPY --from=web /web/dist /app/web
 COPY crates/templates /app/templates
 ENV HOST=0.0.0.0 \
@@ -40,6 +41,8 @@ ENV HOST=0.0.0.0 \
     DEVFORGE_SELF_CONTAINER=devforge \
     DEVFORGE_UPDATE_IMAGE=bobdivx/devforge \
     DEVFORGE_EXECUTOR=local \
+    DEVFORGE_HOST_SOCKET=/data/host/host.sock \
+    DEVFORGE_HOST_TOKEN_FILE=/data/host/token \
     DEVFORGE_SSH_KEY=/data/ssh/id_ed25519
 VOLUME ["/data"]
 EXPOSE 8000
