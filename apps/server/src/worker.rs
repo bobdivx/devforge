@@ -134,6 +134,7 @@ pub fn worker_router(state: AppState) -> Router {
         .route("/api/v1/update/status", get(worker_update_status))
         .route("/api/v1/update/start", post(worker_update_start))
         .route("/internal/exec", post(internal_exec))
+        .route("/internal/host", post(internal_host))
         .route("/internal/update/status", get(internal_update_status))
         .route("/internal/update/start", post(internal_update_start))
         .merge(crate::cluster_routes::internal_cluster_routes())
@@ -143,6 +144,7 @@ pub fn worker_router(state: AppState) -> Router {
 pub fn exec_route() -> Router<AppState> {
     Router::new()
         .route("/internal/exec", post(internal_exec))
+        .route("/internal/host", post(internal_host))
         .route("/internal/update/status", get(internal_update_status))
         .route("/internal/update/start", post(internal_update_start))
         .merge(crate::cluster_routes::internal_cluster_routes())
@@ -339,6 +341,38 @@ pub async fn internal_exec(
             )
         })?;
     Ok(Json(result))
+}
+
+/// Relais vers l'agent hôte de CETTE machine. Même secret de nœud que `/internal/exec`.
+/// Le jeton de l'agent hôte ne quitte pas la machine.
+pub async fn internal_host(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(op): Json<devforge_host::HostOp>,
+) -> Result<Json<devforge_host::HostReply>, (StatusCode, Json<Value>)> {
+    let local = state.cluster.local().await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+    })?;
+    if local.role != NodeRole::Worker || local.node_secret.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "pas un nœud worker"})),
+        ));
+    }
+    let provided = crate::auth_routes::bearer_from(&headers).unwrap_or_default();
+    if provided != local.node_secret {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "secret nœud invalide"})),
+        ));
+    }
+    match crate::host_access::run_local(&op).await {
+        Ok(reply) => Ok(Json(reply)),
+        Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({"error": e})))),
+    }
 }
 
 async fn require_node_secret(

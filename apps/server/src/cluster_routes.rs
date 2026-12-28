@@ -2314,6 +2314,7 @@ fn skip_replication(path: &str) -> bool {
             | "/internal/failover/resume"
             | "/internal/failover/status"
             | "/internal/exec"
+            | "/internal/host"
             | "/internal/update/start"
             | "/internal/update/status"
             | "/api/v1/cluster/reopen-writes"

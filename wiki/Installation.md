@@ -97,6 +97,8 @@ Le premier lancement télécharge le runtime Freedesktop si besoin. DevForge app
 
 Docker et Git doivent être installés **sur la machine** : le Flatpak les appelle directement (socket Docker, dépôts, clés SSH). Node sur la machine sert au repli preview des projets JS. Sans Docker, l’UI tourne ; les apps PaaS ne se déploient pas.
 
+Pour que les bots de l’assistant commandent la machine réelle (hors conteneur et hors Flatpak), installe l’agent hôte : [[Accès hôte des bots|Acces-hote]].
+
 Mise à jour :
 
 ```bash

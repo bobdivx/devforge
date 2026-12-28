@@ -45,6 +45,7 @@ mod github_checks;
 mod github_migration;
 mod github_repos;
 mod grok_bot;
+mod host_access;
 #[cfg(test)]
 mod grok_bot_tests;
 mod group_routes;

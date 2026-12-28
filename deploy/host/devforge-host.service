@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent hôte DevForge
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/devforge-host serve --config /etc/devforge-host/config.json
+Restart=on-failure
+RestartSec=2
+# Pas d'écoute TCP : uniquement le socket Unix indiqué dans la configuration.
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

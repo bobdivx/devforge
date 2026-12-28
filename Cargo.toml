@@ -25,10 +25,11 @@ members = [
     "crates/memory",
     "crates/kube",
     "crates/assistant",
+    "crates/host",
 ]
 
 [workspace.package]
-version = "2.0.304"
+version = "2.0.305"
 edition = "2021"
 license = "proprietary"
 authors = ["DevForge"]
@@ -71,6 +72,7 @@ devforge-cron = { path = "crates/cron" }
 devforge-cluster = { path = "crates/cluster" }
 devforge-kube = { path = "crates/kube" }
 devforge-assistant = { path = "crates/assistant" }
+devforge-host = { path = "crates/host" }
 
 [workspace.metadata.cargo-machete]
 ignored = ["idna"]

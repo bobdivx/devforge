@@ -15,7 +15,10 @@ pub use engine::{
     friendly_llm_error, inject_memory, system_prompt, system_prompt_at, system_prompt_for,
     Engine, LoopOutcome, PendingCall, ToolHost, ToolTrace,
 };
-pub use memory_tools::{builtin_definitions, dispatch_memory, dispatch_memory_scoped, BuiltinTool};
+pub use memory_tools::{
+    builtin_definitions, dispatch_memory, dispatch_memory_scoped, host_definitions, is_host_tool,
+    BuiltinTool,
+};
 pub use scope::{
     app_bot_definitions, definitions_for, is_scoped_tool, platform_definitions, registry_tool_names,
     BotScope,

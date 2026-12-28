@@ -211,6 +211,14 @@ const TOOL_LABELS: Record<string, string> = {
   list_project_files: 'Lister les fichiers',
   read_project_file: 'Lire un fichier',
   write_project_file: 'Écrire un fichier',
+  list_nodes: 'Lister les machines',
+  node_exec: 'Commande sur une machine',
+  node_list_files: 'Lister un dossier machine',
+  node_read_file: 'Lire un fichier machine',
+  node_write_file: 'Écrire un fichier machine',
+  node_mkdir: 'Créer un dossier machine',
+  node_move: 'Déplacer sur une machine',
+  node_delete: 'Supprimer sur une machine',
 };
 
 /** Libellé français d'un outil. Une clé `serveur:outil` reste lisible telle quelle. */

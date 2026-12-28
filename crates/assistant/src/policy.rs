@@ -73,6 +73,12 @@ const LOCAL_WRITE: &[&str] = &[
     "run_workdir_command",
     "create_project_agent",
     "node_exec",
+    "node_list_files",
+    "node_read_file",
+    "node_write_file",
+    "node_mkdir",
+    "node_move",
+    "node_delete",
 ];
 
 fn tokens(name: &str) -> Vec<String> {
@@ -174,8 +180,14 @@ pub fn requires_approval(tool: &str, args: &Value, policies: &[ToolPolicy]) -> b
     true
 }
 
-/// Texte de la carte d'accord. Aucune valeur d'argument (elles peuvent porter un secret).
+/// Texte de la carte d'accord.
+/// Les autres outils n'affichent pas les arguments (ils peuvent porter un secret).
+/// Une action sur l'hôte montre la machine, le dossier et la commande ou l'opération :
+/// l'utilisateur doit voir exactement ce qui va tourner sur sa machine.
 pub fn approval_message(tool: &str, args: &Value) -> String {
+    if crate::memory_tools::is_host_tool(tool) {
+        return host_approval_message(tool, args);
+    }
     let (_, label) = policy_key(tool, args);
     let action = match tool {
         "memory_write" => "enregistrer un souvenir".to_string(),
@@ -189,13 +201,82 @@ pub fn approval_message(tool: &str, args: &Value) -> String {
         "create_project" => "créer une application".to_string(),
         "write_project_file" => "écrire un fichier".to_string(),
         "run_workdir_command" => "exécuter une commande".to_string(),
-        "node_exec" => "exécuter une commande sur une machine".to_string(),
         "mcp_call_tool" => format!("appeler {label}"),
         _ => format!("exécuter {label}"),
     };
     format!(
         "L'assistant veut {action}. Approuve pour lancer l'action, ou refuse pour l'annuler."
     )
+}
+
+fn host_approval_message(tool: &str, args: &Value) -> String {
+    let node = arg_str(args, &["node"]);
+    let node = if node.is_empty() { "default" } else { node };
+    let folder = host_folder(tool, args);
+    let detail = match tool {
+        "node_exec" => format!("Commande : {}", clip_arg(arg_str(args, &["command"]), 500)),
+        "node_list_files" => format!("Opération : lister {}", arg_str(args, &["path"])),
+        "node_read_file" => format!("Opération : lire {}", arg_str(args, &["path"])),
+        "node_write_file" => {
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            format!(
+                "Opération : écrire {} ({} octets)",
+                arg_str(args, &["path"]),
+                content.len()
+            )
+        }
+        "node_mkdir" => format!("Opération : créer le dossier {}", arg_str(args, &["path"])),
+        "node_move" => format!(
+            "Opération : déplacer {} vers {}",
+            arg_str(args, &["from"]),
+            arg_str(args, &["to"])
+        ),
+        "node_delete" => {
+            let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+            if recursive {
+                format!(
+                    "Opération : supprimer {} et son contenu",
+                    arg_str(args, &["path"])
+                )
+            } else {
+                format!("Opération : supprimer {}", arg_str(args, &["path"]))
+            }
+        }
+        _ => format!("Opération : {tool}"),
+    };
+    format!(
+        "L'assistant veut agir sur la machine « {node} ».\nDossier : {folder}\n{detail}\nApprouve pour lancer l'action, ou refuse pour l'annuler."
+    )
+}
+
+fn host_folder(tool: &str, args: &Value) -> String {
+    let raw = match tool {
+        "node_exec" => arg_str(args, &["workdir"]),
+        "node_move" => arg_str(args, &["from"]),
+        _ => arg_str(args, &["path"]),
+    };
+    if raw.is_empty() {
+        return "dossier autorisé par défaut".into();
+    }
+    if tool == "node_exec" || tool == "node_list_files" || tool == "node_mkdir" {
+        return raw.to_string();
+    }
+    std::path::Path::new(raw)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw)
+        .to_string()
+}
+
+fn clip_arg(value: &str, max: usize) -> String {
+    let count = value.chars().count();
+    if count <= max {
+        value.to_string()
+    } else {
+        let clipped: String = value.chars().take(max).collect();
+        format!("{clipped}…")
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +311,27 @@ mod tests {
         assert!(requires_approval("write_project_file", &json!({}), &[]));
         assert!(!requires_approval("list_nodes", &json!({}), &[]));
         assert!(requires_approval("node_exec", &json!({"node": "default", "command": "ls"}), &[]));
+        assert!(requires_approval("node_read_file", &json!({"node": "default", "path": "/tmp/a"}), &[]));
+        assert!(requires_approval("node_delete", &json!({"node": "nas", "path": "/DATA/a"}), &[]));
+    }
+
+    #[test]
+    fn host_approval_shows_machine_folder_and_command() {
+        let msg = approval_message(
+            "node_exec",
+            &json!({"node": "NAS", "command": "uname -a", "workdir": "/DATA/AppData"}),
+        );
+        assert!(msg.contains("NAS"), "{msg}");
+        assert!(msg.contains("/DATA/AppData"), "{msg}");
+        assert!(msg.contains("uname -a"), "{msg}");
+        let write = approval_message(
+            "node_write_file",
+            &json!({"node": "Demeter", "path": "/home/moi/note.txt", "content": "secret-contenu"}),
+        );
+        assert!(write.contains("Demeter"), "{write}");
+        assert!(write.contains("/home/moi"), "{write}");
+        assert!(write.contains("note.txt"), "{write}");
+        assert!(!write.contains("secret-contenu"), "{write}");
     }
 
     #[test]
