@@ -251,7 +251,20 @@ pub fn app_code_definitions() -> Vec<ToolDefinition> {
         def(
             "review_project_security",
             "Passe en revue la sécurité de l'app.",
-            obj(json!({"project_uuid": project}), &[]),
+            obj(json!({"project_uuid": project.clone()}), &[]),
+        ),
+        def(
+            "web_save",
+            "Télécharge une page publique et ses CSS, JS et images dans le dossier de travail de l'app. Demande un accord.",
+            obj(
+                json!({
+                    "project_uuid": project,
+                    "url": {"type": "string"},
+                    "path": {"type": "string"},
+                    "include_assets": {"type": "boolean"}
+                }),
+                &["url"],
+            ),
         ),
     ]
 }
@@ -329,6 +342,7 @@ pub fn registry_tool_names(scope: BotScope) -> &'static [&'static str] {
             "list_agent_messages",
             "run_application_tests",
             "review_project_security",
+            "web_save",
         ],
     }
 }
@@ -354,8 +368,11 @@ mod tests {
             .collect();
         assert!(names.contains(&"list_projects".into()));
         assert!(names.contains(&"run_python".into()));
+        assert!(names.contains(&"web_search".into()));
+        assert!(names.contains(&"web_fetch".into()));
         assert!(!names.contains(&"trigger_deploy".into()));
         assert!(!names.contains(&"write_project_file".into()));
+        assert!(!names.contains(&"web_save".into()));
     }
 
     #[test]
@@ -379,10 +396,13 @@ mod tests {
             "run_python",
             "routine_list",
             "memory_search",
+            "web_search",
+            "web_fetch",
         ] {
             assert!(names.iter().any(|n| n == need), "manque {need}");
         }
         assert!(!names.iter().any(|n| n == "write_project_file"));
+        assert!(!names.iter().any(|n| n == "web_save"));
     }
 
     #[test]
@@ -401,6 +421,9 @@ mod tests {
             "list_project_agents",
             "run_python",
             "memory_search",
+            "web_search",
+            "web_fetch",
+            "web_save",
         ] {
             assert!(names.iter().any(|n| n == need), "manque {need}");
         }

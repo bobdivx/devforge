@@ -24,6 +24,8 @@ regex = "1"
 uuid = { workspace = true }
 chrono = { workspace = true }
 sha2 = "0.10"
+url = "2"
+urlencoding = "2.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

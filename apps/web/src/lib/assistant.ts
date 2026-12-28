@@ -197,6 +197,7 @@ const TOOL_LABELS: Record<string, string> = {
   routine_runs: 'Historique d’une routine',
   web_search: 'Recherche web',
   web_fetch: 'Lecture d’une page',
+  web_save: 'Enregistrement d’une page',
   run_python: 'Calcul Python',
   list_deployments: 'Lister les déploiements',
   get_deployment_logs: 'Logs de déploiement',

@@ -16,6 +16,9 @@ const SHELL_TOOLS = new Set([
   'run_application_tests',
   'get_deployment_logs',
   'http_smoke',
+  'web_search',
+  'web_fetch',
+  'web_save',
   'trigger_deploy',
   'mcp_call_tool',
   'publish_to_github',
@@ -184,6 +187,9 @@ function headerLabel(call: AgentToolCall): string {
     if (call.name === 'run_application_tests') return 'tests';
     if (call.name === 'get_deployment_logs') return 'logs de déploiement';
     if (call.name === 'http_smoke') return 'smoke HTTP';
+    if (call.name === 'web_search') return 'recherche web';
+    if (call.name === 'web_fetch') return 'lecture de page';
+    if (call.name === 'web_save') return 'enregistrement de page';
     if (call.name === 'mcp_call_tool') return strArg(call, 'tool') || 'mcp';
     return call.name.replace(/_/g, ' ');
   }

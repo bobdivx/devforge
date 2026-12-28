@@ -17,6 +17,9 @@ pub const ALL_TOOLS: &[&str] = &[
     "github_list_prs",
     "github_workflow_runs",
     "http_smoke",
+    "web_fetch",
+    "web_save",
+    "web_search",
     "list_agent_messages",
     "list_agent_tool_failures",
     "list_deployments",
@@ -79,6 +82,9 @@ const WORKER: &[&str] = &[
     "get_deployment_logs",
     "list_deployments",
     "http_smoke",
+    "web_search",
+    "web_fetch",
+    "web_save",
     "read_github_file",
     // distants (verrouillés par l'accord de publication)
     "create_github_fix",
@@ -99,6 +105,9 @@ const DEPLOY: &[&str] = &[
     "trigger_deploy",
     "cancel_deployment",
     "http_smoke",
+    "web_search",
+    "web_fetch",
+    "web_save",
     "github_workflow_runs",
     "list_project_files",
     "read_project_file",
@@ -132,6 +141,9 @@ const REPAIR: &[&str] = &[
     "stop_local_preview",
     "local_preview_status",
     "http_smoke",
+    "web_search",
+    "web_fetch",
+    "web_save",
     "read_github_file",
 ];
 
@@ -146,6 +158,8 @@ const OPS: &[&str] = &[
     "list_env_vars",
     "upsert_env_var",
     "http_smoke",
+    "web_search",
+    "web_fetch",
     "local_preview_status",
 ];
 
@@ -157,6 +171,8 @@ const REVIEWER: &[&str] = &[
     "read_project_file",
     "list_project_files",
     "read_github_file",
+    "web_search",
+    "web_fetch",
 ];
 
 const WATCHER: &[&str] = &[
@@ -164,6 +180,8 @@ const WATCHER: &[&str] = &[
     "github_workflow_runs",
     "github_list_prs",
     "http_smoke",
+    "web_search",
+    "web_fetch",
     "list_routines",
 ];
 
@@ -236,7 +254,11 @@ mod tests {
         assert!(!role_allows("ops", None, "write_project_file", false));
         assert!(!role_allows("ops", None, "create_github_fix", false));
         assert!(role_allows("ops", None, "http_smoke", false));
+        assert!(role_allows("ops", None, "web_search", false));
+        assert!(role_allows("ops", None, "web_fetch", false));
+        assert!(!role_allows("ops", None, "web_save", false));
         assert!(role_allows("ops", None, "list_agent_messages", false));
+        assert!(role_allows("custom", None, "web_save", false));
     }
 
     #[test]

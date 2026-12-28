@@ -22,6 +22,7 @@ mod sdd;
 mod security;
 mod sync_workdir;
 mod tests;
+mod web;
 mod workdir_cmd;
 
 pub use agent_threads::{
@@ -29,10 +30,10 @@ pub use agent_threads::{
 };
 pub use ask_user::{answer_text as ask_user_answer_text, AskUserTool, ASK_USER};
 pub use container_logs::{container_logs_options, GetContainerLogsTool, GET_CONTAINER_LOGS};
+pub use decision::RecordDecisionTool;
 pub use delegate::{
     set_worker_launcher, DelegateTaskTool, WorkerLauncher, DELEGATED_REFUSAL, MAX_ACTIVE_WORKERS,
 };
-pub use decision::RecordDecisionTool;
 pub use deploy::{CancelDeploymentTool, ListDeploymentsTool, TriggerDeployTool};
 pub use deploy_logs::GetDeploymentLogsTool;
 pub use env::{ListEnvVarsTool, UpsertEnvVarsTool};
@@ -59,4 +60,5 @@ pub use sdd::SddLoopTool;
 pub use security::ReviewProjectSecurityTool;
 pub use sync_workdir::SyncWorkdirToGitHubTool;
 pub use tests::RunApplicationTestsTool;
+pub use web::{WebFetchTool, WebSaveTool, WebSearchTool};
 pub use workdir_cmd::RunWorkdirCommandTool;

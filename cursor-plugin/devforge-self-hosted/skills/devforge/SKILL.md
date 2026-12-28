@@ -19,6 +19,7 @@ La connexion passe par OAuth (compte DevForge) : ne demande jamais de jeton ni d
 | --- | --- |
 | État d'un projet | `list_projects`, `get_project`, `list_deployments`, `get_deployment_logs` |
 | Panne en production | `get_container_logs` (lecture seule, secrets masqués), `http_smoke` |
+| Page web publique | `web_search`, `web_fetch` (texte, HTML, assets liés), `web_save` (enregistre dans le projet) |
 | Déployer | `trigger_deploy`, `cancel_deployment` |
 | Variables d'environnement | `list_env_vars` (valeurs masquées), `upsert_env_var` |
 | Code de l'atelier | `list_project_files`, `read_project_file`, `write_project_file`, `run_workdir_command`, `run_application_tests` |

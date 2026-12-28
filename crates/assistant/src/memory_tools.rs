@@ -207,8 +207,15 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "web_fetch",
-            "Lit le texte d'une page http(s) publique déjà trouvée.",
-            obj(json!({"url": {"type": "string"}}), &["url"]),
+            "Ouvre une page http(s) publique : texte, HTML source, et liste des CSS, JS et images liés. Pas de navigateur : le rendu après JavaScript n'est pas visible. Pour enregistrer dans une app, le bot dédié utilise web_save.",
+            obj(
+                json!({
+                    "url": {"type": "string"},
+                    "include_html": {"type": "boolean"},
+                    "include_assets": {"type": "boolean"}
+                }),
+                &["url"],
+            ),
         ),
         def(
             "run_python",
