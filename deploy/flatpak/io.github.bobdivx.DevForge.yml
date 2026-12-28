@@ -31,7 +31,11 @@ modules:
     build-commands:
       - test -f apps/web/dist/index.html
       - cargo build --release -p devforge-server
+      - cargo build --release -p devforge-host
       - install -Dm755 target/release/devforge-server /app/bin/devforge-server
+      - install -Dm755 target/release/devforge-host /app/bin/devforge-host
+      - install -Dm755 deploy/host/install.sh /app/share/devforge/host/install.sh
+      - install -Dm644 deploy/host/devforge-host.user.service /app/share/devforge/host/devforge-host.user.service
       - install -Dm755 deploy/flatpak/devforge.sh /app/bin/devforge
       - install -Dm755 deploy/flatpak/host-tool.sh /app/bin/host-tool
       - ln -sfn host-tool /app/bin/docker

@@ -796,7 +796,7 @@ function MessageBubble({
       {pending && (
         <div class="mt-2 rounded-2xl bg-[var(--ab-card)] p-3">
           <p class="text-sm font-medium">Ton accord est nécessaire</p>
-          <p class="mt-1 text-sm text-[var(--ab-muted)]">{pending.message}</p>
+          <p class="mt-1 whitespace-pre-wrap text-sm text-[var(--ab-muted)]">{pending.message}</p>
           <div class="mt-3 flex gap-2">
             <button type="button" class={cn(CHIP, 'bg-zinc-200 text-zinc-900')} onClick={() => onDecide(pending.approvalId, 'approve')}>Approuver</button>
             <button type="button" class={cn(CHIP, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => onDecide(pending.approvalId, 'deny')}>Refuser</button>

@@ -963,6 +963,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "devforge-host"
+version = "2.0.304"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "devforge-kube"
 version = "2.0.304"
 dependencies = [
@@ -1095,6 +1107,7 @@ dependencies = [
  "devforge-domain",
  "devforge-env",
  "devforge-github",
+ "devforge-host",
  "devforge-kube",
  "devforge-llm",
  "devforge-mcp",

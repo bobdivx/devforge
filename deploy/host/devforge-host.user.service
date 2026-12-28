@@ -1,0 +1,12 @@
+[Unit]
+Description=Agent hôte DevForge
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/devforge-host serve --config %h/.config/devforge-host/config.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

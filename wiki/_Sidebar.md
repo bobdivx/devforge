@@ -5,6 +5,7 @@
 - [[USB / appliance|USB]]
 - [[Premier démarrage|Premier-demarrage]]
 - [[Cluster]]
+- [[Accès hôte des bots|Acces-hote]]
 - [[Kubernetes]]
 
 **Produit**

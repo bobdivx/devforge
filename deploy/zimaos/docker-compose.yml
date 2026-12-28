@@ -31,6 +31,9 @@ services:
       # Apps with Traefik labels must be on this network for Traefik to reach them.
       # ZimaOS/CasaOS typical shared network name: devforge
       DEVFORGE_DOCKER_NETWORK: ${DEVFORGE_DOCKER_NETWORK:-devforge}
+      # Socket de l'agent hôte, sous le volume de données déjà monté (/data/host).
+      DEVFORGE_HOST_SOCKET: /data/host/host.sock
+      DEVFORGE_HOST_TOKEN_FILE: /data/host/token
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1"]
       interval: 10s

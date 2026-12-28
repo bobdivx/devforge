@@ -33,7 +33,16 @@ La config **métier** (domaine, GitHub, LLM, SSO, S3 backups, SSH) est dans l’
 | `DEVFORGE_EXECUTOR` | `auto` / `local` / `ssh` — jamais de stub silencieux |
 | `DEVFORGE_SSH_HOST` · `_USER` · `_PORT` · `_KEY` | SSH si executor ssh/auto |
 
-Sans SSH : executor **local** (Docker de la machine).
+Sans SSH : executor **local** (Docker de la machine). Cet exécuteur sert aux déploiements. Il ne donne pas aux bots l’accès à la machine réelle.
+
+## Agent hôte
+
+| Variable | Défaut | Rôle |
+|----------|--------|------|
+| `DEVFORGE_HOST_SOCKET` | `/data/host/host.sock` en Docker ; `~/.local/share/devforge-host/host.sock` sinon | Socket Unix de `devforge-host` |
+| `DEVFORGE_HOST_TOKEN_FILE` | `token` à côté du socket | Jeton local, jamais journalisé |
+
+Installation : [[Accès hôte des bots|Acces-hote]].
 
 ## LLM (override env ; l’UI providers prime en général)
 
