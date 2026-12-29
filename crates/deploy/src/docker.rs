@@ -494,7 +494,7 @@ pub fn docker_prepare_run_except(except_name: &str, host_port: u16) -> String {
         format!(
             "$ids = @(docker ps -aq --filter publish={p} 2>$null | Where-Object {{ \
                 $n = (docker inspect $_ --format '{{{{.Name}}}}' 2>$null); \
-                $n -ne '/{except}' -and $n -ne '{except}' \
+                $n -ne '/{except}' -and $n -ne '{except}' -and $n -ne '/{except}-new' -and $n -ne '{except}-new' -and $n -ne '/{except}-retired' -and $n -ne '{except}-retired' \
             }}); if ($ids) {{ docker rm -f @($ids) 2>$null }}",
             p = host_port,
             except = shell_escape(except_name)
@@ -507,7 +507,7 @@ pub fn docker_prepare_run_except(except_name: &str, host_port: u16) -> String {
             "for id in $(docker ps -aq --filter publish={p} 2>/dev/null || true); do \
                 {guard} \
                 n=$(docker inspect \"$id\" --format '{{{{.Name}}}}' 2>/dev/null || echo ''); \
-                if [ \"$n\" != '/{except}' ] && [ \"$n\" != '{except}' ]; then \
+                if [ \"$n\" != '/{except}' ] && [ \"$n\" != '{except}' ] && [ \"$n\" != '/{except}-new' ] && [ \"$n\" != '{except}-new' ] && [ \"$n\" != '/{except}-retired' ] && [ \"$n\" != '{except}-retired' ]; then \
                     docker rm -f \"$id\" >/dev/null 2>&1 || true; \
                 fi; \
             done",
@@ -1648,6 +1648,8 @@ mod tests {
                 c.contains("publish=4321") && c.contains("devforge-traefik"),
                 "{c}"
             );
+            assert!(c.contains("df-x-new"), "{c}");
+            assert!(c.contains("df-x-retired"), "{c}");
             let c = docker_prepare_run("df-x", 4321);
             assert!(
                 c.contains("publish=4321") && c.contains("devforge.proxy"),
