@@ -909,10 +909,11 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         "routine_upsert" => routine_upsert_tool(host, &args).await,
         "routine_delete" => routine_delete_tool(host, &args).await,
         "web_search" => Ok(crate::assistant_web::web_search(&arg(&args, "query")).await),
-        "web_fetch" => Ok(crate::assistant_web::web_fetch(
+        "web_fetch" => Ok(devforge_agent::web::web_fetch_rendered(
             &arg(&args, "url"),
             args.get("include_html").and_then(|v| v.as_bool()).unwrap_or(true),
             args.get("include_assets").and_then(|v| v.as_bool()).unwrap_or(true),
+            args.get("render").and_then(|v| v.as_bool()),
         )
         .await),
         "run_python" => Ok(dispatch_python(name, &args)

@@ -116,6 +116,43 @@ pub async fn web_fetch(raw: &str, include_html: bool, include_assets: bool) -> V
     .await
 }
 
+/// Comme `web_fetch`, puis rendu JavaScript si demandé ou si la page est une application JS.
+pub async fn web_fetch_rendered(
+    raw: &str,
+    include_html: bool,
+    include_assets: bool,
+    render: Option<bool>,
+) -> Value {
+    let mut base = web_fetch(raw, include_html, include_assets).await;
+    if base.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return base;
+    }
+    let spa = base.get("spa").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want = render.unwrap_or(spa);
+    if !want {
+        return base;
+    }
+    match crate::browser::render_page(raw, false).await {
+        Ok(rendered) => {
+            base["rendered"] = json!(true);
+            if let Some(text) = rendered.get("text") {
+                base["text"] = text.clone();
+            }
+            if rendered.get("title").and_then(|v| v.as_str()).is_some() {
+                base["title"] = rendered["title"].clone();
+            }
+            base["javascript"] = rendered["javascript"].clone();
+            base["text_truncated"] = rendered["text_truncated"].clone();
+            base
+        }
+        Err(e) => {
+            base["rendered"] = json!(false);
+            base["javascript"] = json!(e);
+            base
+        }
+    }
+}
+
 pub async fn web_fetch_with(
     raw: &str,
     include_html: bool,
@@ -374,6 +411,16 @@ fn normalize_parsed(parsed: Url, allow_private: bool) -> Result<Url, String> {
 /// Contrôle syntaxique historique : hôte public, sans résolution DNS.
 pub fn public_http_url(raw: &str) -> Option<String> {
     normalize_fetch_url(raw, false).ok().map(|u| u.to_string())
+}
+
+/// Résout l'hôte et refuse toute adresse privée, locale ou de métadonnées.
+pub async fn pin_public_target(
+    raw: &str,
+    allow_private: bool,
+) -> Result<(Url, Vec<SocketAddr>), String> {
+    let url = normalize_fetch_url(raw, allow_private)?;
+    let addrs = resolve_destination(&url, allow_private).await?;
+    Ok((url, addrs))
 }
 
 async fn resolve_destination(url: &Url, allow_private: bool) -> Result<Vec<SocketAddr>, String> {
