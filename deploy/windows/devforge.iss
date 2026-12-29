@@ -79,7 +79,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DevForgeHost"; ValueData: """{app}\devforge-host.exe"" serve --config ""{app}\data\host\config.json"""; Flags: uninsdeletevalue
 
 [Run]
-Filename: "{app}\devforge-host.exe"; Parameters: "init --config ""{app}\data\host\config.json"" --socket ""\\.\pipe\devforge-host"" --token-file ""{app}\data\host\token"" --allow ""{userprofile}"""; Flags: runhidden waituntilterminated
+Filename: "{app}\devforge-host.exe"; Parameters: "init --config ""{app}\data\host\config.json"" --socket ""\\.\pipe\devforge-host"" --token-file ""{app}\data\host\token"" --allow ""{%USERPROFILE}"""; Flags: runhidden waituntilterminated
 Filename: "{app}\devforge-host.exe"; Parameters: "serve --config ""{app}\data\host\config.json"""; Flags: nowait runhidden
 Filename: "{app}\devforge-server.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\devforge-server.exe"; Flags: nowait skipifnotsilent

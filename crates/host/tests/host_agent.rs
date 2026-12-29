@@ -157,6 +157,9 @@ async fn windows_rejects_device_unc_ads_and_junction_escape() {
         r"\\?\C:\Windows\System32\drivers\etc\hosts".to_string(),
         format!("{}\\note.txt:hidden", root.display()),
         format!("{}\\NUL", root.display()),
+        r"\\localhost\C$\Windows\System32\drivers\etc\hosts".to_string(),
+        r"\\127.0.0.1\C$\Windows\System32\drivers\etc\hosts".to_string(),
+        other_drive_path(),
     ] {
         let reply = devforge_host::call(
             &endpoint,
@@ -329,6 +332,25 @@ fn test_endpoint(state: &PathBuf) -> PathBuf {
                 .and_then(|s| s.to_str())
                 .unwrap_or("state")
         ))
+    }
+}
+
+fn other_drive_path() -> String {
+    #[cfg(windows)]
+    {
+        let root = std::env::temp_dir();
+        let drive = root
+            .to_string_lossy()
+            .chars()
+            .next()
+            .unwrap_or('C')
+            .to_ascii_uppercase();
+        let other = if drive == 'C' { 'D' } else { 'C' };
+        format!(r"{other}:\Windows\System32\drivers\etc\hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        "/etc/passwd".into()
     }
 }
 

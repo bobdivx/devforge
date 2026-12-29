@@ -108,6 +108,10 @@ pub async fn connect(endpoint: &Path) -> Result<IpcStream, String> {
     {
         let name = pipe_name(endpoint)?;
         let client = open_pipe_client(&name).await?;
+        {
+            use std::os::windows::io::AsRawHandle;
+            crate::winsec::ensure_pipe_server_is_current_user(client.as_raw_handle() as _)?;
+        }
         Ok(IpcStream::new(RawStream::Client(client)))
     }
 }

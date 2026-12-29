@@ -93,10 +93,12 @@ loginctl enable-linger "$USER"
 L’installeur Windows copie `devforge-host.exe` à côté de `devforge-server.exe`. Au premier lancement il :
 
 1. crée le jeton et la config dans `{app}\data\host\` ;
-2. autorise le dossier personnel (`%USERPROFILE%`) ;
+2. autorise le dossier personnel (`%USERPROFILE%`), comme `--user --allow "$HOME"` sous Linux ;
 3. démarre l’agent sur le named pipe `\\.\pipe\devforge-host`.
 
-Le pipe refuse les clients distants (`PIPE_REJECT_REMOTE_CLIENTS`) et sa DACL n’autorise que le compte qui a lancé l’agent. Le jeton et la config ont la même restriction. C’est l’équivalent Windows du socket Unix en `0660` plus le jeton local.
+Le pipe refuse les clients distants (`PIPE_REJECT_REMOTE_CLIENTS`) et sa DACL n’autorise que le compte qui a lancé l’agent. Avant d’envoyer le jeton, le client vérifie que le processus serveur du pipe appartient au même compte. Le jeton et la config ont la même restriction. C’est l’équivalent Windows du socket Unix en `0660` plus le jeton local.
+
+Un chemin UNC (`\\serveur\partage\...`) ou un autre lecteur (`D:\...`) n’est accepté que s’il reste dans une racine autorisée, après résolution. Un lecteur distinct du dossier autorisé est hors jail.
 
 Les chemins refusés sous Windows, en plus des règles communes :
 

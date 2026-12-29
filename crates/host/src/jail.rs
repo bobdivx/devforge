@@ -391,6 +391,19 @@ mod tests {
             root,
             Path::new(r"C:\Users\Alice\secret.txt")
         ));
+        assert!(!windows_path_within(root, Path::new(r"D:\Users\Alice\DevForge\a.txt")));
+        assert!(!windows_path_within(
+            root,
+            Path::new(r"\\fileserver\share\Users\Alice\DevForge\a.txt")
+        ));
+        assert!(windows_path_within(
+            Path::new(r"\\?\UNC\fileserver\share\docs"),
+            Path::new(r"\\fileserver\share\docs\a.txt")
+        ));
+        assert!(!windows_path_within(
+            Path::new(r"\\?\UNC\fileserver\share\docs"),
+            Path::new(r"\\fileserver\other\docs\a.txt")
+        ));
     }
 
     #[cfg(windows)]

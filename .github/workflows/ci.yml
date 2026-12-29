@@ -67,6 +67,33 @@ jobs:
         run: cargo test -p devforge-host
       - name: Compile serveur + agent hôte
         run: cargo build -p devforge-server -p devforge-host --release
+      - name: Smoke init + serve de l’agent hôte
+        shell: pwsh
+        run: |
+          $root = Join-Path $pwd "dist\host-smoke-root"
+          $state = Join-Path $pwd "dist\host-smoke-state"
+          New-Item -ItemType Directory -Force -Path $root,$state | Out-Null
+          $cfg = Join-Path $state "config.json"
+          $token = Join-Path $state "token"
+          $pipe = "\\.\pipe\devforge-host-ci-smoke"
+          & ".\target\release\devforge-host.exe" init --config $cfg --socket $pipe --token-file $token --allow $root
+          if ($LASTEXITCODE -ne 0) { throw "init agent hôte a échoué" }
+          if (-not (Test-Path $token)) { throw "jeton absent après init" }
+          $proc = Start-Process -FilePath ".\target\release\devforge-host.exe" -ArgumentList @("serve","--config",$cfg) -PassThru -WindowStyle Hidden
+          $ok = $false
+          for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 250
+            try {
+              $client = New-Object System.IO.Pipes.NamedPipeClientStream(".", "devforge-host-ci-smoke", [System.IO.Pipes.PipeDirection]::InOut)
+              $client.Connect(500)
+              $client.Dispose()
+              $ok = $true
+              break
+            } catch {}
+          }
+          if (-not $ok) { throw "named pipe de smoke absent" }
+          Stop-Process -Id $proc.Id -Force
+          Write-Host "Smoke init/serve OK"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -105,6 +132,34 @@ jobs:
           $setup = Get-ChildItem "$out\DevForge-Setup-*-x64.exe" | Select-Object -First 1
           if (-not $setup) { throw "Installeur Windows absent" }
           Write-Host "Installeur produit : $($setup.FullName) ($($setup.Length) octets)"
+      - name: Installer en silencieux et vérifier l’agent
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "dist\DevForge-Setup-*-x64.exe" | Select-Object -First 1
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList @("/VERYSILENT","/NORESTART","/SUPPRESSMSGBOXES") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installation silencieuse exit $($p.ExitCode)" }
+          $app = Join-Path $env:LOCALAPPDATA "Programs\DevForge"
+          $cfgPath = Join-Path $app "data\host\config.json"
+          $tokenPath = Join-Path $app "data\host\token"
+          if (-not (Test-Path (Join-Path $app "devforge-host.exe"))) { throw "devforge-host.exe absent après installation" }
+          if (-not (Test-Path $cfgPath)) { throw "config hôte absente après installation" }
+          if (-not (Test-Path $tokenPath)) { throw "jeton hôte absent après installation" }
+          $cfg = Get-Content $cfgPath -Raw | ConvertFrom-Json
+          $profile = $env:USERPROFILE
+          if (-not ($cfg.allowed_roots -contains $profile)) { throw "allowed_roots n'inclut pas USERPROFILE: $($cfg.allowed_roots)" }
+          $pipeOk = $false
+          for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 250
+            try {
+              $client = New-Object System.IO.Pipes.NamedPipeClientStream(".", "devforge-host", [System.IO.Pipes.PipeDirection]::InOut)
+              $client.Connect(500)
+              $client.Dispose()
+              $pipeOk = $true
+              break
+            } catch {}
+          }
+          if (-not $pipeOk) { throw "named pipe devforge-host absent après installation" }
+          Write-Host "Installation silencieuse et agent hôte OK"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-setup
