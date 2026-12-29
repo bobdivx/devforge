@@ -483,6 +483,21 @@ async fn read_dump(child: &mut tokio::process::Child) -> Result<String, String> 
     };
     let read_result = tokio::time::timeout(RENDER_TIMEOUT, read).await;
     let _ = child.kill().await;
+    if read_result.is_err() {
+        let mut err = Vec::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.read_to_end(&mut err).await;
+        }
+        let tail: String = String::from_utf8_lossy(&err)
+            .chars()
+            .rev()
+            .take(240)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(format!("Délai du navigateur dépassé. {tail}"));
+    }
     read_result.map_err(|_| "Délai du navigateur dépassé.".to_string())??;
     if overflow {
         return Err("Sortie du navigateur trop volumineuse.".into());
@@ -1039,7 +1054,9 @@ mod tests {
             }
         });
         let url = format!("http://{addr}/");
-        let rendered = render_page(&url, true).await.expect("rendu local");
+        let rendered = render_page(&url, true)
+            .await
+            .unwrap_or_else(|e| panic!("rendu local ({:?}): {e}", browser_binary()));
         let text = rendered["text"].as_str().unwrap_or("");
         assert!(text.contains("RENDU_JS_OK"), "{rendered}");
     }
