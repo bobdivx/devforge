@@ -779,7 +779,12 @@ impl DeployFacade {
     /// Best-effort : arrête le conteneur blue-green temporaire (`df-…-new`)
     /// sans toucher au conteneur de production. À appeler quand un deploy
     /// en cours est supersédé.
-    pub async fn abort_in_flight_swap(&self, project_uuid: &str, server_id: &str) {
+    pub async fn abort_in_flight_swap(
+        &self,
+        project_uuid: &str,
+        server_id: &str,
+        require_routing: bool,
+    ) {
         let name = Self::container_name(project_uuid);
         let new_name = format!("{name}-new");
         let server = if server_id.trim().is_empty() {
@@ -788,7 +793,15 @@ impl DeployFacade {
             server_id.trim()
         };
         let mut logs = LogBuffer::new(None);
-        blue_green::abort_candidate(self.executor.as_ref(), server, "", &name, &mut logs).await;
+        blue_green::abort_candidate(
+            self.executor.as_ref(),
+            server,
+            "",
+            &name,
+            require_routing,
+            &mut logs,
+        )
+        .await;
         let out = logs.as_str().trim();
         if !out.is_empty() {
             tracing::info!(

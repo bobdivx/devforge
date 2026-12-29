@@ -121,6 +121,38 @@ pub async fn container_liveness(
     }
 }
 
+fn health_cmd(name: &str) -> String {
+    format!(
+        "docker inspect {} --format '{{{{.State.Status}}}}|{{{{if .State.Health}}}}{{{{.State.Health.Status}}}}{{{{end}}}}'",
+        sh(name)
+    )
+}
+
+/// `Some(true)` prêt, `Some(false)` confirmé pas prêt, `None` état inconnu.
+pub async fn container_ready(
+    executor: &dyn RemoteExecutor,
+    server: &str,
+    workdir: &str,
+    name: &str,
+) -> Option<bool> {
+    match exec(executor, server, workdir, &health_cmd(name), 10).await {
+        Ok(r) if r.ok => {
+            let line = r.output.trim();
+            let (status, health) = line.split_once('|').unwrap_or((line, ""));
+            if status != "running" {
+                return Some(false);
+            }
+            if health.is_empty() || health == "healthy" {
+                Some(true)
+            } else {
+                Some(false)
+            }
+        }
+        Ok(r) if inspect_says_missing(&r.output) => Some(false),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 /// `Some(true)` si `traefik.enable=true`, `Some(false)` si inspecté sans ce label,
 /// `None` si l’état est inconnu.
 pub async fn container_routed(
@@ -533,8 +565,8 @@ pub async fn recover_leftover(
         return remove_container(executor, server, workdir, &cand, logs).await;
     }
 
-    // Le canonique est absent ou arrêté. Ne promouvoir que si `-new` est la
-    // version déjà routée, ou si le déploiement n’utilise pas Traefik.
+    // Le canonique est absent ou arrêté. Traefik : ne promouvoir que si `-new`
+    // est déjà routé. Sans Traefik : ne promouvoir que s’il est prêt.
     if require_routing {
         match container_routed(executor, server, workdir, &cand).await {
             Some(true) => {}
@@ -547,6 +579,22 @@ pub async fn recover_leftover(
             None => {
                 logs.push_str(&format!(
                     "[blue-green] Labels de {cand} inconnus — promotion refusée, aucun conteneur touché\n"
+                ));
+                return false;
+            }
+        }
+    } else {
+        match container_ready(executor, server, workdir, &cand).await {
+            Some(true) => {}
+            Some(false) => {
+                logs.push_str(&format!(
+                    "[blue-green] {cand} n’est pas prêt — suppression, promotion refusée\n"
+                ));
+                return remove_container(executor, server, workdir, &cand, logs).await;
+            }
+            None => {
+                logs.push_str(&format!(
+                    "[blue-green] Santé de {cand} inconnue — promotion refusée, aucun conteneur touché\n"
                 ));
                 return false;
             }
@@ -581,6 +629,7 @@ pub async fn abort_candidate(
     server: &str,
     workdir: &str,
     name: &str,
+    require_routing: bool,
     logs: &mut LogBuffer,
 ) {
     let cand = candidate_name(name);
@@ -608,8 +657,30 @@ pub async fn abort_candidate(
         let _ = remove_container(executor, server, workdir, &cand, logs).await;
         return;
     }
-    // Production arrêtée ou absente : ne conserver `-new` que s’il est
-    // réellement routé et donc le seul conteneur susceptible de servir.
+    // Production arrêtée ou absente. Traefik : ne conserver `-new` que s’il
+    // est routé. Sans Traefik : le conserver s’il tourne, car il peut être
+    // le seul processus qui sert le port hôte.
+    if !require_routing {
+        match container_liveness(executor, server, workdir, &cand).await {
+            Liveness::Running => {
+                logs.push_str(&format!(
+                    "[blue-green] Annulation : {cand} conservé, seul conteneur en service hors Traefik\n"
+                ));
+            }
+            Liveness::Stopped | Liveness::Absent => {
+                logs.push_str(&format!(
+                    "[blue-green] Annulation : {cand} arrêté — suppression\n"
+                ));
+                let _ = remove_container(executor, server, workdir, &cand, logs).await;
+            }
+            Liveness::Unknown => {
+                logs.push_str(&format!(
+                    "[blue-green] Annulation : état de {cand} inconnu — conservation\n"
+                ));
+            }
+        }
+        return;
+    }
     match container_routed(executor, server, workdir, &cand).await {
         Some(true) if prod_live == Liveness::Absent => {
             logs.push_str(&format!(
@@ -862,6 +933,37 @@ mod tests {
                     Some((_, c)) if c.running => Ok(ok("state=running| ip=10.0.0.2 code=502")),
                     Some(_) => Ok(ok("state=exited| ip= code=noprobe")),
                     None => Ok(ok("state=missing| ip= code=noprobe")),
+                };
+            }
+
+            if cmd.contains("{{.State.Status}}") && cmd.contains(".State.Health") {
+                let name = cmd
+                    .split("docker inspect ")
+                    .nth(1)
+                    .and_then(|s| s.split(" --format").next())
+                    .map(unquote)
+                    .unwrap_or_default();
+                if self.fail_inspect.lock().unwrap().contains(&name) {
+                    return Ok(fail("Cannot connect to the Docker daemon"));
+                }
+                return if self.exists(&name) {
+                    let ready = self
+                        .containers
+                        .lock()
+                        .unwrap()
+                        .get(&name)
+                        .map(|c| c.running && c.ready)
+                        .unwrap_or(false);
+                    let running = self.is_running(&name);
+                    Ok(ok(if running && ready {
+                        "running|healthy"
+                    } else if running {
+                        "running|unhealthy"
+                    } else {
+                        "exited|"
+                    }))
+                } else {
+                    Ok(fail("No such object"))
                 };
             }
 
@@ -1181,7 +1283,7 @@ mod tests {
         docker.insert("df-app", false, true);
         docker.insert_routed("df-app-new", true, true, false);
         let mut logs = logs();
-        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        abort_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
         assert!(!docker.exists("df-app-new"));
         assert!(docker.exists("df-app"));
         assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
@@ -1192,7 +1294,7 @@ mod tests {
         let docker = FakeDocker::new();
         docker.insert_routed("df-app-new", true, true, false);
         let mut logs = logs();
-        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        abort_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
         assert!(!docker.exists("df-app-new"));
         assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
     }
@@ -1223,7 +1325,7 @@ mod tests {
         docker.insert("df-app", false, true);
         docker.insert("df-app-new", true, true);
         let mut logs = logs();
-        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        abort_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
         assert!(docker.exists("df-app-new"));
         assert!(docker.is_running("df-app-new"));
         assert!(!docker.is_running("df-app"));
@@ -1236,7 +1338,7 @@ mod tests {
         docker.insert("df-app", true, true);
         docker.insert("df-app-new", true, true);
         let mut logs = logs();
-        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        abort_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
         assert!(docker.is_running("df-app"));
         assert!(!docker.exists("df-app-new"));
     }
@@ -1248,7 +1350,7 @@ mod tests {
         docker.insert("df-app-new", true, true);
         docker.fail_inspect("df-app");
         let mut logs = logs();
-        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        abort_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
         assert!(docker.exists("df-app"));
         assert!(docker.exists("df-app-new"));
         assert!(docker.is_running("df-app-new"));
@@ -1267,6 +1369,47 @@ mod tests {
             verify_single_canonical(docker.as_ref(), "default", "", "df-app", false, &mut logs)
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn non_traefik_cancel_keeps_serving_candidate_when_production_stopped() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", false, true);
+        docker.insert_routed("df-app-new", true, true, false);
+        let mut logs = logs();
+        abort_candidate(docker.as_ref(), "default", "", "df-app", false, &mut logs).await;
+        assert!(docker.exists("df-app-new"));
+        assert!(docker.is_running("df-app-new"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", false, &mut logs).await);
+        assert!(docker.is_running("df-app"));
+        assert!(!docker.exists("df-app-new"));
+    }
+
+    #[tokio::test]
+    async fn non_traefik_cancel_keeps_serving_candidate_when_production_absent() {
+        let docker = FakeDocker::new();
+        docker.insert_routed("df-app-new", true, true, false);
+        let mut logs = logs();
+        abort_candidate(docker.as_ref(), "default", "", "df-app", false, &mut logs).await;
+        assert!(docker.exists("df-app-new"));
+        assert!(docker.is_running("df-app-new"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", false, &mut logs).await);
+        assert!(docker.is_running("df-app"));
+        assert!(!docker.exists("df-app-new"));
+    }
+
+    #[tokio::test]
+    async fn non_traefik_unready_leftover_is_removed_so_next_deploy_can_proceed() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", false, true);
+        docker.insert_routed("df-app-new", true, false, false);
+        let mut logs = logs();
+        abort_candidate(docker.as_ref(), "default", "", "df-app", false, &mut logs).await;
+        assert!(docker.exists("df-app-new"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", false, &mut logs).await);
+        assert!(!docker.exists("df-app-new"));
+        assert!(docker.exists("df-app"));
+        assert!(!docker.is_running("df-app"));
     }
 
     #[test]

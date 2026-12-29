@@ -531,7 +531,10 @@ pub(crate) async fn run_dev_deploy(
         .await;
         if !superseded.is_empty() {
             let server = project.server_id.as_deref().unwrap_or("default");
-            state.deploy.abort_in_flight_swap(&instance, server).await;
+            state
+                .deploy
+                .abort_in_flight_swap(&instance, server, true)
+                .await;
         }
     }
 
@@ -635,7 +638,7 @@ pub(crate) async fn run_dev_deploy(
             .await;
             state
                 .deploy
-                .abort_in_flight_swap(&instance, &server_id)
+                .abort_in_flight_swap(&instance, &server_id, true)
                 .await;
             DeployRunOutcome {
                 result: devforge_deploy::DeployResult {
