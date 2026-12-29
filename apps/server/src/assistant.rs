@@ -862,6 +862,17 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
     {
         return Ok(v);
     }
+    if let Some(v) = crate::assistant_skills::dispatch(
+        &host.state,
+        &host.workspace,
+        &host.scope,
+        name,
+        &args,
+    )
+    .await
+    {
+        return Ok(v);
+    }
     match name {
         "list_projects" => list_projects(&host.state, &host.workspace).await,
         "get_project" => {
@@ -2025,6 +2036,10 @@ async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String
     let mut messages = history_from_with(&rows[..pos], &instructions, &prompt);
     messages.push(ChatMessage::user(spoken.clone()));
     attach_memory(state, &user, &bot_id, &spoken, &mut messages).await;
+    let scope = crate::assistant_apps::load_scope(state, &user, &bot_id).await;
+    if let Some(block) = crate::assistant_skills::catalog_block(state, &workspace, &scope).await {
+        messages.push(ChatMessage::system(block));
+    }
     let policies = load_policies(state, &user).await;
     let host = live_host(
         state,
@@ -2126,6 +2141,12 @@ pub(crate) fn policies_json(policies: &[ToolPolicy]) -> Value {
         "list_project_files",
         "read_project_file",
         "write_project_file",
+        "list_skills",
+        "load_skill",
+        "install_skill",
+        "create_skill",
+        "edit_skill",
+        "remove_skill",
     ];
     Value::Array(
         tools

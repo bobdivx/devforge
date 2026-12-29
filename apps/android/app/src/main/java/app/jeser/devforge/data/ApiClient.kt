@@ -398,6 +398,36 @@ class ApiClient(
     suspend fun memoryPin(uuid: String, pinned: Boolean): MemoryOk =
         send("POST", "/memory/${enc(uuid)}/${if (pinned) "pin" else "unpin"}", buildJsonObject { }, MemoryOk.serializer())
 
+    suspend fun skills(): SkillCatalog =
+        get("/skills", DataEnvelope.serializer(SkillCatalog.serializer())).data
+
+    suspend fun skill(id: String, projectUuid: String?): SkillItem {
+        val q = if (projectUuid.isNullOrBlank()) "" else "?project_uuid=${enc(projectUuid)}"
+        return get("/skills/${enc(id)}$q", DataEnvelope.serializer(SkillItem.serializer())).data
+    }
+
+    suspend fun saveSkill(name: String, description: String, body: String, id: String? = null, projectUuid: String? = null): SkillItem =
+        send(
+            "POST",
+            "/skills",
+            buildJsonObject {
+                put("name", name)
+                put("description", description)
+                put("body", body)
+                if (!id.isNullOrBlank()) put("id", id)
+                if (!projectUuid.isNullOrBlank()) put("project_uuid", projectUuid)
+            },
+            DataEnvelope.serializer(SkillItem.serializer()),
+        ).data
+
+    suspend fun deleteSkill(id: String, projectUuid: String?): MemoryOk {
+        val q = if (projectUuid.isNullOrBlank()) "" else "?project_uuid=${enc(projectUuid)}"
+        return send("DELETE", "/skills/${enc(id)}$q", buildJsonObject { }, MemoryOk.serializer())
+    }
+
+    suspend fun decideSkill(id: String, approve: Boolean): SkillDecision =
+        send("POST", "/skill-approvals/${enc(id)}", buildJsonObject { put("approve", approve) }, SkillDecision.serializer())
+
     /* Chat riche (P5) : réactions, images jointes, accord de publication. */
     suspend fun react(messageUuid: String, emoji: String, on: Boolean): ReactionsResponse =
         send(if (on) "POST" else "DELETE", "/messages/${enc(messageUuid)}/reactions/${enc(emoji).replace("+", "%20")}", buildJsonObject { }, ReactionsResponse.serializer())

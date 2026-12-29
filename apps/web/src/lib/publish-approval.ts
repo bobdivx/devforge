@@ -17,6 +17,7 @@ export const PUSH_LIMIT_CONTINUE_MESSAGE = 'J’ai vérifié les commits : conti
 export function userActionCopy(kind: string): { title: string; button: string } {
   if (kind === PUBLISH_APPROVAL_KIND) return { title: 'Validation requise', button: 'Valider la publication' };
   if (kind === PUSH_LIMIT_KIND) return { title: 'Pause : plusieurs envois sur GitHub', button: 'Autoriser à continuer' };
+  if (kind === 'skill_confirm') return { title: 'Confirmation skill', button: 'Continuer' };
   return { title: 'Action requise', button: 'Continuer' };
 }
 /** Message envoyé à l'agent après le clic « Valider la publication ». */

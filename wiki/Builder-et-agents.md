@@ -30,6 +30,10 @@ Les agents de projet et les bots assistant peuvent chercher sur le web (`web_sea
 
 Limites : HTTP(S) public uniquement ; adresses privées, locales et métadonnées cloud refusées ; pas d'identifiants envoyés ; taille et délai plafonnés. Pas de navigateur headless : le HTML initial est visible, le DOM après JavaScript ne l'est pas.
 
+## Skills
+
+Les bots et les agents de projet listent les skills (`list_skills`) et n'en chargent un (`load_skill`) que pour la tâche en cours. Voir [[Skills]].
+
 ## Scaffold depuis un prompt
 
 1. Wizard builder → `POST /api/v1/projects/scaffold` `{ title, prompt }`

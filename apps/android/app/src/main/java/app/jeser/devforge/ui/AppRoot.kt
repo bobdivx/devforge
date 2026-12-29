@@ -50,6 +50,8 @@ import app.jeser.devforge.ui.receipts.ReceiptsScreen
 import app.jeser.devforge.ui.receipts.ReceiptsViewModel
 import app.jeser.devforge.ui.watches.WatchesActions
 import app.jeser.devforge.ui.watches.WatchesScreen
+import app.jeser.devforge.ui.skills.SkillsScreen
+import app.jeser.devforge.ui.skills.SkillsViewModel
 import app.jeser.devforge.ui.watches.WatchesViewModel
 import app.jeser.devforge.ui.project.ProjectActions
 import app.jeser.devforge.ui.project.ProjectScreen
@@ -116,6 +118,7 @@ fun HomeRoot(
     var memoryOpen by rememberSaveable { mutableStateOf(false) }
     var receiptsOpen by rememberSaveable { mutableStateOf(false) }
     var watchesOpen by rememberSaveable { mutableStateOf(false) }
+    var skillsOpen by rememberSaveable { mutableStateOf(false) }
     // Notification « surveillance » : ouvre la liste des pages surveillées.
     LaunchedEffect(openWatches) {
         if (openWatches) { draftFor = null; onSelect(null); watchesOpen = true; onWatchesOpened() }
@@ -126,6 +129,7 @@ fun HomeRoot(
             memoryOpen = false
             receiptsOpen = false
             watchesOpen = false
+            skillsOpen = false
             onSelect(null)
             tab = HomeTab.Bots
             onAssistantOpened()
@@ -141,6 +145,7 @@ fun HomeRoot(
         memoryOpen = false
         receiptsOpen = false
         watchesOpen = false
+        skillsOpen = false
         onSelect(null)
         pendingProjectBot = uuid
         tab = HomeTab.Bots
@@ -171,6 +176,10 @@ fun HomeRoot(
             BackHandler { watchesOpen = false }
             Box(m) { WatchesRoute(graph, onBack = { watchesOpen = false }) }
         }
+        skillsOpen -> { m ->
+            BackHandler { skillsOpen = false }
+            Box(m) { SkillsRoute(graph, onBack = { skillsOpen = false }) }
+        }
         else -> null
     }
     if (screen == null && tab != HomeTab.Apps) BackHandler { tab = HomeTab.Apps }
@@ -182,6 +191,7 @@ fun HomeRoot(
             memoryOpen = false
             receiptsOpen = false
             watchesOpen = false
+            skillsOpen = false
             if (selected != null) onSelect(null)
             tab = it
         },
@@ -210,6 +220,7 @@ fun HomeRoot(
         onOpenMemory = { memoryOpen = true },
         onOpenReceipts = { receiptsOpen = true },
         onOpenWatches = { watchesOpen = true },
+        onOpenSkills = { skillsOpen = true },
         onSignOut = onSignOut,
         graph = graph,
         openAssistantBot = pendingAssistantBot,
@@ -243,6 +254,7 @@ fun HomeShell(
     onOpenMemory: () -> Unit = {},
     onOpenReceipts: () -> Unit = {},
     onOpenWatches: () -> Unit = {},
+    onOpenSkills: () -> Unit = {},
     onSignOut: () -> Unit = {},
     initialInboxOpen: Boolean = false,
     graph: AppGraph? = null,
@@ -284,7 +296,7 @@ fun HomeShell(
                 }
                 HomeTab.Settings -> SettingsScreen(
                     hub, apps.me, onToggle = onToggleNotif, onOpenSystemNotif = onOpenSystemNotif,
-                    onUpdate = onUpdate, onOpenWeb = onOpenWeb, onOpenMemory = onOpenMemory, onOpenReceipts = onOpenReceipts, onOpenWatches = onOpenWatches, onSignOut = onSignOut,
+                    onUpdate = onUpdate, onOpenWeb = onOpenWeb, onOpenMemory = onOpenMemory, onOpenReceipts = onOpenReceipts, onOpenWatches = onOpenWatches, onOpenSkills = onOpenSkills, onSignOut = onSignOut,
                 )
             }
         }
@@ -465,6 +477,15 @@ private fun MemoryRoute(graph: AppGraph, onBack: () -> Unit) {
             onNoticeShown = vm::noticeShown,
         ),
     )
+}
+
+/** Réglages → Skills : catalogue, demandes d'agents, création. */
+@Composable
+private fun SkillsRoute(graph: AppGraph, onBack: () -> Unit) {
+    val vm: SkillsViewModel = viewModel(key = "skills", factory = viewModelFactory { initializer { SkillsViewModel(graph) } })
+    val state by vm.state.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { vm.load() }
+    SkillsScreen(state = state, onBack = onBack, vm = vm)
 }
 
 /** Réglages → Validations : reçus d'approbation (lecture seule). */

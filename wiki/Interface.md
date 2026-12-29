@@ -15,6 +15,7 @@ Front : **Astro + Preact** uniquement (`apps/web`). Design sombre type Plasma / 
 | `/app/cluster` | Nœuds (admin) — y compris MAJ DevForge des workers |
 | `/app/node` | Statut worker |
 | `/app/mcp` | Serveurs MCP |
+| `/app/skills` | Skills des bots et des projets |
 | `/app/tokens` | Tokens API |
 | `/app/team` | Compte / membres |
 | `/app/settings` | Instance |

@@ -1,0 +1,7 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import { SkillsPage } from '../../components/SkillsPage';
+---
+<BaseLayout title="Skills · DevForge">
+  <SkillsPage client:only="preact" />
+</BaseLayout>

@@ -50,6 +50,12 @@ pub const ALL_TOOLS: &[&str] = &[
     "trigger_deploy",
     "upsert_env_var",
     "write_project_file",
+    "list_skills",
+    "load_skill",
+    "install_skill",
+    "create_skill",
+    "edit_skill",
+    "remove_skill",
 ];
 
 /// Toujours disponibles : lecture du fil et mémoire durable. Les rôles de surveillance
@@ -63,6 +69,9 @@ pub const ALWAYS: &[&str] = &[
     "ask_user",
     // Journal « montre-moi ton travail » : chaque rôle note ses décisions avec une preuve.
     "record_decision",
+    // Catalogue et lecture à la demande : le corps n'est jamais injecté d'office.
+    "list_skills",
+    "load_skill",
 ];
 
 const WORKER: &[&str] = &[
@@ -95,6 +104,10 @@ const WORKER: &[&str] = &[
     "mcp_list_servers",
     "mcp_list_remote_tools",
     "mcp_call_tool",
+    "install_skill",
+    "create_skill",
+    "edit_skill",
+    "remove_skill",
 ];
 
 const DEPLOY: &[&str] = &[
@@ -122,6 +135,10 @@ const DEPLOY: &[&str] = &[
     "sync_workdir_to_github",
     "publish_to_github",
     "create_github_repo",
+    "install_skill",
+    "create_skill",
+    "edit_skill",
+    "remove_skill",
 ];
 
 /// Rustine (réparation) : diagnostique, corrige dans le dossier de travail, teste. Ne publie pas :
@@ -145,6 +162,10 @@ const REPAIR: &[&str] = &[
     "web_fetch",
     "web_save",
     "read_github_file",
+    "install_skill",
+    "create_skill",
+    "edit_skill",
+    "remove_skill",
 ];
 
 const OPS: &[&str] = &[

@@ -77,6 +77,7 @@ function shortLabel(label: string): string {
     Admin: 'Admin',
     Apps: 'Apps',
     MCP: 'MCP',
+    Skills: 'Skills',
     Tokens: 'Tokens',
     Cluster: 'Cluster',
     Nœud: 'Nœud',
