@@ -728,16 +728,10 @@ mod tests {
         assert!(remote_probe_is_hard_failure(&broken));
     }
 
-    async fn test_state() -> Option<AppState> {
-        let url = std::env::var("DEVFORGE_TEST_PG").unwrap_or_else(|_| {
-            "postgres://devforge:devforge@127.0.0.1:54329/postgres?sslmode=disable".into()
-        });
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&url)
-            .await
-            .ok()?;
-        Some(AppState::for_tests(pool).await)
+    async fn test_state() -> AppState {
+        // Base éphémère : une migration sur la base partagée entre en course avec les autres tests.
+        let pool = devforge_database::ephemeral_pg().await;
+        AppState::for_tests(pool).await
     }
 
     async fn fake_mcp(require_token: bool) -> String {
@@ -779,9 +773,7 @@ mod tests {
 
     #[tokio::test]
     async fn unauthorized_remote_without_oauth_installs_through_secret_ticket() {
-        let Some(state) = test_state().await else {
-            panic!("Postgres de test injoignable");
-        };
+        let state = test_state().await;
         let dir =
             std::env::temp_dir().join(format!("devforge-mcp-ticket-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -814,9 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn genuine_probe_failure_still_errors() {
-        let Some(state) = test_state().await else {
-            panic!("Postgres de test injoignable");
-        };
+        let state = test_state().await;
         let failed = install(
             &state,
             "user",
