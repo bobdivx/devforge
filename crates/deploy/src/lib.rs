@@ -2101,6 +2101,7 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
                 server,
                 workdir,
                 name,
+                has_traefik_labels,
                 logs,
             )
             .await;
@@ -2163,6 +2164,7 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
                     server,
                     workdir,
                     name,
+                    has_traefik_labels,
                     logs,
                 )
                 .await;

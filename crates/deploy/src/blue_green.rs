@@ -517,16 +517,10 @@ pub async fn recover_leftover(
     }
 
     if cand_live != Liveness::Running {
-        if prod_live == Liveness::Running {
-            logs.push_str(&format!(
-                "[blue-green] Candidat résiduel {cand} arrêté — suppression, {name} reste en service\n"
-            ));
-            return remove_container(executor, server, workdir, &cand, logs).await;
-        }
         logs.push_str(&format!(
-            "[blue-green] Candidat {cand} arrêté et {name} non confirmé en service — conservation\n"
+            "[blue-green] Candidat résiduel {cand} arrêté — suppression, il ne sert pas le trafic\n"
         ));
-        return false;
+        return remove_container(executor, server, workdir, &cand, logs).await;
     }
 
     // Production confirmée en cours : ne jamais l’arrêter pour promouvoir `-new`.
@@ -546,13 +540,13 @@ pub async fn recover_leftover(
             Some(true) => {}
             Some(false) => {
                 logs.push_str(&format!(
-                    "[blue-green] {cand} n’a pas les labels de routage et {name} ne tourne pas — promotion refusée\n"
+                    "[blue-green] {cand} n’a pas les labels de routage — suppression, promotion refusée\n"
                 ));
-                return false;
+                return remove_container(executor, server, workdir, &cand, logs).await;
             }
             None => {
                 logs.push_str(&format!(
-                    "[blue-green] Labels de {cand} inconnus — promotion refusée\n"
+                    "[blue-green] Labels de {cand} inconnus — promotion refusée, aucun conteneur touché\n"
                 ));
                 return false;
             }
@@ -600,21 +594,42 @@ pub async fn abort_candidate(
         }
         Presence::Present => {}
     }
-    match container_liveness(executor, server, workdir, name).await {
-        Liveness::Running => {
+    let prod_live = container_liveness(executor, server, workdir, name).await;
+    if prod_live == Liveness::Unknown {
+        logs.push_str(&format!(
+            "[blue-green] Annulation : état de {name} inconnu — {cand} conservé\n"
+        ));
+        return;
+    }
+    if prod_live == Liveness::Running {
+        logs.push_str(&format!(
+            "[blue-green] Annulation : suppression du candidat {cand}\n"
+        ));
+        let _ = remove_container(executor, server, workdir, &cand, logs).await;
+        return;
+    }
+    // Production arrêtée ou absente : ne conserver `-new` que s’il est
+    // réellement routé et donc le seul conteneur susceptible de servir.
+    match container_routed(executor, server, workdir, &cand).await {
+        Some(true) if prod_live == Liveness::Absent => {
             logs.push_str(&format!(
-                "[blue-green] Annulation : suppression du candidat {cand}\n"
+                "[blue-green] Annulation : {cand} conservé, seul conteneur routé\n"
+            ));
+        }
+        Some(true) => {
+            logs.push_str(&format!(
+                "[blue-green] Annulation : {cand} routé conservé, {name} est arrêté\n"
+            ));
+        }
+        Some(false) => {
+            logs.push_str(&format!(
+                "[blue-green] Annulation : {cand} sans labels de routage — suppression\n"
             ));
             let _ = remove_container(executor, server, workdir, &cand, logs).await;
         }
-        Liveness::Stopped | Liveness::Absent => {
+        None => {
             logs.push_str(&format!(
-                "[blue-green] Annulation : {cand} conservé, {name} n’est pas confirmé en service\n"
-            ));
-        }
-        Liveness::Unknown => {
-            logs.push_str(&format!(
-                "[blue-green] Annulation : état de {name} inconnu — {cand} conservé\n"
+                "[blue-green] Annulation : labels de {cand} inconnus — conservation\n"
             ));
         }
     }
@@ -626,17 +641,47 @@ pub async fn discard_failed_candidate(
     server: &str,
     workdir: &str,
     name: &str,
+    require_routing: bool,
     logs: &mut LogBuffer,
 ) {
     let cand = candidate_name(name);
-    match container_liveness(executor, server, workdir, name).await {
-        Liveness::Running => {}
-        other => {
+    match container_presence(executor, server, workdir, &cand).await {
+        Presence::Absent => return,
+        Presence::Unknown => {
             logs.push_str(&format!(
-                "[blue-green] ⚠️ Candidat {cand} conservé : production {name} état {other:?}\n"
+                "[blue-green] ⚠️ Présence de {cand} inconnue — candidat conservé\n"
             ));
             return;
         }
+        Presence::Present => {}
+    }
+    let prod_live = container_liveness(executor, server, workdir, name).await;
+    if prod_live == Liveness::Unknown {
+        logs.push_str(&format!(
+            "[blue-green] ⚠️ État de {name} inconnu — candidat {cand} conservé\n"
+        ));
+        return;
+    }
+
+    let keep = if !require_routing {
+        false
+    } else {
+        match container_routed(executor, server, workdir, &cand).await {
+            None => {
+                logs.push_str(&format!(
+                    "[blue-green] ⚠️ Labels de {cand} inconnus — candidat conservé\n"
+                ));
+                return;
+            }
+            Some(true) if prod_live == Liveness::Absent => true,
+            Some(_) => false,
+        }
+    };
+    if keep {
+        logs.push_str(&format!(
+            "[blue-green] ⚠️ Candidat {cand} conservé : seul conteneur routé, production absente\n"
+        ));
+        return;
     }
     if !remove_container(executor, server, workdir, &cand, logs).await {
         logs.push_str(&format!(
@@ -1090,10 +1135,86 @@ mod tests {
         docker.insert("df-app", false, true);
         docker.insert_routed("df-app-new", true, true, false);
         let mut logs = logs();
-        assert!(!recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(!docker.exists("df-app-new"));
+        assert!(docker.exists("df-app"));
+        assert!(!docker.is_running("df-app"));
+        assert!(logs.as_str().contains("promotion refusée"));
+    }
+
+    #[tokio::test]
+    async fn first_deploy_failed_healthcheck_then_next_recover_succeeds() {
+        let docker = FakeDocker::new();
+        docker.insert_routed("df-app-new", true, false, false);
+        let mut logs = logs();
+        discard_failed_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
+        assert!(!docker.exists("df-app-new"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+    }
+
+    #[tokio::test]
+    async fn failed_healthcheck_while_production_stopped_removes_unrouted_candidate() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", false, true);
+        docker.insert_routed("df-app-new", true, false, false);
+        let mut logs = logs();
+        discard_failed_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
+        assert!(!docker.exists("df-app-new"));
+        assert!(docker.exists("df-app"));
+        assert!(!docker.is_running("df-app"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_routed_candidate_only_when_production_is_absent() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app-new", true, true);
+        let mut logs = logs();
+        discard_failed_candidate(docker.as_ref(), "default", "", "df-app", true, &mut logs).await;
         assert!(docker.exists("df-app-new"));
         assert!(docker.is_running("df-app-new"));
-        assert!(!docker.is_running("df-app"));
+    }
+
+    #[tokio::test]
+    async fn cancel_while_production_stopped_clears_unrouted_candidate() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", false, true);
+        docker.insert_routed("df-app-new", true, true, false);
+        let mut logs = logs();
+        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        assert!(!docker.exists("df-app-new"));
+        assert!(docker.exists("df-app"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+    }
+
+    #[tokio::test]
+    async fn cancel_while_production_absent_clears_unrouted_candidate() {
+        let docker = FakeDocker::new();
+        docker.insert_routed("df-app-new", true, true, false);
+        let mut logs = logs();
+        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        assert!(!docker.exists("df-app-new"));
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+    }
+
+    #[tokio::test]
+    async fn stopped_unrouted_leftover_is_removed_so_deploy_can_proceed() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", false, true);
+        docker.insert_routed("df-app-new", false, false, false);
+        let mut logs = logs();
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(!docker.exists("df-app-new"));
+        assert!(docker.exists("df-app"));
+    }
+
+    #[tokio::test]
+    async fn non_traefik_failed_candidate_is_removed_on_first_deploy() {
+        let docker = FakeDocker::new();
+        docker.insert_routed("df-app-new", true, false, false);
+        let mut logs = logs();
+        discard_failed_candidate(docker.as_ref(), "default", "", "df-app", false, &mut logs).await;
+        assert!(!docker.exists("df-app-new"));
     }
 
     #[tokio::test]
