@@ -112,10 +112,8 @@ async fn exec_command(jail: &Jail, command: &str, workdir: &str, timeout_secs: u
         Err(e) => return HostReply::err(e),
     };
     let timeout = timeout_secs.clamp(1, 120);
-    let mut cmd = Command::new("sh");
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(&dir)
+    let mut cmd = host_shell(command);
+    cmd.current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -330,6 +328,21 @@ fn delete_path(jail: &Jail, path: &str, recursive: bool) -> HostReply {
     match result {
         Ok(()) => HostReply::ok(json!({ "path": target.display().to_string() })),
         Err(e) => HostReply::err(format!("Suppression impossible : {e}")),
+    }
+}
+
+fn host_shell(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(command);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-lc").arg(command);
+        cmd
     }
 }
 
