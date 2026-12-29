@@ -5,7 +5,7 @@
 //! supprimé, il est renommé `{name}-retired`, privé de restart, et ne doit
 //! plus revenir dans le trafic.
 
-use crate::docker::{self, ReadyProbe};
+use crate::docker;
 use crate::{ExecResult, LogBuffer, RemoteExecutor};
 
 const ATTEMPTS: u32 = 3;
@@ -24,8 +24,8 @@ fn sh(name: &str) -> String {
 
 fn exists_cmd(name: &str) -> String {
     format!(
-        "docker ps -a --filter name=^{}$ --format '{{{{.ID}}}}'",
-        name
+        "docker ps -a --filter {} --format '{{{{.ID}}}}'",
+        sh(&format!("name=^{name}$"))
     )
 }
 
@@ -34,6 +34,35 @@ fn running_cmd(name: &str) -> String {
         "docker inspect {} --format '{{{{.State.Running}}}}'",
         sh(name)
     )
+}
+
+fn routed_cmd(name: &str) -> String {
+    format!(
+        "docker inspect {} --format '{{{{index .Config.Labels \"traefik.enable\"}}}}'",
+        sh(name)
+    )
+}
+
+/// Présence d’un conteneur. `Unknown` = inspect impossible : aucune action destructive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+/// État d’exécution. `Unknown` n’autorise ni suppression ni démarrage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    Running,
+    Stopped,
+    Absent,
+    Unknown,
+}
+
+fn inspect_says_missing(output: &str) -> bool {
+    let l = output.to_ascii_lowercase();
+    l.contains("no such object") || l.contains("no such container")
 }
 
 fn brief(output: &str) -> String {
@@ -65,53 +94,48 @@ fn looks_like_container_id(output: &str) -> bool {
     })
 }
 
-pub async fn container_exists(
+pub async fn container_presence(
     executor: &dyn RemoteExecutor,
     server: &str,
     workdir: &str,
     name: &str,
-) -> bool {
+) -> Presence {
     match exec(executor, server, workdir, &exists_cmd(name), 10).await {
-        Ok(r) => r.ok && looks_like_container_id(&r.output),
-        Err(_) => false,
+        Ok(r) if r.ok && looks_like_container_id(&r.output) => Presence::Present,
+        Ok(r) if r.ok && r.output.trim().is_empty() => Presence::Absent,
+        Ok(_) | Err(_) => Presence::Unknown,
     }
 }
 
-pub async fn container_running(
+pub async fn container_liveness(
     executor: &dyn RemoteExecutor,
     server: &str,
     workdir: &str,
     name: &str,
-) -> bool {
+) -> Liveness {
     match exec(executor, server, workdir, &running_cmd(name), 10).await {
-        Ok(r) if r.ok => r.output.trim().eq_ignore_ascii_case("true"),
-        _ => false,
+        Ok(r) if r.ok && r.output.trim().eq_ignore_ascii_case("true") => Liveness::Running,
+        Ok(r) if r.ok && r.output.trim().eq_ignore_ascii_case("false") => Liveness::Stopped,
+        Ok(r) if inspect_says_missing(&r.output) => Liveness::Absent,
+        Ok(_) | Err(_) => Liveness::Unknown,
     }
 }
 
-async fn container_ready(
+/// `Some(true)` si `traefik.enable=true`, `Some(false)` si inspecté sans ce label,
+/// `None` si l’état est inconnu.
+pub async fn container_routed(
     executor: &dyn RemoteExecutor,
     server: &str,
     workdir: &str,
     name: &str,
-    network: Option<&str>,
-    port: u16,
-) -> bool {
-    if !container_running(executor, server, workdir, name).await {
-        return false;
-    }
-    let Some(net) = network.filter(|n| !n.is_empty()) else {
-        return true;
-    };
-    let Some(probe) = docker::docker_http_probe(name, net, port, "/") else {
-        return true;
-    };
-    match exec(executor, server, workdir, &probe, 20).await {
-        Ok(r) => matches!(
-            docker::classify_ready_probe(&r.output),
-            ReadyProbe::Ready | ReadyProbe::NotFound | ReadyProbe::NoProbe
-        ),
-        Err(_) => true,
+) -> Option<bool> {
+    match exec(executor, server, workdir, &routed_cmd(name), 10).await {
+        Ok(r) if r.ok => {
+            let v = r.output.trim();
+            Some(v.eq_ignore_ascii_case("true"))
+        }
+        Ok(r) if inspect_says_missing(&r.output) => Some(false),
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -180,12 +204,19 @@ async fn stop_container(
     name: &str,
     logs: &mut LogBuffer,
 ) -> bool {
-    if !container_exists(executor, server, workdir, name).await {
-        return true;
-    }
-    if !container_running(executor, server, workdir, name).await {
-        disable_restart(executor, server, workdir, name, logs).await;
-        return true;
+    match container_liveness(executor, server, workdir, name).await {
+        Liveness::Absent => return true,
+        Liveness::Unknown => {
+            logs.push_str(&format!(
+                "[blue-green] État de {name} inconnu — arrêt non tenté\n"
+            ));
+            return false;
+        }
+        Liveness::Stopped => {
+            disable_restart(executor, server, workdir, name, logs).await;
+            return true;
+        }
+        Liveness::Running => {}
     }
     let cmd = format!("docker stop {}", sh(name));
     let stopped = exec_retry(
@@ -199,7 +230,7 @@ async fn stop_container(
     )
     .await;
     disable_restart(executor, server, workdir, name, logs).await;
-    stopped || !container_running(executor, server, workdir, name).await
+    stopped || container_liveness(executor, server, workdir, name).await == Liveness::Stopped
 }
 
 async fn remove_container(
@@ -209,8 +240,15 @@ async fn remove_container(
     name: &str,
     logs: &mut LogBuffer,
 ) -> bool {
-    if !container_exists(executor, server, workdir, name).await {
-        return true;
+    match container_presence(executor, server, workdir, name).await {
+        Presence::Absent => return true,
+        Presence::Unknown => {
+            logs.push_str(&format!(
+                "[blue-green] Présence de {name} inconnue — suppression non tentée\n"
+            ));
+            return false;
+        }
+        Presence::Present => {}
     }
     let cmd = format!("docker rm -f {}", sh(name));
     let _ = exec_retry(
@@ -223,7 +261,7 @@ async fn remove_container(
         &format!("suppression {name}"),
     )
     .await;
-    !container_exists(executor, server, workdir, name).await
+    container_presence(executor, server, workdir, name).await == Presence::Absent
 }
 
 /// Libère le nom `name` : suppression, sinon renommage `{name}-retired` arrêté
@@ -235,8 +273,15 @@ pub async fn release_canonical_name(
     name: &str,
     logs: &mut LogBuffer,
 ) -> bool {
-    if !container_exists(executor, server, workdir, name).await {
-        return true;
+    match container_presence(executor, server, workdir, name).await {
+        Presence::Absent => return true,
+        Presence::Unknown => {
+            logs.push_str(&format!(
+                "[blue-green] Présence de {name} inconnue — nom canonique non considéré libre\n"
+            ));
+            return false;
+        }
+        Presence::Present => {}
     }
     logs.push_str(&format!(
         "[blue-green] Retrait de l’ancien conteneur {name} ...\n"
@@ -251,11 +296,20 @@ pub async fn release_canonical_name(
         "[blue-green] Suppression de {name} impossible — retrait du trafic et du nom canonique\n"
     ));
     let retired = retired_name(name);
-    if container_exists(executor, server, workdir, &retired).await {
-        let _ = stop_container(executor, server, workdir, &retired, logs).await;
-        let _ = remove_container(executor, server, workdir, &retired, logs).await;
+    match container_presence(executor, server, workdir, &retired).await {
+        Presence::Unknown => {
+            logs.push_str(&format!(
+                "[blue-green] Présence de {retired} inconnue — retrait de {name} interrompu\n"
+            ));
+            return false;
+        }
+        Presence::Present => {
+            let _ = stop_container(executor, server, workdir, &retired, logs).await;
+            let _ = remove_container(executor, server, workdir, &retired, logs).await;
+        }
+        Presence::Absent => {}
     }
-    if container_exists(executor, server, workdir, &retired).await {
+    if container_presence(executor, server, workdir, &retired).await != Presence::Absent {
         logs.push_str(&format!(
             "[blue-green] ❌ Impossible de libérer {retired} pour retirer {name}\n"
         ));
@@ -274,7 +328,7 @@ pub async fn release_canonical_name(
         &format!("renommage {name} → {retired}"),
     )
     .await;
-    if renamed && !container_exists(executor, server, workdir, name).await {
+    if renamed && container_presence(executor, server, workdir, name).await == Presence::Absent {
         let _ = stop_container(executor, server, workdir, &retired, logs).await;
         logs.push_str(&format!(
             "[blue-green] Ancien conteneur retiré sous {retired} (hors trafic, restart désactivé)\n"
@@ -297,8 +351,12 @@ async fn promote_candidate(
     logs: &mut LogBuffer,
 ) -> bool {
     let cand = candidate_name(name);
-    if !container_exists(executor, server, workdir, &cand).await {
-        return container_running(executor, server, workdir, name).await;
+    match container_presence(executor, server, workdir, &cand).await {
+        Presence::Absent => {
+            return container_liveness(executor, server, workdir, name).await == Liveness::Running;
+        }
+        Presence::Unknown => return false,
+        Presence::Present => {}
     }
     logs.push_str(&format!(
         "[blue-green] Renommage {cand} → {name} (production)\n"
@@ -314,32 +372,46 @@ async fn promote_candidate(
         &format!("renommage {cand} → {name}"),
     )
     .await;
-    container_exists(executor, server, workdir, name).await
-        && !container_exists(executor, server, workdir, &cand).await
+    container_presence(executor, server, workdir, name).await == Presence::Present
+        && container_presence(executor, server, workdir, &cand).await == Presence::Absent
 }
 
-/// Vrai si le nom canonique tourne, le candidat a disparu, et aucun `-retired`
-/// n’est en cours d’exécution.
+/// Vrai si le nom canonique tourne, le candidat a disparu, aucun `-retired`
+/// n’est actif, et — si demandé — le canonique porte `traefik.enable=true`.
 pub async fn verify_single_canonical(
     executor: &dyn RemoteExecutor,
     server: &str,
     workdir: &str,
     name: &str,
+    require_routing: bool,
     logs: &mut LogBuffer,
 ) -> bool {
     let cand = candidate_name(name);
     let retired = retired_name(name);
-    let canonical_running = container_running(executor, server, workdir, name).await;
-    let cand_left = container_exists(executor, server, workdir, &cand).await;
-    let retired_running = container_running(executor, server, workdir, &retired).await;
-    if canonical_running && !cand_left && !retired_running {
+    let canonical = container_liveness(executor, server, workdir, name).await;
+    let cand_presence = container_presence(executor, server, workdir, &cand).await;
+    let retired_live = container_liveness(executor, server, workdir, &retired).await;
+    let routed = if require_routing {
+        container_routed(executor, server, workdir, name).await
+    } else {
+        Some(true)
+    };
+    let retired_running = retired_live == Liveness::Running;
+    let retired_unknown = retired_live == Liveness::Unknown
+        && container_presence(executor, server, workdir, &retired).await != Presence::Absent;
+    if canonical == Liveness::Running
+        && cand_presence == Presence::Absent
+        && !retired_running
+        && !retired_unknown
+        && routed == Some(true)
+    {
         logs.push_str(&format!(
             "[blue-green] ✅ Un seul conteneur canonique en service : {name}\n"
         ));
         true
     } else {
         logs.push_str(&format!(
-            "[blue-green] ❌ État post-bascule invalide : canonique_running={canonical_running} candidat_présent={cand_left} retired_running={retired_running}\n"
+            "[blue-green] ❌ État post-bascule invalide : canonique={canonical:?} candidat={cand_presence:?} retired={retired_live:?} routed={routed:?}\n"
         ));
         false
     }
@@ -352,6 +424,7 @@ pub async fn cutover(
     workdir: &str,
     name: &str,
     old_exists: bool,
+    require_routing: bool,
     logs: &mut LogBuffer,
 ) -> bool {
     if old_exists {
@@ -373,7 +446,7 @@ pub async fn cutover(
         ));
         return false;
     }
-    if verify_single_canonical(executor, server, workdir, name, logs).await {
+    if verify_single_canonical(executor, server, workdir, name, require_routing, logs).await {
         logs.push_str("[blue-green] ✅ Basculement terminé (zero-downtime deploy)\n");
         true
     } else {
@@ -389,16 +462,21 @@ async fn cleanup_retired(
     logs: &mut LogBuffer,
 ) {
     let retired = retired_name(name);
-    if !container_exists(executor, server, workdir, &retired).await {
-        return;
+    match container_presence(executor, server, workdir, &retired).await {
+        Presence::Absent | Presence::Unknown => return,
+        Presence::Present => {}
     }
-    if container_running(executor, server, workdir, &retired).await {
-        logs.push_str(&format!(
-            "[blue-green] Conteneur retiré {retired} encore actif — arrêt\n"
-        ));
-        let _ = stop_container(executor, server, workdir, &retired, logs).await;
-    } else {
-        disable_restart(executor, server, workdir, &retired, logs).await;
+    match container_liveness(executor, server, workdir, &retired).await {
+        Liveness::Running => {
+            logs.push_str(&format!(
+                "[blue-green] Conteneur retiré {retired} encore actif — arrêt\n"
+            ));
+            let _ = stop_container(executor, server, workdir, &retired, logs).await;
+        }
+        Liveness::Stopped => {
+            disable_restart(executor, server, workdir, &retired, logs).await;
+        }
+        Liveness::Absent | Liveness::Unknown => return,
     }
     if remove_container(executor, server, workdir, &retired, logs).await {
         logs.push_str(&format!("[blue-green] Résidu {retired} supprimé\n"));
@@ -412,46 +490,82 @@ pub async fn recover_leftover(
     server: &str,
     workdir: &str,
     name: &str,
-    network: Option<&str>,
-    port: u16,
+    require_routing: bool,
     logs: &mut LogBuffer,
 ) -> bool {
     cleanup_retired(executor, server, workdir, name, logs).await;
 
     let cand = candidate_name(name);
-    if !container_exists(executor, server, workdir, &cand).await {
-        return true;
-    }
-
-    let cand_running = container_running(executor, server, workdir, &cand).await;
-    let prod_exists = container_exists(executor, server, workdir, name).await;
-    let prod_running = prod_exists && container_running(executor, server, workdir, name).await;
-
-    if !cand_running {
-        logs.push_str(&format!(
-            "[blue-green] Candidat résiduel {cand} arrêté — suppression\n"
-        ));
-        return remove_container(executor, server, workdir, &cand, logs).await;
-    }
-
-    if prod_running {
-        let cand_ready = container_ready(executor, server, workdir, &cand, network, port).await;
-        if !cand_ready {
+    match container_presence(executor, server, workdir, &cand).await {
+        Presence::Absent => return true,
+        Presence::Unknown => {
             logs.push_str(&format!(
-                "[blue-green] Candidat résiduel {cand} non prêt — suppression, {name} reste en service\n"
+                "[blue-green] Présence de {cand} inconnue — récupération annulée, aucun conteneur touché\n"
+            ));
+            return false;
+        }
+        Presence::Present => {}
+    }
+
+    let cand_live = container_liveness(executor, server, workdir, &cand).await;
+    let prod_live = container_liveness(executor, server, workdir, name).await;
+    if cand_live == Liveness::Unknown || prod_live == Liveness::Unknown {
+        logs.push_str(
+            "[blue-green] État des conteneurs inconnu — récupération annulée, aucun conteneur touché\n",
+        );
+        return false;
+    }
+
+    if cand_live != Liveness::Running {
+        if prod_live == Liveness::Running {
+            logs.push_str(&format!(
+                "[blue-green] Candidat résiduel {cand} arrêté — suppression, {name} reste en service\n"
             ));
             return remove_container(executor, server, workdir, &cand, logs).await;
         }
         logs.push_str(&format!(
-            "[blue-green] Reprise d’une bascule inachevée : {cand} et {name} sont tous deux actifs\n"
+            "[blue-green] Candidat {cand} arrêté et {name} non confirmé en service — conservation\n"
         ));
-    } else {
-        logs.push_str(&format!(
-            "[blue-green] {cand} sert encore le trafic — promotion vers {name} avant le nouveau déploiement\n"
-        ));
+        return false;
     }
 
-    if prod_exists && !release_canonical_name(executor, server, workdir, name, logs).await {
+    // Production confirmée en cours : ne jamais l’arrêter pour promouvoir `-new`.
+    // Un candidat n’est routé qu’après healthcheck ; un redémarrage pendant cette
+    // fenêtre laisserait un `-new` joignable mais sans labels.
+    if prod_live == Liveness::Running {
+        logs.push_str(&format!(
+            "[blue-green] {name} sert encore — suppression du candidat {cand}, production conservée\n"
+        ));
+        return remove_container(executor, server, workdir, &cand, logs).await;
+    }
+
+    // Le canonique est absent ou arrêté. Ne promouvoir que si `-new` est la
+    // version déjà routée, ou si le déploiement n’utilise pas Traefik.
+    if require_routing {
+        match container_routed(executor, server, workdir, &cand).await {
+            Some(true) => {}
+            Some(false) => {
+                logs.push_str(&format!(
+                    "[blue-green] {cand} n’a pas les labels de routage et {name} ne tourne pas — promotion refusée\n"
+                ));
+                return false;
+            }
+            None => {
+                logs.push_str(&format!(
+                    "[blue-green] Labels de {cand} inconnus — promotion refusée\n"
+                ));
+                return false;
+            }
+        }
+    }
+
+    logs.push_str(&format!(
+        "[blue-green] {cand} est la version en service — promotion vers {name}\n"
+    ));
+
+    if prod_live == Liveness::Stopped
+        && !release_canonical_name(executor, server, workdir, name, logs).await
+    {
         logs.push_str(&format!(
             "[blue-green] ❌ Impossible de récupérer {cand} : {name} toujours présent. Le candidat n’est pas supprimé.\n"
         ));
@@ -463,7 +577,7 @@ pub async fn recover_leftover(
         ));
         return false;
     }
-    verify_single_canonical(executor, server, workdir, name, logs).await
+    verify_single_canonical(executor, server, workdir, name, require_routing, logs).await
 }
 
 /// Annulation d’une bascule en cours : ne supprime `-new` que si le nom
@@ -476,21 +590,34 @@ pub async fn abort_candidate(
     logs: &mut LogBuffer,
 ) {
     let cand = candidate_name(name);
-    if !container_exists(executor, server, workdir, &cand).await {
-        return;
+    match container_presence(executor, server, workdir, &cand).await {
+        Presence::Absent => return,
+        Presence::Unknown => {
+            logs.push_str(&format!(
+                "[blue-green] Annulation : présence de {cand} inconnue — aucune suppression\n"
+            ));
+            return;
+        }
+        Presence::Present => {}
     }
-    let prod_running = container_running(executor, server, workdir, name).await;
-    if prod_running {
-        logs.push_str(&format!(
-            "[blue-green] Annulation : suppression du candidat {cand}\n"
-        ));
-        let _ = remove_container(executor, server, workdir, &cand, logs).await;
-        return;
+    match container_liveness(executor, server, workdir, name).await {
+        Liveness::Running => {
+            logs.push_str(&format!(
+                "[blue-green] Annulation : suppression du candidat {cand}\n"
+            ));
+            let _ = remove_container(executor, server, workdir, &cand, logs).await;
+        }
+        Liveness::Stopped | Liveness::Absent => {
+            logs.push_str(&format!(
+                "[blue-green] Annulation : {cand} conservé, {name} n’est pas confirmé en service\n"
+            ));
+        }
+        Liveness::Unknown => {
+            logs.push_str(&format!(
+                "[blue-green] Annulation : état de {name} inconnu — {cand} conservé\n"
+            ));
+        }
     }
-    logs.push_str(&format!(
-        "[blue-green] Annulation : {cand} est la version en service — conservation\n"
-    ));
-    let _ = recover_leftover(executor, server, workdir, name, None, 0, logs).await;
 }
 
 /// Retire un candidat dont le healthcheck a échoué, sans toucher à la prod.
@@ -502,6 +629,15 @@ pub async fn discard_failed_candidate(
     logs: &mut LogBuffer,
 ) {
     let cand = candidate_name(name);
+    match container_liveness(executor, server, workdir, name).await {
+        Liveness::Running => {}
+        other => {
+            logs.push_str(&format!(
+                "[blue-green] ⚠️ Candidat {cand} conservé : production {name} état {other:?}\n"
+            ));
+            return;
+        }
+    }
     if !remove_container(executor, server, workdir, &cand, logs).await {
         logs.push_str(&format!(
             "[blue-green] ⚠️ Candidat {cand} toujours présent après échec healthcheck\n"
@@ -521,12 +657,14 @@ mod tests {
     struct Ctr {
         running: bool,
         ready: bool,
+        routed: bool,
     }
 
     struct FakeDocker {
         containers: Mutex<HashMap<String, Ctr>>,
         fail_rm: Mutex<HashSet<String>>,
         fail_rename_from: Mutex<HashSet<String>>,
+        fail_inspect: Mutex<HashSet<String>>,
     }
 
     impl FakeDocker {
@@ -535,14 +673,27 @@ mod tests {
                 containers: Mutex::new(HashMap::new()),
                 fail_rm: Mutex::new(HashSet::new()),
                 fail_rename_from: Mutex::new(HashSet::new()),
+                fail_inspect: Mutex::new(HashSet::new()),
             })
         }
 
         fn insert(&self, name: &str, running: bool, ready: bool) {
-            self.containers
-                .lock()
-                .unwrap()
-                .insert(name.to_string(), Ctr { running, ready });
+            self.insert_routed(name, running, ready, true);
+        }
+
+        fn insert_routed(&self, name: &str, running: bool, ready: bool, routed: bool) {
+            self.containers.lock().unwrap().insert(
+                name.to_string(),
+                Ctr {
+                    running,
+                    ready,
+                    routed,
+                },
+            );
+        }
+
+        fn fail_inspect(&self, name: &str) {
+            self.fail_inspect.lock().unwrap().insert(name.to_string());
         }
 
         fn fail_rm(&self, name: &str) {
@@ -610,19 +761,47 @@ mod tests {
         ) -> devforge_shared::Result<ExecResult> {
             let cmd = command.trim();
 
-            if cmd.contains("docker ps -a --filter name=^") {
+            if cmd.contains("docker ps -a --filter") && cmd.contains("name=^") {
                 let name = cmd
                     .split("name=^")
                     .nth(1)
                     .and_then(|s| s.split('$').next())
                     .unwrap_or("")
+                    .trim_matches('\'')
                     .to_string();
+                if self.fail_inspect.lock().unwrap().contains(&name) {
+                    return Ok(fail("Cannot connect to the Docker daemon"));
+                }
                 let id = if self.exists(&name) {
                     "aabbccddeeff".to_string()
                 } else {
                     String::new()
                 };
                 return Ok(ok(id));
+            }
+
+            if cmd.contains("traefik.enable") {
+                let name = cmd
+                    .split("docker inspect ")
+                    .nth(1)
+                    .and_then(|s| s.split(" --format").next())
+                    .map(unquote)
+                    .unwrap_or_default();
+                if self.fail_inspect.lock().unwrap().contains(&name) {
+                    return Ok(fail("Cannot connect to the Docker daemon"));
+                }
+                return if self.exists(&name) {
+                    let routed = self
+                        .containers
+                        .lock()
+                        .unwrap()
+                        .get(&name)
+                        .map(|c| c.routed)
+                        .unwrap_or(false);
+                    Ok(ok(if routed { "true" } else { "" }))
+                } else {
+                    Ok(fail("No such object"))
+                };
             }
 
             if cmd.contains("CODE=noprobe") || cmd.contains("echo \"state=$ST") {
@@ -648,6 +827,9 @@ mod tests {
                     .and_then(|s| s.split(" --format").next())
                     .map(unquote)
                     .unwrap_or_default();
+                if self.fail_inspect.lock().unwrap().contains(&name) {
+                    return Ok(fail("Cannot connect to the Docker daemon"));
+                }
                 return if self.exists(&name) {
                     Ok(ok(if self.is_running(&name) {
                         "true"
@@ -725,7 +907,18 @@ mod tests {
         docker.insert("df-app", true, true);
         docker.insert("df-app-new", true, true);
         let mut logs = logs();
-        assert!(cutover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(
+            cutover(
+                docker.as_ref(),
+                "default",
+                "",
+                "df-app",
+                true,
+                true,
+                &mut logs
+            )
+            .await
+        );
         assert_eq!(docker.names(), vec!["df-app".to_string()]);
         assert!(docker.is_running("df-app"));
         assert!(logs.as_str().contains("Basculement terminé"));
@@ -742,7 +935,18 @@ mod tests {
             .unwrap()
             .insert("df-app-new".into());
         let mut logs = logs();
-        assert!(!cutover(docker.as_ref(), "default", "", "df-app", false, &mut logs).await);
+        assert!(
+            !cutover(
+                docker.as_ref(),
+                "default",
+                "",
+                "df-app",
+                false,
+                false,
+                &mut logs
+            )
+            .await
+        );
         assert!(docker.exists("df-app-new"));
         assert!(!docker.exists("df-app"));
         assert!(!logs.as_str().contains("Basculement terminé"));
@@ -759,7 +963,18 @@ mod tests {
         docker.insert("df-app-new", true, true);
         docker.fail_rm("df-app");
         let mut logs = logs();
-        assert!(cutover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(
+            cutover(
+                docker.as_ref(),
+                "default",
+                "",
+                "df-app",
+                true,
+                true,
+                &mut logs
+            )
+            .await
+        );
         assert!(docker.is_running("df-app"));
         assert!(!docker.exists("df-app-new"));
         assert!(docker.exists("df-app-retired"));
@@ -783,7 +998,18 @@ mod tests {
             .unwrap()
             .insert("df-app".into());
         let mut logs = logs();
-        assert!(!cutover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(
+            !cutover(
+                docker.as_ref(),
+                "default",
+                "",
+                "df-app",
+                true,
+                true,
+                &mut logs
+            )
+            .await
+        );
         assert!(docker.exists("df-app-new"));
         assert!(docker.is_running("df-app-new"));
         assert!(!docker.is_running("df-app"));
@@ -797,21 +1023,10 @@ mod tests {
         docker.insert("df-app", false, true);
         docker.insert("df-app-new", true, true);
         let mut logs = logs();
-        assert!(
-            recover_leftover(
-                docker.as_ref(),
-                "default",
-                "",
-                "df-app",
-                None,
-                80,
-                &mut logs
-            )
-            .await
-        );
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
         assert_eq!(docker.names(), vec!["df-app".to_string()]);
         assert!(docker.is_running("df-app"));
-        assert!(logs.as_str().contains("sert encore le trafic"));
+        assert!(logs.as_str().contains("version en service"));
     }
 
     #[tokio::test]
@@ -819,28 +1034,17 @@ mod tests {
         let docker = FakeDocker::new();
         docker.insert("df-app-new", true, true);
         let mut logs = logs();
-        assert!(
-            recover_leftover(
-                docker.as_ref(),
-                "default",
-                "",
-                "df-app",
-                None,
-                80,
-                &mut logs
-            )
-            .await
-        );
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
         assert!(docker.exists("df-app"));
         assert!(docker.is_running("df-app"));
         assert!(!docker.exists("df-app-new"));
     }
 
     #[tokio::test]
-    async fn dual_running_ready_candidate_finishes_cutover() {
+    async fn dual_running_keeps_production_and_drops_candidate() {
         let docker = FakeDocker::new();
         docker.insert("df-pv2a8e9b75c9", true, true);
-        docker.insert("df-pv2a8e9b75c9-new", true, true);
+        docker.insert_routed("df-pv2a8e9b75c9-new", true, true, false);
         let mut logs = logs();
         assert!(
             recover_leftover(
@@ -848,37 +1052,48 @@ mod tests {
                 "default",
                 "",
                 "df-pv2a8e9b75c9",
-                None,
-                80,
+                true,
                 &mut logs
             )
             .await
         );
         assert!(docker.is_running("df-pv2a8e9b75c9"));
         assert!(!docker.exists("df-pv2a8e9b75c9-new"));
-        assert!(logs.as_str().contains("bascule inachevée"));
+        assert!(logs.as_str().contains("production conservée"));
     }
 
     #[tokio::test]
-    async fn unready_leftover_candidate_is_removed_while_prod_runs() {
+    async fn unlabelled_candidate_does_not_replace_running_production() {
         let docker = FakeDocker::new();
         docker.insert("df-app", true, true);
-        docker.insert("df-app-new", true, false);
+        docker.insert_routed("df-app-new", true, true, false);
         let mut logs = logs();
-        assert!(
-            recover_leftover(
-                docker.as_ref(),
-                "default",
-                "",
-                "df-app",
-                Some("devforge"),
-                80,
-                &mut logs
-            )
-            .await
-        );
+        assert!(recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
         assert!(docker.is_running("df-app"));
         assert!(!docker.exists("df-app-new"));
+    }
+
+    #[tokio::test]
+    async fn unknown_inspect_does_not_delete_live_candidate() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app-new", true, true);
+        docker.fail_inspect("df-app-new");
+        let mut logs = logs();
+        assert!(!recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(docker.exists("df-app-new"));
+        assert!(docker.is_running("df-app-new"));
+    }
+
+    #[tokio::test]
+    async fn unrouted_candidate_is_not_promoted_when_production_is_down() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", false, true);
+        docker.insert_routed("df-app-new", true, true, false);
+        let mut logs = logs();
+        assert!(!recover_leftover(docker.as_ref(), "default", "", "df-app", true, &mut logs).await);
+        assert!(docker.exists("df-app-new"));
+        assert!(docker.is_running("df-app-new"));
+        assert!(!docker.is_running("df-app"));
     }
 
     #[tokio::test]
@@ -888,9 +1103,10 @@ mod tests {
         docker.insert("df-app-new", true, true);
         let mut logs = logs();
         abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
-        assert!(docker.is_running("df-app"));
-        assert!(!docker.exists("df-app-new"));
-        assert!(logs.as_str().contains("version en service"));
+        assert!(docker.exists("df-app-new"));
+        assert!(docker.is_running("df-app-new"));
+        assert!(!docker.is_running("df-app"));
+        assert!(logs.as_str().contains("conservé"));
     }
 
     #[tokio::test]
@@ -902,6 +1118,42 @@ mod tests {
         abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
         assert!(docker.is_running("df-app"));
         assert!(!docker.exists("df-app-new"));
+    }
+
+    #[tokio::test]
+    async fn abort_unknown_production_does_not_promote_candidate() {
+        let docker = FakeDocker::new();
+        docker.insert("df-app", true, true);
+        docker.insert("df-app-new", true, true);
+        docker.fail_inspect("df-app");
+        let mut logs = logs();
+        abort_candidate(docker.as_ref(), "default", "", "df-app", &mut logs).await;
+        assert!(docker.exists("df-app"));
+        assert!(docker.exists("df-app-new"));
+        assert!(docker.is_running("df-app-new"));
+    }
+
+    #[tokio::test]
+    async fn verify_requires_routing_labels_when_asked() {
+        let docker = FakeDocker::new();
+        docker.insert_routed("df-app", true, true, false);
+        let mut logs = logs();
+        assert!(
+            !verify_single_canonical(docker.as_ref(), "default", "", "df-app", true, &mut logs)
+                .await
+        );
+        assert!(
+            verify_single_canonical(docker.as_ref(), "default", "", "df-app", false, &mut logs)
+                .await
+        );
+    }
+
+    #[test]
+    fn exists_cmd_quotes_container_name() {
+        let cmd = exists_cmd("df-abc");
+        assert!(cmd.contains("name=^df-abc$"), "{cmd}");
+        let weird = exists_cmd("df abc");
+        assert!(weird.contains("'name=^df abc$'"), "{weird}");
     }
 
     #[test]

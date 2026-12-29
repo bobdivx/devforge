@@ -1827,7 +1827,40 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
         // 4. If new is healthy: stop old, rename new → production name
         // 5. If new fails: stop new, keep old running
 
-        let old_exists = self.container_exists(server, workdir, name).await;
+        let require_routing = proxy_labels.is_some();
+        if !blue_green::recover_leftover(
+            self.executor.as_ref(),
+            server,
+            workdir,
+            name,
+            require_routing,
+            logs,
+        )
+        .await
+        {
+            logs.push_str(
+                "[blue-green] ❌ Récupération du candidat précédent impossible — déploiement annulé pour ne pas couper le trafic\n",
+            );
+            return false;
+        }
+
+        let old_exists = match blue_green::container_presence(
+            self.executor.as_ref(),
+            server,
+            workdir,
+            name,
+        )
+        .await
+        {
+            blue_green::Presence::Present => true,
+            blue_green::Presence::Absent => false,
+            blue_green::Presence::Unknown => {
+                logs.push_str(
+                    "[blue-green] ❌ Présence du conteneur de production inconnue — déploiement annulé\n",
+                );
+                return false;
+            }
+        };
         let old_is_healthy = if old_exists {
             self.container_is_healthy(server, workdir, name, logs).await
         } else {
@@ -1937,31 +1970,6 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
 
         // Start NEW container with temporary name (blue/green)
         let new_name = blue_green::candidate_name(name);
-
-        // Un `-new` vivant peut être la version encore en service après une bascule
-        // inachevée : on le promeut au lieu de le supprimer.
-        if !blue_green::recover_leftover(
-            self.executor.as_ref(),
-            server,
-            workdir,
-            name,
-            network.as_deref(),
-            container_port,
-            logs,
-        )
-        .await
-        {
-            logs.push_str(
-                "[blue-green] ❌ Récupération du candidat précédent impossible — déploiement annulé pour ne pas couper le trafic\n",
-            );
-            return false;
-        }
-        let old_exists = self.container_exists(server, workdir, name).await;
-        let old_is_healthy = if old_exists {
-            self.container_is_healthy(server, workdir, name, logs).await
-        } else {
-            false
-        };
 
         if has_traefik_labels {
             logs.push_str("[start] Traefik labels will be applied AFTER healthcheck (prevent Host theft #106)\n");
@@ -2180,6 +2188,7 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
             workdir,
             name,
             old_exists,
+            has_traefik_labels,
             logs,
         )
         .await;
@@ -2281,19 +2290,6 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
             }
         }
         true
-    }
-
-    async fn container_exists(&self, server: &str, workdir: &str, name: &str) -> bool {
-        let cmd = format!(
-            "docker ps -a --filter name=^{}$ --format '{{{{.ID}}}}'",
-            name
-        );
-        self.executor
-            .exec(server, workdir, &cmd, 10)
-            .await
-            .ok()
-            .map(|r| r.ok && !r.output.trim().is_empty())
-            .unwrap_or(false)
     }
 
     /// Attend que `container` réponde réellement en HTTP (code ≠ 404 et < 500), ou que
