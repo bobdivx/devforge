@@ -182,6 +182,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Conteneurs de rendu laissés par un arrêt brutal : les retirer avant de servir.
+    devforge_agent::browser::cleanup_leftover_containers().await;
+
     if paths::is_packaged_app() {
         let port = listen_port();
         if endpoint_is_up(port).await {

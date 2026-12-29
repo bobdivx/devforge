@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 use crate::web::{self, pin_public_target, MAX_TEXT_CHARS};
 
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+pub const TUNNEL_LIFETIME: Duration = Duration::from_secs(20);
 pub const MAX_HTML_BYTES: usize = 2_000_000;
 pub const MAX_PROXY_BODY: usize = 2_000_000;
 pub const MAX_PROXY_CONNECTIONS: usize = 48;
@@ -97,13 +99,92 @@ pub fn unavailable_message() -> &'static str {
 }
 
 /// Boucle du proxy SSRF. Utilisée par le conteneur proxy, sans base ni volume.
+/// N'écoute que l'adresse du réseau interne, jamais 0.0.0.0.
 pub async fn serve_proxy() -> Result<(), String> {
-    let bind = std::env::var("DEVFORGE_BROWSER_PROXY_BIND")
-        .unwrap_or_else(|_| format!("0.0.0.0:{PROXY_PORT}"));
+    let bind = proxy_bind_addr().await?;
     let listener = TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("Proxy navigateur : {e}"))?;
     serve_listener(listener, false).await
+}
+
+async fn proxy_bind_addr() -> Result<String, String> {
+    if let Ok(bind) = std::env::var("DEVFORGE_BROWSER_PROXY_BIND") {
+        let bind = bind.trim().to_string();
+        if bind.starts_with("0.0.0.0:") || bind.starts_with("[::]:") || bind == "0.0.0.0" {
+            return Err("Le proxy navigateur refuse d'écouter sur toutes les interfaces.".into());
+        }
+        if !bind.is_empty() {
+            return Ok(bind);
+        }
+    }
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Some(ip) = internal_network_ipv4() {
+            return Ok(format!("{ip}:{PROXY_PORT}"));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("Adresse du réseau interne introuvable.".into())
+}
+
+/// Adresse IPv4 de l'interface qui n'a pas la route par défaut : le réseau interne.
+fn internal_network_ipv4() -> Option<std::net::Ipv4Addr> {
+    let default_iface = default_route_iface()?;
+    iface_ipv4s()
+        .into_iter()
+        .find(|(name, ip)| name != &default_iface && name != "lo" && !ip.is_loopback())
+        .map(|(_, ip)| ip)
+}
+
+fn default_route_iface() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() > 1 && cols[1] == "00000000" {
+            return Some(cols[0].to_string());
+        }
+    }
+    None
+}
+
+fn iface_ipv4s() -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
+                let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((name, ip));
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+
+/// Retire les conteneurs de rendu et de sonde laissés par un arrêt ou une annulation.
+pub async fn cleanup_leftover_containers() {
+    let Ok(list) = docker_output(&["ps", "-a", "--format", "{{.Names}}"]).await else {
+        return;
+    };
+    for name in list.lines() {
+        let name = name.trim();
+        if name.starts_with("devforge-browser-") && name != PROXY_CONTAINER {
+            let _ = docker_output(&["rm", "-fv", name]).await;
+        }
+    }
 }
 
 /// Lit le DOM après JavaScript. `allow_private` est réservé aux tests.
@@ -218,6 +299,8 @@ pub fn browser_container_args(image: &str, name: &str, url: &url::Url) -> Vec<St
         "--read-only".into(),
         "--tmpfs".into(),
         "/tmp:rw,nosuid,nodev,size=256m,mode=1777".into(),
+        "--tmpfs".into(),
+        "/data:rw,nosuid,nodev,noexec,size=1m".into(),
         "--memory".into(),
         BROWSER_MEMORY.into(),
         "--memory-swap".into(),
@@ -238,13 +321,14 @@ pub fn browser_container_args(image: &str, name: &str, url: &url::Url) -> Vec<St
     args
 }
 
-/// Arguments du proxy SSRF. Sortie Internet uniquement après contrôle, aucun montage.
+/// Arguments `docker create` du proxy SSRF. Sortie Internet uniquement après contrôle, aucun montage.
 pub fn proxy_container_args(image: &str) -> Vec<String> {
     vec![
-        "run".into(),
-        "-d".into(),
+        "create".into(),
         "--name".into(),
         PROXY_CONTAINER.into(),
+        "--network".into(),
+        "bridge".into(),
         "--user".into(),
         BROWSER_USER.into(),
         "--cap-drop=ALL".into(),
@@ -252,6 +336,8 @@ pub fn proxy_container_args(image: &str) -> Vec<String> {
         "--read-only".into(),
         "--tmpfs".into(),
         "/tmp:rw,noexec,nosuid,nodev,size=16m".into(),
+        "--tmpfs".into(),
+        "/data:rw,nosuid,nodev,noexec,size=1m".into(),
         "--memory".into(),
         PROXY_MEMORY.into(),
         "--memory-swap".into(),
@@ -263,8 +349,6 @@ pub fn proxy_container_args(image: &str) -> Vec<String> {
         "--pull=never".into(),
         "-e".into(),
         "DEVFORGE_BROWSER_PROXY=1".into(),
-        "-e".into(),
-        format!("DEVFORGE_BROWSER_PROXY_BIND=0.0.0.0:{PROXY_PORT}"),
         image.into(),
     ]
 }
@@ -327,45 +411,141 @@ async fn docker_output(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-async fn ensure_docker_isolation(image: &str) -> Result<(), String> {
-    let _guard = DOCKER_SETUP.lock().await;
-    if docker_output(&["network", "inspect", "-f", "{{.Internal}}", BROWSER_NETWORK])
+/// Crée le réseau interne, ou le recrée s'il n'isole pas l'hôte. Échoue si l'isolation est impossible.
+pub async fn ensure_browser_network() -> Result<(), String> {
+    let version = docker_output(&["info", "--format", "{{.ServerVersion}}"])
         .await
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        != Some("true")
-    {
-        let _ = docker_output(&["network", "rm", BROWSER_NETWORK]).await;
-        docker_output(&[
-            "network",
-            "create",
-            "--internal",
-            "--driver",
-            "bridge",
-            BROWSER_NETWORK,
-        ])
-        .await
-        .map_err(|e| format!("Réseau navigateur : {e}"))?;
+        .unwrap_or_default();
+    let want_isolated_gateway = docker_major(&version) >= 28;
+    if network_is_isolated(want_isolated_gateway).await {
+        return Ok(());
     }
-    let running = docker_output(&[
+    let _ = docker_output(&["rm", "-fv", PROXY_CONTAINER]).await;
+    let _ = docker_output(&["network", "rm", BROWSER_NETWORK]).await;
+    if create_browser_network(want_isolated_gateway).await.is_err() {
+        // Docker 27 refuse gateway_mode isolated : inhibit_ipv4 reste obligatoire.
+        if !want_isolated_gateway || create_browser_network(false).await.is_err() {
+            return Err("Réseau navigateur isolé impossible à créer.".into());
+        }
+    }
+    if !network_is_isolated(false).await {
+        let _ = docker_output(&["network", "rm", BROWSER_NETWORK]).await;
+        return Err("Réseau navigateur sans isolation de l'hôte.".into());
+    }
+    if want_isolated_gateway && !network_is_isolated(true).await {
+        // Créé sans le mode isolated alors que le démon l'annonçait : on garde inhibit_ipv4
+        // seulement si le mode isolated a été refusé. Sinon on refuse.
+        let opts = network_options().await.unwrap_or_default();
+        if !opts.contains("com.docker.network.bridge.inhibit_ipv4") {
+            return Err("Réseau navigateur sans isolation de l'hôte.".into());
+        }
+    }
+    Ok(())
+}
+
+fn docker_major(version: &str) -> u32 {
+    version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0)
+}
+
+async fn network_options() -> Result<String, String> {
+    docker_output(&[
+        "network",
         "inspect",
         "-f",
-        "{{.State.Running}} {{.Config.Image}}",
+        "{{.Internal}} {{.EnableIPv6}} {{json .Options}}",
+        BROWSER_NETWORK,
+    ])
+    .await
+}
+
+async fn network_is_isolated(require_isolated_gateway: bool) -> bool {
+    let Ok(raw) = network_options().await else {
+        return false;
+    };
+    let raw = raw.trim();
+    if !raw.starts_with("true false ") {
+        return false;
+    }
+    if !raw.contains("\"com.docker.network.bridge.inhibit_ipv4\":\"true\"") {
+        return false;
+    }
+    if require_isolated_gateway
+        && !raw.contains("\"com.docker.network.bridge.gateway_mode_ipv4\":\"isolated\"")
+    {
+        return false;
+    }
+    true
+}
+
+async fn create_browser_network(isolated_gateway: bool) -> Result<(), String> {
+    let mut args = vec![
+        "network",
+        "create",
+        "--internal",
+        "--ipv6=false",
+        "--driver",
+        "bridge",
+        "-o",
+        "com.docker.network.bridge.inhibit_ipv4=true",
+    ];
+    if isolated_gateway {
+        args.push("-o");
+        args.push("com.docker.network.bridge.gateway_mode_ipv4=isolated");
+    }
+    args.push(BROWSER_NETWORK);
+    docker_output(&args).await.map(|_| ())
+}
+
+async fn ensure_docker_isolation(image: &str) -> Result<(), String> {
+    let _guard = DOCKER_SETUP.lock().await;
+    ensure_browser_network().await?;
+    cleanup_leftover_containers().await;
+    let image_id = docker_output(&["image", "inspect", "-f", "{{.Id}}", image])
+        .await
+        .unwrap_or_default();
+    let image_id = image_id.trim().to_string();
+    let running_id = docker_output(&[
+        "inspect",
+        "-f",
+        "{{.State.Running}} {{.Image}}",
         PROXY_CONTAINER,
     ])
     .await
     .unwrap_or_default();
-    let want = format!("true {image}");
-    if running.trim() != want {
-        let _ = docker_output(&["rm", "-f", PROXY_CONTAINER]).await;
+    let want = format!("true {image_id}");
+    if image_id.is_empty() || running_id.trim() != want {
+        let _ = docker_output(&["rm", "-fv", PROXY_CONTAINER]).await;
         let args = proxy_container_args(image);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         docker_output(&arg_refs)
             .await
             .map_err(|e| format!("Proxy navigateur : {e}"))?;
+        docker_output(&["network", "connect", BROWSER_NETWORK, PROXY_CONTAINER])
+            .await
+            .map_err(|e| format!("Réseau du proxy : {e}"))?;
+        docker_output(&["start", PROXY_CONTAINER])
+            .await
+            .map_err(|e| format!("Proxy navigateur : {e}"))?;
+    } else {
+        let attached = docker_output(&[
+            "inspect",
+            "-f",
+            "{{if index .NetworkSettings.Networks \"devforge-browser\"}}yes{{end}}",
+            PROXY_CONTAINER,
+        ])
+        .await
+        .unwrap_or_default();
+        if attached.trim() != "yes" {
+            docker_output(&["network", "connect", BROWSER_NETWORK, PROXY_CONTAINER])
+                .await
+                .map_err(|e| format!("Réseau du proxy : {e}"))?;
+        }
     }
-    let _ = docker_output(&["network", "connect", BROWSER_NETWORK, PROXY_CONTAINER]).await;
     wait_proxy_ready().await
 }
 
@@ -378,15 +558,20 @@ async fn wait_proxy_ready() -> Result<(), String> {
     let start = std::time::Instant::now();
     let target = format!("http://{PROXY_CONTAINER}:{PROXY_PORT}/");
     while start.elapsed() < Duration::from_secs(8) {
+        let probe_name = format!("devforge-browser-probe-{}", uuid::Uuid::new_v4());
         let probe = docker_output(&[
             "run",
-            "--rm",
+            "--name",
+            &probe_name,
             "--network",
             BROWSER_NETWORK,
             "--user",
             BROWSER_USER,
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
+            "--read-only",
+            "--tmpfs",
+            "/data:rw,nosuid,nodev,noexec,size=1m",
             "--pull=never",
             "--entrypoint",
             "/usr/bin/curl",
@@ -401,6 +586,7 @@ async fn wait_proxy_ready() -> Result<(), String> {
             &format!("{target}health"),
         ])
         .await;
+        let _ = docker_output(&["rm", "-fv", &probe_name]).await;
         if probe.as_deref().map(str::trim) == Ok("200") {
             return Ok(());
         }
@@ -414,7 +600,9 @@ async fn dump_dom_docker(url: &url::Url) -> Result<String, String> {
         .await
         .ok_or_else(|| unavailable_message().to_string())?;
     ensure_docker_isolation(&image).await?;
+    cleanup_leftover_containers().await;
     let name = format!("devforge-browser-{}", uuid::Uuid::new_v4());
+    let _cleanup = ContainerCleanup(name.clone());
     let args = browser_container_args(&image, &name, url);
     let mut child = tokio::process::Command::new("docker")
         .args(&args)
@@ -425,8 +613,22 @@ async fn dump_dom_docker(url: &url::Url) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("Navigateur : {e}"))?;
     let html = read_dump(&mut child).await;
-    let _ = docker_output(&["rm", "-f", &name]).await;
+    let _ = docker_output(&["rm", "-fv", &name]).await;
     html
+}
+
+struct ContainerCleanup(String);
+
+impl Drop for ContainerCleanup {
+    fn drop(&mut self) {
+        // Le futur peut être abandonné : tuer le client Docker ne retire pas le conteneur.
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-fv", &self.0])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 async fn dump_dom_local(
@@ -599,21 +801,29 @@ async fn serve_listener_until(
 async fn handle_client(mut client: TcpStream, allow_private: bool) -> Result<(), String> {
     let mut buf = vec![0u8; MAX_HEADER];
     let mut filled = 0usize;
-    loop {
-        if filled == buf.len() {
-            return Err("En-tête trop long.".into());
+    let header = async {
+        loop {
+            if filled == buf.len() {
+                return Err("En-tête trop long.".to_string());
+            }
+            let n = client
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(false);
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(true);
+            }
         }
-        let n = client
-            .read(&mut buf[filled..])
-            .await
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            return Ok(());
-        }
-        filled += n;
-        if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
+    };
+    match tokio::time::timeout(HEADER_TIMEOUT, header).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("Délai d'en-tête dépassé.".into()),
     }
     let header_end = buf[..filled]
         .windows(4)
@@ -721,7 +931,11 @@ async fn tunnel_connect(
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::time::timeout(
+        TUNNEL_LIFETIME,
+        tokio::io::copy_bidirectional(&mut client, &mut upstream),
+    )
+    .await;
     Ok(())
 }
 
@@ -779,7 +993,11 @@ async fn tunnel_http(
     if !rest.is_empty() {
         upstream.write_all(rest).await.map_err(|e| e.to_string())?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let _ = tokio::time::timeout(
+        TUNNEL_LIFETIME,
+        tokio::io::copy_bidirectional(&mut client, &mut upstream),
+    )
+    .await;
     Ok(())
 }
 
@@ -992,9 +1210,13 @@ mod tests {
         assert!(!joined.contains(" -v "));
         assert!(!joined.contains("--privileged"));
         assert!(!joined.contains("--network host"));
+        assert!(joined.contains("/data:rw,nosuid,nodev,noexec,size=1m"));
         let proxy = proxy_container_args("bobdivx/devforge:test").join(" ");
         assert!(proxy.contains("DEVFORGE_BROWSER_PROXY=1"));
         assert!(proxy.contains("--memory 128m"));
+        assert!(proxy.starts_with("create "));
+        assert!(proxy.contains("/data:rw,nosuid,nodev,noexec,size=1m"));
+        assert!(!proxy.contains("0.0.0.0"));
         assert!(!proxy.contains("docker.sock"));
         assert!(!proxy.contains(" -v "));
     }
@@ -1005,6 +1227,66 @@ mod tests {
         assert_eq!(MAX_TEXT_CHARS, 16_000);
         assert_eq!(MAX_HTML_BYTES, 2_000_000);
         assert_eq!(BROWSER_MEMORY, "512m");
+        assert_eq!(HEADER_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(TUNNEL_LIFETIME, Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn proxy_closes_a_client_that_never_finishes_headers() {
+        let addr = proxy_for_test(false).await.unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(
+            HEADER_TIMEOUT + Duration::from_secs(2),
+            stream.read(&mut buf),
+        )
+        .await;
+        assert!(read.is_ok(), "le proxy doit fermer un en-tête inachevé");
+    }
+
+    #[tokio::test]
+    async fn browser_network_cannot_reach_a_host_listener() {
+        if !docker_ok().await {
+            return;
+        }
+        ensure_browser_network().await.expect("réseau isolé");
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_ip = host_ipv4().expect("adresse hôte");
+        let reached = docker_output(&[
+            "run",
+            "--rm",
+            "--network",
+            BROWSER_NETWORK,
+            "busybox:1.36",
+            "nc",
+            "-w",
+            "2",
+            "-z",
+            &host_ip,
+            &port.to_string(),
+        ])
+        .await;
+        assert!(
+            reached.is_err(),
+            "un conteneur du réseau navigateur a joint l'hôte {host_ip}:{port}"
+        );
+        assert!(
+            listener.accept().is_err(),
+            "le service hôte a reçu une connexion depuis le réseau navigateur"
+        );
+    }
+
+    fn host_ipv4() -> Option<String> {
+        iface_ipv4s()
+            .into_iter()
+            .find(|(name, ip)| name != "lo" && !ip.is_loopback() && !ip.is_unspecified())
+            .map(|(_, ip)| ip.to_string())
     }
 
     #[tokio::test]

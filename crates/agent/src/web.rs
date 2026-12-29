@@ -561,7 +561,30 @@ fn ipv6_is_public(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_is_public(v4);
     }
+    // NAT64 64:ff9b::/96 et 6to4 2002::/16 encapsulent une IPv4. Une IPv4 privée
+    // ainsi déguisée ne doit pas devenir une destination publique.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        return ipv4_is_public(embedded_ipv4(segs[6], segs[7]));
+    }
+    if segs[0] == 0x2002 {
+        return ipv4_is_public(embedded_ipv4(segs[1], segs[2]));
+    }
     true
+}
+
+fn embedded_ipv4(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new(
+        (hi >> 8) as u8,
+        (hi & 0xff) as u8,
+        (lo >> 8) as u8,
+        (lo & 0xff) as u8,
+    )
 }
 
 pub fn html_to_text(html: &str) -> String {
@@ -1113,6 +1136,12 @@ mod tests {
         assert!(public_http_url("http://127.0.0.1/x").is_none());
         assert!(public_http_url("http://192.168.1.2/x").is_none());
         assert!(public_http_url("http://10.0.0.5/").is_none());
+        assert!(!ip_is_public("64:ff9b::192.168.1.1".parse().unwrap()));
+        assert!(!ip_is_public("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(!ip_is_public("2002:c0a8:0101::1".parse().unwrap()));
+        assert!(!ip_is_public("2002:0a00:0001::".parse().unwrap()));
+        assert!(ip_is_public("2002:0808:0808::1".parse().unwrap()));
+        assert!(ip_is_public("64:ff9b::808:808".parse().unwrap()));
         assert!(public_http_url("http://169.254.169.254/").is_none());
         assert!(public_http_url("http://[::1]/").is_none());
         assert!(public_http_url("file:///etc/passwd").is_none());

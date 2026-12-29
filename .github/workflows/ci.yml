@@ -33,14 +33,7 @@ jobs:
           if [ -f /opt/google/chrome/chrome-sandbox ]; then
             sudo chown root:root /opt/google/chrome/chrome-sandbox
             sudo chmod 4755 /opt/google/chrome/chrome-sandbox
-            ls -l /opt/google/chrome/chrome-sandbox
           fi
-          echo "chromium=$(command -v chromium || true)"
-          echo "chromium-browser=$(command -v chromium-browser || true)"
-          echo "google-chrome=$(command -v google-chrome || true)"
-          timeout 12 google-chrome --headless=new --disable-gpu --no-first-run --user-data-dir=/tmp/chrome-ci --dump-dom about:blank >/tmp/chrome-ci.html 2>/tmp/chrome-ci.err || true
-          echo "chrome-probe-bytes=$(wc -c </tmp/chrome-ci.html || true)"
-          tail -30 /tmp/chrome-ci.err || true
       - name: Test workspace
         env:
           DEVFORGE_TEST_PG: postgres://devforge:devforge@127.0.0.1:54329/postgres?sslmode=disable
