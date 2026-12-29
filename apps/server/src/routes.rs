@@ -1548,9 +1548,10 @@ async fn run_real_deploy_inner(
         .await;
         if !superseded.is_empty() {
             let server = project.server_id.as_deref().unwrap_or("default");
+            let require_routing = proxy_labels_for_project(state, project).await.is_some();
             state
                 .deploy
-                .abort_in_flight_swap(&project.uuid, server)
+                .abort_in_flight_swap(&project.uuid, server, require_routing)
                 .await;
         }
     }
@@ -1680,9 +1681,10 @@ async fn run_real_deploy_inner(
             )
             .await;
             // Best-effort cleanup if we were mid blue-green.
+            let require_routing = proxy_labels_for_project(state, project).await.is_some();
             state
                 .deploy
-                .abort_in_flight_swap(&project.uuid, &slot_server)
+                .abort_in_flight_swap(&project.uuid, &slot_server, require_routing)
                 .await;
             DeployRunOutcome {
                 result: devforge_deploy::DeployResult {
@@ -2086,7 +2088,17 @@ async fn cancel_deployment(
     } else {
         project.uuid.clone()
     };
-    state.deploy.abort_in_flight_swap(&instance, server).await;
+    let require_routing = if crate::dev_env::is_dev(&dep.environment)
+        || crate::pr_previews::pr_of_env(&dep.environment).is_some()
+    {
+        true
+    } else {
+        proxy_labels_for_project(&state, &project).await.is_some()
+    };
+    state
+        .deploy
+        .abort_in_flight_swap(&instance, server, require_routing)
+        .await;
 
     crate::deploy_queue::record_event(
         &state.pool,
