@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub mod blue_green;
 pub mod builders;
 pub mod docker;
 pub mod error_parser;
@@ -778,7 +779,12 @@ impl DeployFacade {
     /// Best-effort : arrête le conteneur blue-green temporaire (`df-…-new`)
     /// sans toucher au conteneur de production. À appeler quand un deploy
     /// en cours est supersédé.
-    pub async fn abort_in_flight_swap(&self, project_uuid: &str, server_id: &str) {
+    pub async fn abort_in_flight_swap(
+        &self,
+        project_uuid: &str,
+        server_id: &str,
+        require_routing: bool,
+    ) {
         let name = Self::container_name(project_uuid);
         let new_name = format!("{name}-new");
         let server = if server_id.trim().is_empty() {
@@ -786,25 +792,24 @@ impl DeployFacade {
         } else {
             server_id.trim()
         };
-        let cmd = format!("docker rm -f {new_name} 2>/dev/null || true");
-        match self.executor.exec(server, "", &cmd, 30).await {
-            Ok(r) => {
-                if !r.output.trim().is_empty() {
-                    tracing::info!(
-                        project = %project_uuid,
-                        container = %new_name,
-                        out = %r.output.trim(),
-                        "Conteneur blue-green temporaire nettoyé (supersede)"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::debug!(
-                    project = %project_uuid,
-                    error = %e,
-                    "Nettoyage blue-green supersede ignoré"
-                );
-            }
+        let mut logs = LogBuffer::new(None);
+        blue_green::abort_candidate(
+            self.executor.as_ref(),
+            server,
+            "",
+            &name,
+            require_routing,
+            &mut logs,
+        )
+        .await;
+        let out = logs.as_str().trim();
+        if !out.is_empty() {
+            tracing::info!(
+                project = %project_uuid,
+                container = %new_name,
+                out = %out,
+                "Annulation blue-green (supersede)"
+            );
         }
     }
 
@@ -1835,7 +1840,40 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
         // 4. If new is healthy: stop old, rename new → production name
         // 5. If new fails: stop new, keep old running
 
-        let old_exists = self.container_exists(server, workdir, name).await;
+        let require_routing = proxy_labels.is_some();
+        if !blue_green::recover_leftover(
+            self.executor.as_ref(),
+            server,
+            workdir,
+            name,
+            require_routing,
+            logs,
+        )
+        .await
+        {
+            logs.push_str(
+                "[blue-green] ❌ Récupération du candidat précédent impossible — déploiement annulé pour ne pas couper le trafic\n",
+            );
+            return false;
+        }
+
+        let old_exists = match blue_green::container_presence(
+            self.executor.as_ref(),
+            server,
+            workdir,
+            name,
+        )
+        .await
+        {
+            blue_green::Presence::Present => true,
+            blue_green::Presence::Absent => false,
+            blue_green::Presence::Unknown => {
+                logs.push_str(
+                    "[blue-green] ❌ Présence du conteneur de production inconnue — déploiement annulé\n",
+                );
+                return false;
+            }
+        };
         let old_is_healthy = if old_exists {
             self.container_is_healthy(server, workdir, name, logs).await
         } else {
@@ -1944,11 +1982,7 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
         };
 
         // Start NEW container with temporary name (blue/green)
-        let new_name = format!("{}-new", name);
-
-        // Remove any leftover -new container from previous failed deploy
-        let cleanup_new = format!("docker rm -f {} 2>/dev/null || true", new_name);
-        let _ = self.executor.exec(server, workdir, &cleanup_new, 10).await;
+        let new_name = blue_green::candidate_name(name);
 
         if has_traefik_labels {
             logs.push_str("[start] Traefik labels will be applied AFTER healthcheck (prevent Host theft #106)\n");
@@ -2075,10 +2109,15 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
 
         if !new_is_healthy {
             logs.push_str("[blue-green] ❌ Nouveau conteneur failed healthcheck\n");
-            let _ = self
-                .executor
-                .exec(server, workdir, &format!("docker rm -f {}", new_name), 30)
-                .await;
+            blue_green::discard_failed_candidate(
+                self.executor.as_ref(),
+                server,
+                workdir,
+                name,
+                has_traefik_labels,
+                logs,
+            )
+            .await;
             if old_is_healthy {
                 logs.push_str(&format!("[blue-green] ✅ Ancien conteneur {} reste en production (déploiement annulé, pas d'interruption)\n", name));
             }
@@ -2133,10 +2172,15 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
                 .await;
             if !ready {
                 logs.push_str("[blue-green] ❌ Nouveau conteneur non disponible après pose des labels — bascule annulée\n");
-                let _ = self
-                    .executor
-                    .exec(server, workdir, &format!("docker rm -f {}", new_name), 30)
-                    .await;
+                blue_green::discard_failed_candidate(
+                    self.executor.as_ref(),
+                    server,
+                    workdir,
+                    name,
+                    has_traefik_labels,
+                    logs,
+                )
+                .await;
                 if old_exists {
                     logs.push_str(&format!(
                         "[blue-green] ✅ Ancien conteneur {} reste en production (déploiement échoué, pas d'interruption)\n",
@@ -2151,36 +2195,19 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
             }
         }
 
-        // Cutover: stop old, rename new → production
-        if old_exists {
-            logs.push_str(&format!(
-                "[blue-green] Arrêt ancien conteneur {} ...\n",
-                name
-            ));
-            let stop_old = format!("docker stop {} && docker rm -f {}", name, name);
-            let _ = self.executor.exec(server, workdir, &stop_old, 30).await;
-        }
-
-        logs.push_str(&format!(
-            "[blue-green] Renommage {} → {} (production)\n",
-            new_name, name
-        ));
-        let rename = format!("docker rename {} {}", new_name, name);
-        let renamed = match self.executor.exec(server, workdir, &rename, 10).await {
-            Ok(_) => {
-                logs.push_str("[blue-green] ✅ Basculement terminé (zero-downtime deploy)\n");
-                true
-            }
-            Err(e) => {
-                logs.push_str(&format!("[blue-green] ⚠️ Erreur renommage: {}\n", e));
-                logs.push_str(&format!(
-                    "[blue-green] Conteneur {} actif mais nom temporaire\n",
-                    new_name
-                ));
-                false
-            }
-        };
-        let success = true;
+        // Cutover: stop old, rename new → production. Succès seulement si un
+        // seul conteneur canonique sert encore le hostname.
+        let renamed = blue_green::cutover(
+            self.executor.as_ref(),
+            server,
+            workdir,
+            name,
+            old_exists,
+            has_traefik_labels,
+            logs,
+        )
+        .await;
+        let success = renamed;
         if let Some(net) = extras.group_network.as_deref().filter(|s| !s.is_empty()) {
             let live = if renamed { name } else { new_name.as_str() };
             let cmd = docker::docker_network_attach(net, live, extras.group_alias.as_deref());
@@ -2278,19 +2305,6 @@ if (-not $candidates) { Write-Error 'docker missing'; exit 1 }
             }
         }
         true
-    }
-
-    async fn container_exists(&self, server: &str, workdir: &str, name: &str) -> bool {
-        let cmd = format!(
-            "docker ps -a --filter name=^{}$ --format '{{{{.ID}}}}'",
-            name
-        );
-        self.executor
-            .exec(server, workdir, &cmd, 10)
-            .await
-            .ok()
-            .map(|r| r.ok && !r.output.trim().is_empty())
-            .unwrap_or(false)
     }
 
     /// Attend que `container` réponde réellement en HTTP (code ≠ 404 et < 500), ou que

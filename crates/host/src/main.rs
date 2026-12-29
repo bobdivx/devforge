@@ -1,6 +1,8 @@
-//! Agent hôte : socket Unix + jeton. Aucune écoute TCP.
+//! Agent hôte : canal local + jeton. Aucune écoute TCP.
 
-use devforge_host::{load_config, serve, write_config, HostConfig};
+use devforge_host::{
+    default_config_path, load_config, restrict_secret_file, serve, write_config, HostConfig,
+};
 use std::path::PathBuf;
 
 #[tokio::main]
@@ -19,7 +21,7 @@ async fn main() {
         "serve" => {
             let config = flag(rest, "--config")
                 .map(PathBuf::from)
-                .unwrap_or_else(default_config);
+                .unwrap_or_else(default_config_path);
             match load_config(&config) {
                 Ok(cfg) => serve(cfg).await,
                 Err(e) => Err(e),
@@ -32,15 +34,6 @@ async fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     }
-}
-
-fn default_config() -> PathBuf {
-    if let Ok(p) = std::env::var("DEVFORGE_HOST_CONFIG") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    PathBuf::from("/etc/devforge-host/config.json")
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -81,23 +74,15 @@ fn init_from_args(args: &[String]) -> Result<(), String> {
     if !cfg.token_file.exists() {
         let token = random_token()?;
         std::fs::write(&cfg.token_file, format!("{token}\n")).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&cfg.token_file, std::fs::Permissions::from_mode(0o600));
-        }
+        restrict_secret_file(&cfg.token_file)?;
     }
-    write_config(std::path::Path::new(config), &cfg)
+    write_config(std::path::Path::new(config), &cfg)?;
+    restrict_secret_file(std::path::Path::new(config))?;
+    Ok(())
 }
 
 fn random_token() -> Result<String, String> {
     let mut buf = [0u8; 32];
-    getrandom(&mut buf)?;
+    getrandom::getrandom(&mut buf).map_err(|e| e.to_string())?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn getrandom(buf: &mut [u8]) -> Result<(), String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|e| e.to_string())?;
-    file.read_exact(buf).map_err(|e| e.to_string())
 }
