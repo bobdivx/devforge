@@ -42,6 +42,7 @@ jobs:
       - name: Test workspace
         env:
           DEVFORGE_TEST_PG: postgres://devforge:devforge@127.0.0.1:54329/postgres?sslmode=disable
+          DEVFORGE_CHROMIUM: /usr/bin/google-chrome
         run: cargo test --workspace
 
   web:

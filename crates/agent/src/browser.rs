@@ -75,59 +75,17 @@ pub fn browser_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // Google Chrome d'abord : sur Ubuntu 24.04, /usr/bin/chromium peut être une
-    // build dont le helper chrome_sandbox n'est pas setuid. Ce binaire peut
-    // rester bloqué au démarrage du zygote, avec seulement des erreurs D-Bus.
-    // Un helper présent mais non setuid est écarté. Sans helper, le bac à sable
-    // par espaces de noms reste utilisable (Chromium Debian de l'image).
-    let mut fallback = None;
     for name in [
-        "google-chrome",
-        "google-chrome-stable",
         "chromium",
         "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
     ] {
-        let Ok(path) = which(name) else {
-            continue;
-        };
-        if sandbox_helper_usable(&path) {
+        if let Ok(path) = which(name) {
             return Some(path);
         }
-        if fallback.is_none() {
-            fallback = Some(path);
-        }
     }
-    let _ = fallback;
     None
-}
-
-fn sandbox_helper_usable(bin: &Path) -> bool {
-    let real = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
-    let Some(dir) = real.parent() else {
-        return true;
-    };
-    for name in ["chrome-sandbox", "chrome_sandbox"] {
-        let helper = dir.join(name);
-        if helper.is_file() {
-            return helper_is_setuid(&helper);
-        }
-    }
-    true
-}
-
-fn helper_is_setuid(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .map(|meta| meta.permissions().mode() & 0o4000 != 0)
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        true
-    }
 }
 
 fn which(name: &str) -> Result<PathBuf, ()> {
@@ -470,29 +428,36 @@ async fn docker_output(args: &[&str]) -> Result<String, String> {
 
 /// Crée le réseau interne, ou le recrée s'il n'isole pas l'hôte. Échoue si l'isolation est impossible.
 pub async fn ensure_browser_network() -> Result<(), String> {
+    ensure_browser_network_named(BROWSER_NETWORK, PROXY_CONTAINER).await
+}
+
+async fn ensure_browser_network_named(network: &str, proxy: &str) -> Result<(), String> {
     let version = docker_output(&["info", "--format", "{{.ServerVersion}}"])
         .await
         .unwrap_or_default();
     let want_isolated_gateway = docker_major(&version) >= 28;
-    if network_is_isolated(want_isolated_gateway).await {
+    if network_is_isolated(network, want_isolated_gateway).await {
         return Ok(());
     }
-    let _ = docker_output(&["rm", "-fv", PROXY_CONTAINER]).await;
-    let _ = docker_output(&["network", "rm", BROWSER_NETWORK]).await;
-    if create_browser_network(want_isolated_gateway).await.is_err() {
+    let _ = docker_output(&["rm", "-fv", proxy]).await;
+    let _ = docker_output(&["network", "rm", network]).await;
+    if create_browser_network(network, want_isolated_gateway)
+        .await
+        .is_err()
+    {
         // Docker 27 refuse gateway_mode isolated : inhibit_ipv4 reste obligatoire.
-        if !want_isolated_gateway || create_browser_network(false).await.is_err() {
+        if !want_isolated_gateway || create_browser_network(network, false).await.is_err() {
             return Err("Réseau navigateur isolé impossible à créer.".into());
         }
     }
-    if !network_is_isolated(false).await {
-        let _ = docker_output(&["network", "rm", BROWSER_NETWORK]).await;
+    if !network_is_isolated(network, false).await {
+        let _ = docker_output(&["network", "rm", network]).await;
         return Err("Réseau navigateur sans isolation de l'hôte.".into());
     }
-    if want_isolated_gateway && !network_is_isolated(true).await {
+    if want_isolated_gateway && !network_is_isolated(network, true).await {
         // Créé sans le mode isolated alors que le démon l'annonçait : on garde inhibit_ipv4
         // seulement si le mode isolated a été refusé. Sinon on refuse.
-        let opts = network_options().await.unwrap_or_default();
+        let opts = network_options(network).await.unwrap_or_default();
         if !opts.contains("com.docker.network.bridge.inhibit_ipv4") {
             return Err("Réseau navigateur sans isolation de l'hôte.".into());
         }
@@ -509,19 +474,19 @@ fn docker_major(version: &str) -> u32 {
         .unwrap_or(0)
 }
 
-async fn network_options() -> Result<String, String> {
+async fn network_options(network: &str) -> Result<String, String> {
     docker_output(&[
         "network",
         "inspect",
         "-f",
         "{{.Internal}} {{.EnableIPv6}} {{json .Options}}",
-        BROWSER_NETWORK,
+        network,
     ])
     .await
 }
 
-async fn network_is_isolated(require_isolated_gateway: bool) -> bool {
-    let Ok(raw) = network_options().await else {
+async fn network_is_isolated(network: &str, require_isolated_gateway: bool) -> bool {
+    let Ok(raw) = network_options(network).await else {
         return false;
     };
     let raw = raw.trim();
@@ -539,7 +504,7 @@ async fn network_is_isolated(require_isolated_gateway: bool) -> bool {
     true
 }
 
-async fn create_browser_network(isolated_gateway: bool) -> Result<(), String> {
+async fn create_browser_network(network: &str, isolated_gateway: bool) -> Result<(), String> {
     let mut args = vec![
         "network",
         "create",
@@ -554,7 +519,7 @@ async fn create_browser_network(isolated_gateway: bool) -> Result<(), String> {
         args.push("-o");
         args.push("com.docker.network.bridge.gateway_mode_ipv4=isolated");
     }
-    args.push(BROWSER_NETWORK);
+    args.push(network);
     docker_output(&args).await.map(|_| ())
 }
 
@@ -1189,6 +1154,40 @@ pub async fn proxy_for_test(allow_private: bool) -> Result<SocketAddr, String> {
 }
 
 #[cfg(test)]
+async fn serve_test_page(mut stream: tokio::net::TcpStream) {
+    let mut buf = vec![0u8; 1024];
+    let mut filled = 0usize;
+    let read = async {
+        while filled < buf.len() {
+            let n = stream.read(&mut buf[filled..]).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(());
+            }
+        }
+        Some(())
+    };
+    // Un socket de préconnexion qui n'envoie rien est fermé, sans bloquer les autres.
+    if tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return;
+    }
+    let body = "<!doctype html><html><body><div id=a></div><script>document.getElementById('a').textContent='RENDU_JS_OK'</script></body></html>";
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1324,12 +1323,16 @@ mod tests {
         if !docker_ok().await {
             return;
         }
-        ensure_browser_network().await.expect("réseau isolé");
+        let network = format!("devforge-browser-nettest-{}", uuid::Uuid::new_v4());
+        let proxy = format!("devforge-browser-proxytest-{}", uuid::Uuid::new_v4());
+        ensure_browser_network_named(&network, &proxy)
+            .await
+            .expect("réseau isolé de test");
         let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let host_ip = host_ipv4().expect("adresse hôte");
-        let gateway = browser_network_gateway()
+        let gateway = browser_network_gateway(&network)
             .await
             .expect("passerelle calculée du réseau navigateur");
         let port_s = port.to_string();
@@ -1340,9 +1343,9 @@ mod tests {
                 "--name",
                 &name,
                 "--label",
-                "devforge.browser=probe",
+                "devforge.browser.test=probe",
                 "--network",
-                BROWSER_NETWORK,
+                &network,
                 "busybox:1.36",
                 "sh",
                 "-c",
@@ -1364,15 +1367,16 @@ mod tests {
             listener.accept().is_err(),
             "le service hôte a reçu une connexion depuis le réseau navigateur"
         );
+        let _ = docker_output(&["network", "rm", &network]).await;
     }
 
-    async fn browser_network_gateway() -> Option<String> {
+    async fn browser_network_gateway(network: &str) -> Option<String> {
         let subnet = docker_output(&[
             "network",
             "inspect",
             "-f",
             "{{(index .IPAM.Config 0).Subnet}}",
-            BROWSER_NETWORK,
+            network,
         ])
         .await
         .ok()?;
@@ -1424,6 +1428,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn silent_preconnect_does_not_block_the_test_page() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    serve_test_page(stream).await;
+                });
+            }
+        });
+        let _silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf))
+            .await
+            .expect("la page doit répondre malgré une préconnexion silencieuse")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.contains("RENDU_JS_OK"), "{text}");
+    }
+
+    #[tokio::test]
     async fn renders_javascript_on_a_local_page() {
         if !local_browser_allowed() {
             return;
@@ -1432,29 +1465,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+                let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                let mut buf = vec![0u8; 1024];
-                let mut filled = 0usize;
-                while filled < buf.len() {
-                    let Ok(n) = stream.read(&mut buf[filled..]).await else {
-                        break;
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let body = "<!doctype html><html><body><div id=a></div><script>document.getElementById('a').textContent='RENDU_JS_OK'</script></body></html>";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
+                // Une connexion par tâche : un préconnect silencieux ne doit pas
+                // bloquer la requête suivante.
+                tokio::spawn(async move {
+                    serve_test_page(stream).await;
+                });
             }
         });
         let url = format!("http://{addr}/");
