@@ -12,18 +12,6 @@ use serde_json::{json, Value};
 
 use crate::state::AppState;
 
-const SECRET_KEYS: &[&str] = &[
-    "token",
-    "secret",
-    "password",
-    "api_key",
-    "apikey",
-    "authorization",
-    "bearer",
-    "client_secret",
-    "access_token",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretTicket {
     pub id: String,
@@ -129,40 +117,124 @@ pub fn rejects_secret_args(args: &Value) -> bool {
 
 fn value_contains_secret(value: &Value) -> bool {
     match value {
-        Value::Object(obj) => obj.iter().any(|(k, v)| {
-            let key = k.to_ascii_lowercase();
-            SECRET_KEYS.iter().any(|s| key.contains(s)) || value_contains_secret(v)
+        Value::Object(obj) => obj.iter().any(|(key, child)| {
+            if name_is_secret(key) && secret_value_present(child) {
+                return true;
+            }
+            value_contains_secret(child)
         }),
         Value::Array(items) => {
             let mut expect_secret_value = false;
+            let mut expect_env_assignment = false;
             for item in items {
                 if let Some(text) = item.as_str() {
+                    if expect_env_assignment {
+                        expect_env_assignment = false;
+                        if env_assignment_contains_secret(text) {
+                            return true;
+                        }
+                        continue;
+                    }
                     if expect_secret_value && !text.starts_with('-') {
-                        return true;
+                        if !is_placeholder(text) {
+                            return true;
+                        }
+                        expect_secret_value = false;
+                        continue;
+                    }
+                    if text == "-e" || text == "--env" {
+                        expect_env_assignment = true;
+                        expect_secret_value = false;
+                        continue;
                     }
                     if arg_contains_secret(text) {
                         return true;
                     }
-                    expect_secret_value = is_secret_flag(text);
+                    expect_secret_value = flag_is_secret(text) && !text.contains('=');
                 } else if value_contains_secret(item) {
                     return true;
                 } else {
                     expect_secret_value = false;
+                    expect_env_assignment = false;
                 }
             }
             false
         }
-        Value::String(text) => looks_like_secret(text),
+        Value::String(text) => looks_like_secret(text) || arg_contains_secret(text),
         _ => false,
     }
 }
 
-fn is_secret_flag(raw: &str) -> bool {
-    let flag = raw.trim().trim_start_matches('-').to_ascii_lowercase();
-    let flag = flag.split('=').next().unwrap_or("");
-    SECRET_KEYS
-        .iter()
-        .any(|s| flag == *s || flag.replace('_', "-") == s.replace('_', "-"))
+fn secret_value_present(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && !is_placeholder(text)
+        }
+        Value::Null => false,
+        _ => true,
+    }
+}
+
+fn is_placeholder(raw: &str) -> bool {
+    let text = raw.trim();
+    if let Some(inner) = text
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        return !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    if let Some(inner) = text.strip_prefix('$') {
+        return !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    }
+    false
+}
+
+fn name_is_secret(raw: &str) -> bool {
+    let normalized = raw
+        .trim()
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let parts: Vec<&str> = normalized
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "token"
+                | "secret"
+                | "password"
+                | "passwd"
+                | "apikey"
+                | "credential"
+                | "credentials"
+                | "authorization"
+                | "bearer"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key") | ("access", "key") | ("private", "key")
+        )
+    })
+}
+
+fn flag_is_secret(raw: &str) -> bool {
+    let text = raw.trim();
+    text.starts_with('-') && name_is_secret(text.split('=').next().unwrap_or(text))
+}
+
+fn env_assignment_contains_secret(raw: &str) -> bool {
+    let text = raw.trim();
+    let Some((name, value)) = text.split_once('=') else {
+        return false;
+    };
+    name_is_secret(name) && !value.trim().is_empty() && !is_placeholder(value)
 }
 
 fn arg_contains_secret(raw: &str) -> bool {
@@ -170,8 +242,14 @@ fn arg_contains_secret(raw: &str) -> bool {
     if looks_like_secret(text) {
         return true;
     }
-    if let Some((flag, value)) = text.split_once('=') {
-        if !value.trim().is_empty() && is_secret_flag(flag) {
+    if let Some((name, value)) = text.split_once('=') {
+        if name_is_secret(name) && !value.trim().is_empty() && !is_placeholder(value) {
+            return true;
+        }
+    }
+    if let Some((name, value)) = text.split_once(':') {
+        let value = value.trim();
+        if name_is_secret(name) && !value.is_empty() && !is_placeholder(value) {
             return true;
         }
     }
@@ -186,11 +264,34 @@ pub fn remote_probe_is_hard_failure(probed: &devforge_mcp::ProbeResult) -> bool 
 
 fn looks_like_secret(s: &str) -> bool {
     let t = s.trim();
-    t.len() >= 20
-        && (t.starts_with("sk-")
-            || t.starts_with("ghp_")
-            || t.starts_with("xox")
-            || t.to_ascii_lowercase().starts_with("bearer "))
+    if t.is_empty() || is_placeholder(t) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("bearer ")
+        .or_else(|| lower.strip_prefix("basic "))
+    {
+        let rest = rest.trim();
+        return !rest.is_empty() && !is_placeholder(rest);
+    }
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+    ];
+    PREFIXES.iter().any(|prefix| t.starts_with(prefix))
 }
 
 pub async fn dispatch(
@@ -575,6 +676,38 @@ mod tests {
             "command": "uvx",
             "args": ["mcp-server", "--port", "3000", "--verbose"]
         })));
+        assert!(rejects_secret_args(&json!({
+            "command": "npx",
+            "args": ["GITHUB_PERSONAL_ACCESS_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "command": "npx",
+            "args": ["--github-token", "abcd1234"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "command": "npx",
+            "args": ["--header", "Authorization: Bearer abcdef"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "args": ["--header", "Authorization: Basic YWJjOmRlZg=="]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "args": ["github_pat_abcdefghijklmnopqrstuvwxyz"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "args": ["xoxb-1234567890-abcdef"]
+        })));
+        assert!(!rejects_secret_args(&json!({
+            "command": "npx",
+            "args": ["-y", "pkg", "-e", "GITHUB_TOKEN", "--port", "3000", "/tmp/projet"]
+        })));
+        assert!(!rejects_secret_args(&json!({
+            "command": "npx",
+            "args": ["--github-token", "${TOKEN}", "GITHUB_TOKEN=$TOKEN"]
+        })));
+        assert!(!rejects_secret_args(&json!({
+            "token": "${TOKEN}"
+        })));
     }
 
     #[test]
@@ -595,8 +728,19 @@ mod tests {
         assert!(remote_probe_is_hard_failure(&broken));
     }
 
-    #[tokio::test]
-    async fn unauthorized_remote_without_oauth_reaches_secret_ticket() {
+    async fn test_state() -> Option<AppState> {
+        let url = std::env::var("DEVFORGE_TEST_PG").unwrap_or_else(|_| {
+            "postgres://devforge:devforge@127.0.0.1:54329/postgres?sslmode=disable".into()
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .ok()?;
+        Some(AppState::for_tests(pool).await)
+    }
+
+    async fn fake_mcp(require_token: bool) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -606,42 +750,83 @@ mod tests {
                 };
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = vec![0u8; 2048];
-                    let _ = stream.read(&mut buf).await;
-                    let body = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = stream.write_all(body.as_bytes()).await;
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let authorized = req.lines().any(|line| {
+                        line.to_ascii_lowercase().starts_with("authorization:")
+                            && line.contains("test-token-value")
+                    });
+                    let response = if req.starts_with("GET ") {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else if require_token && !authorized {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"hello","description":"hi"}]}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
                 });
             }
         });
-        let url = format!("http://{addr}/mcp");
-        let probed = devforge_mcp::probe_remote(&url, HashMap::new(), None).await;
-        assert!(!probed.ok, "{probed:?}");
-        assert_eq!(probed.auth_mode, "bearer_or_headers", "{probed:?}");
-        assert!(
-            !remote_probe_is_hard_failure(&probed),
-            "un 401 sans OAuth doit ouvrir le ticket secret"
-        );
+        format!("http://{addr}/mcp")
+    }
+
+    #[tokio::test]
+    async fn unauthorized_remote_without_oauth_installs_through_secret_ticket() {
+        let Some(state) = test_state().await else {
+            panic!("Postgres de test injoignable");
+        };
         let dir =
             std::env::temp_dir().join(format!("devforge-mcp-ticket-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("DEVFORGE_DATA_DIR", &dir);
-        let ticket = secret_ticket(
+        let url = fake_mcp(true).await;
+        let installed = install(
+            &state,
             "user",
             "ws",
-            "thread-secret",
-            "Demo",
-            &probed.url,
-            &probed.transport,
-            "",
-            Vec::new(),
-            "",
-            vec!["token".into()],
-        );
-        assert_eq!(ticket["kind"], "mcp_secret");
-        assert_eq!(ticket["needs_user_action"], true);
-        let id = ticket["ticket"].as_str().unwrap();
-        assert!(dir.join("mcp-tickets").join(format!("{id}.json")).is_file());
-        let card = take_card("thread-secret").expect("carte mcp_secret");
+            "thread-install",
+            &json!({"name": "Demo", "url": url}),
+        )
+        .await;
+        assert_eq!(installed["kind"], "mcp_secret", "{installed}");
+        assert_eq!(installed["needs_user_action"], true);
+        let ticket = installed["ticket"].as_str().expect("ticket");
+        assert!(dir
+            .join("mcp-tickets")
+            .join(format!("{ticket}.json"))
+            .is_file());
+        let card = take_card("thread-install").expect("carte mcp_secret");
         assert_eq!(card["kind"], "mcp_secret");
+        let mut secrets = HashMap::new();
+        secrets.insert("token".into(), "test-token-value".into());
+        let done = complete_ticket(&state, "user", ticket, secrets)
+            .await
+            .expect("installation avec le secret");
+        assert_eq!(done["ok"], true, "{done}");
+    }
+
+    #[tokio::test]
+    async fn genuine_probe_failure_still_errors() {
+        let Some(state) = test_state().await else {
+            panic!("Postgres de test injoignable");
+        };
+        let failed = install(
+            &state,
+            "user",
+            "ws",
+            "thread-fail",
+            &json!({"name": "Demo", "url": "http://127.0.0.1:1/mcp"}),
+        )
+        .await;
+        assert_eq!(failed["ok"], false, "{failed}");
+        assert!(failed.get("kind").is_none(), "{failed}");
+        assert!(failed.get("ticket").is_none(), "{failed}");
     }
 }
