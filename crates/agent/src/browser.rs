@@ -89,7 +89,39 @@ pub async fn render_page(raw: &str, allow_private: bool) -> Result<Value, String
     };
     let proxy = GuardProxy::start(allow_private).await?;
     let profile = tempfile_dir()?;
-    let mut cmd = tokio::process::Command::new(&bin);
+    let html = dump_dom(&bin, &url, &proxy, &profile, running_as_root()).await;
+    let html = match html {
+        Ok(html) => html,
+        Err(_) if !running_as_root() => {
+            dump_dom(&bin, &url, &proxy, &profile, true).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let _ = std::fs::remove_dir_all(&profile);
+    drop(proxy);
+    let text_full = web::html_to_text(&html);
+    let (text, truncated) = clip(&text_full, MAX_TEXT_CHARS);
+    let title = web::extract_title(&html);
+    Ok(json!({
+        "ok": true,
+        "url": raw,
+        "final_url": url.as_str(),
+        "rendered": true,
+        "javascript": "DOM lu après JavaScript, via un navigateur isolé sans profil ni identifiants.",
+        "title": title,
+        "text": text,
+        "text_truncated": truncated,
+    }))
+}
+
+async fn dump_dom(
+    bin: &std::path::Path,
+    url: &url::Url,
+    proxy: &GuardProxy,
+    profile: &std::path::Path,
+    no_sandbox: bool,
+) -> Result<String, String> {
+    let mut cmd = tokio::process::Command::new(bin);
     cmd.arg("--headless=new")
         .arg("--disable-gpu")
         .arg("--disable-dev-shm-usage")
@@ -115,10 +147,10 @@ pub async fn render_page(raw: &str, allow_private: bool) -> Result<Value, String
         .arg(url.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if running_as_root() {
-        // Le conteneur de production tourne en root : le bac à sable Chrome ne s'y lance pas.
+    if no_sandbox {
+        // Root (image Docker) ou bac à sable indisponible : Chrome refuse sinon de démarrer.
         cmd.arg("--no-sandbox");
     }
     let mut child = cmd.spawn().map_err(|e| format!("Navigateur : {e}"))?;
@@ -126,6 +158,7 @@ pub async fn render_page(raw: &str, allow_private: bool) -> Result<Value, String
         .stdout
         .take()
         .ok_or_else(|| "Sortie du navigateur indisponible.".to_string())?;
+    let mut stderr = child.stderr.take();
     let mut raw_html = Vec::new();
     let read = async {
         let mut tmp = [0u8; 8192];
@@ -146,26 +179,23 @@ pub async fn render_page(raw: &str, allow_private: bool) -> Result<Value, String
     };
     let read_result = tokio::time::timeout(RENDER_TIMEOUT, read).await;
     let _ = child.kill().await;
-    let _ = std::fs::remove_dir_all(&profile);
-    drop(proxy);
     read_result.map_err(|_| "Délai du navigateur dépassé.".to_string())??;
     if raw_html.is_empty() {
-        return Err("Le navigateur n'a pas rendu la page.".into());
+        let mut err = Vec::new();
+        if let Some(stderr) = stderr.as_mut() {
+            let _ = stderr.read_to_end(&mut err).await;
+        }
+        let tail: String = String::from_utf8_lossy(&err)
+            .chars()
+            .rev()
+            .take(180)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return Err(format!("Le navigateur n'a pas rendu la page. {tail}"));
     }
-    let html = String::from_utf8_lossy(&raw_html);
-    let text_full = web::html_to_text(&html);
-    let (text, truncated) = clip(&text_full, MAX_TEXT_CHARS);
-    let title = web::extract_title(&html);
-    Ok(json!({
-        "ok": true,
-        "url": raw,
-        "final_url": url.as_str(),
-        "rendered": true,
-        "javascript": "DOM lu après JavaScript, via un navigateur isolé sans profil ni identifiants.",
-        "title": title,
-        "text": text,
-        "text_truncated": truncated,
-    }))
+    Ok(String::from_utf8_lossy(&raw_html).into_owned())
 }
 
 fn running_as_root() -> bool {
