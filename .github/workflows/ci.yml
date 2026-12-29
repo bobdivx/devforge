@@ -132,11 +132,18 @@ jobs:
           $setup = Get-ChildItem "$out\DevForge-Setup-*-x64.exe" | Select-Object -First 1
           if (-not $setup) { throw "Installeur Windows absent" }
           Write-Host "Installeur produit : $($setup.FullName) ($($setup.Length) octets)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: dist/DevForge-Setup-*-x64.exe
+          if-no-files-found: error
       - name: Installer en silencieux et vérifier l’agent
         shell: pwsh
         run: |
           $setup = Get-ChildItem "dist\DevForge-Setup-*-x64.exe" | Select-Object -First 1
-          $p = Start-Process -FilePath $setup.FullName -ArgumentList @("/VERYSILENT","/NORESTART","/SUPPRESSMSGBOXES") -Wait -PassThru
+          # -Wait attend aussi les descendants : l'installeur lance le serveur et l'agent, qui restent actifs.
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList @("/VERYSILENT","/NORESTART","/SUPPRESSMSGBOXES") -PassThru
+          if (-not $p.WaitForExit(180000)) { throw "installation silencieuse trop longue" }
           if ($p.ExitCode -ne 0) { throw "installation silencieuse exit $($p.ExitCode)" }
           $app = Join-Path $env:LOCALAPPDATA "Programs\DevForge"
           $cfgPath = Join-Path $app "data\host\config.json"
@@ -159,12 +166,8 @@ jobs:
             } catch {}
           }
           if (-not $pipeOk) { throw "named pipe devforge-host absent après installation" }
+          Get-Process -Name "devforge-host","devforge-server" -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host "Installation silencieuse et agent hôte OK"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-setup
-          path: dist/DevForge-Setup-*-x64.exe
-          if-no-files-found: error
 
   android:
     runs-on: ubuntu-latest
