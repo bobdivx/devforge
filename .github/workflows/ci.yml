@@ -34,6 +34,11 @@ jobs:
             sudo chown root:root /opt/google/chrome/chrome-sandbox
             sudo chmod 4755 /opt/google/chrome/chrome-sandbox
           fi
+          helper=/usr/local/share/chromium/chrome-linux/chrome_sandbox
+          if [ -f "$helper" ]; then
+            sudo chown root:root "$helper"
+            sudo chmod 4755 "$helper"
+          fi
       - name: Test workspace
         env:
           DEVFORGE_TEST_PG: postgres://devforge:devforge@127.0.0.1:54329/postgres?sslmode=disable

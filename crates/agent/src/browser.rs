@@ -23,6 +23,7 @@ use crate::web::{self, pin_public_target, MAX_TEXT_CHARS};
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TUNNEL_LIFETIME: Duration = Duration::from_secs(20);
+pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(22);
 pub const MAX_HTML_BYTES: usize = 2_000_000;
 pub const MAX_PROXY_BODY: usize = 2_000_000;
 pub const MAX_PROXY_CONNECTIONS: usize = 48;
@@ -36,6 +37,10 @@ const BROWSER_NETWORK: &str = "devforge-browser";
 const PROXY_CONTAINER: &str = "devforge-browser-proxy";
 const BROWSER_USER: &str = "10001:10001";
 const MAX_HEADER: usize = 16_384;
+const LABEL_ROLE: &str = "devforge.browser";
+const LABEL_CONFIG: &str = "devforge.browser.config";
+/// Version de configuration du proxy. Un conteneur dont l'étiquette diffère est recréé.
+const PROXY_CONFIG_VERSION: &str = "3";
 
 static RENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static DOCKER_SETUP: Mutex<()> = Mutex::const_new(());
@@ -70,17 +75,59 @@ pub fn browser_binary() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // Google Chrome d'abord : sur Ubuntu 24.04, /usr/bin/chromium peut être une
+    // build dont le helper chrome_sandbox n'est pas setuid. Ce binaire peut
+    // rester bloqué au démarrage du zygote, avec seulement des erreurs D-Bus.
+    // Un helper présent mais non setuid est écarté. Sans helper, le bac à sable
+    // par espaces de noms reste utilisable (Chromium Debian de l'image).
+    let mut fallback = None;
     for name in [
-        "chromium",
-        "chromium-browser",
         "google-chrome",
         "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
     ] {
-        if let Ok(path) = which(name) {
+        let Ok(path) = which(name) else {
+            continue;
+        };
+        if sandbox_helper_usable(&path) {
             return Some(path);
         }
+        if fallback.is_none() {
+            fallback = Some(path);
+        }
     }
+    let _ = fallback;
     None
+}
+
+fn sandbox_helper_usable(bin: &Path) -> bool {
+    let real = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let Some(dir) = real.parent() else {
+        return true;
+    };
+    for name in ["chrome-sandbox", "chrome_sandbox"] {
+        let helper = dir.join(name);
+        if helper.is_file() {
+            return helper_is_setuid(&helper);
+        }
+    }
+    true
+}
+
+fn helper_is_setuid(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|meta| meta.permissions().mode() & 0o4000 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 fn which(name: &str) -> Result<PathBuf, ()> {
@@ -175,14 +222,18 @@ fn iface_ipv4s() -> Vec<(String, std::net::Ipv4Addr)> {
 }
 
 /// Retire les conteneurs de rendu et de sonde laissés par un arrêt ou une annulation.
+/// L'identification passe par l'étiquette, pas par le préfixe du nom.
 pub async fn cleanup_leftover_containers() {
-    let Ok(list) = docker_output(&["ps", "-a", "--format", "{{.Names}}"]).await else {
-        return;
-    };
-    for name in list.lines() {
-        let name = name.trim();
-        if name.starts_with("devforge-browser-") && name != PROXY_CONTAINER {
-            let _ = docker_output(&["rm", "-fv", name]).await;
+    for role in ["render", "probe"] {
+        let filter = format!("label={LABEL_ROLE}={role}");
+        let Ok(list) = docker_output(&["ps", "-aq", "--filter", &filter]).await else {
+            continue;
+        };
+        for id in list.lines() {
+            let id = id.trim();
+            if !id.is_empty() {
+                let _ = docker_output(&["rm", "-fv", id]).await;
+            }
         }
     }
 }
@@ -285,6 +336,8 @@ pub fn browser_container_args(image: &str, name: &str, url: &url::Url) -> Vec<St
         "--rm".into(),
         "--name".into(),
         name.into(),
+        "--label".into(),
+        format!("{LABEL_ROLE}=render"),
         "--network".into(),
         BROWSER_NETWORK.into(),
         "--user".into(),
@@ -327,6 +380,10 @@ pub fn proxy_container_args(image: &str) -> Vec<String> {
         "create".into(),
         "--name".into(),
         PROXY_CONTAINER.into(),
+        "--label".into(),
+        format!("{LABEL_ROLE}=proxy"),
+        "--label".into(),
+        format!("{LABEL_CONFIG}={PROXY_CONFIG_VERSION}"),
         "--network".into(),
         "bridge".into(),
         "--user".into(),
@@ -503,8 +560,8 @@ async fn create_browser_network(isolated_gateway: bool) -> Result<(), String> {
 
 async fn ensure_docker_isolation(image: &str) -> Result<(), String> {
     let _guard = DOCKER_SETUP.lock().await;
-    ensure_browser_network().await?;
     cleanup_leftover_containers().await;
+    ensure_browser_network().await?;
     let image_id = docker_output(&["image", "inspect", "-f", "{{.Id}}", image])
         .await
         .unwrap_or_default();
@@ -512,12 +569,14 @@ async fn ensure_docker_isolation(image: &str) -> Result<(), String> {
     let running_id = docker_output(&[
         "inspect",
         "-f",
-        "{{.State.Running}} {{.Image}}",
+        &format!(
+            "{{{{.State.Running}}}} {{{{.Image}}}} {{{{index .Config.Labels \"{LABEL_CONFIG}\"}}}}"
+        ),
         PROXY_CONTAINER,
     ])
     .await
     .unwrap_or_default();
-    let want = format!("true {image_id}");
+    let want = format!("true {image_id} {PROXY_CONFIG_VERSION}");
     if image_id.is_empty() || running_id.trim() != want {
         let _ = docker_output(&["rm", "-fv", PROXY_CONTAINER]).await;
         let args = proxy_container_args(image);
@@ -563,6 +622,8 @@ async fn wait_proxy_ready() -> Result<(), String> {
             "run",
             "--name",
             &probe_name,
+            "--label",
+            "devforge.browser=probe",
             "--network",
             BROWSER_NETWORK,
             "--user",
@@ -600,7 +661,6 @@ async fn dump_dom_docker(url: &url::Url) -> Result<String, String> {
         .await
         .ok_or_else(|| unavailable_message().to_string())?;
     ensure_docker_isolation(&image).await?;
-    cleanup_leftover_containers().await;
     let name = format!("devforge-browser-{}", uuid::Uuid::new_v4());
     let _cleanup = ContainerCleanup(name.clone());
     let args = browser_container_args(&image, &name, url);
@@ -798,7 +858,14 @@ async fn serve_listener_until(
     Ok(())
 }
 
-async fn handle_client(mut client: TcpStream, allow_private: bool) -> Result<(), String> {
+async fn handle_client(client: TcpStream, allow_private: bool) -> Result<(), String> {
+    match tokio::time::timeout(CLIENT_TIMEOUT, handle_client_inner(client, allow_private)).await {
+        Ok(result) => result,
+        Err(_) => Err("Délai du proxy dépassé.".into()),
+    }
+}
+
+async fn handle_client_inner(mut client: TcpStream, allow_private: bool) -> Result<(), String> {
     let mut buf = vec![0u8; MAX_HEADER];
     let mut filled = 0usize;
     let header = async {
@@ -1211,7 +1278,10 @@ mod tests {
         assert!(!joined.contains("--privileged"));
         assert!(!joined.contains("--network host"));
         assert!(joined.contains("/data:rw,nosuid,nodev,noexec,size=1m"));
+        assert!(joined.contains("devforge.browser=render"));
         let proxy = proxy_container_args("bobdivx/devforge:test").join(" ");
+        assert!(proxy.contains("devforge.browser=proxy"));
+        assert!(proxy.contains("devforge.browser.config=3"));
         assert!(proxy.contains("DEVFORGE_BROWSER_PROXY=1"));
         assert!(proxy.contains("--memory 128m"));
         assert!(proxy.starts_with("create "));
@@ -1229,6 +1299,7 @@ mod tests {
         assert_eq!(BROWSER_MEMORY, "512m");
         assert_eq!(HEADER_TIMEOUT, Duration::from_secs(5));
         assert_eq!(TUNNEL_LIFETIME, Duration::from_secs(20));
+        assert_eq!(CLIENT_TIMEOUT, Duration::from_secs(22));
     }
 
     #[tokio::test]
@@ -1258,28 +1329,67 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let host_ip = host_ipv4().expect("adresse hôte");
-        let reached = docker_output(&[
-            "run",
-            "--rm",
-            "--network",
-            BROWSER_NETWORK,
-            "busybox:1.36",
-            "nc",
-            "-w",
-            "2",
-            "-z",
-            &host_ip,
-            &port.to_string(),
-        ])
-        .await;
-        assert!(
-            reached.is_err(),
-            "un conteneur du réseau navigateur a joint l'hôte {host_ip}:{port}"
-        );
+        let gateway = browser_network_gateway()
+            .await
+            .expect("passerelle calculée du réseau navigateur");
+        let port_s = port.to_string();
+        for target in [host_ip.as_str(), gateway.as_str()] {
+            let name = format!("devforge-browser-hostprobe-{}", uuid::Uuid::new_v4());
+            let output = docker_output(&[
+                "run",
+                "--name",
+                &name,
+                "--label",
+                "devforge.browser=probe",
+                "--network",
+                BROWSER_NETWORK,
+                "busybox:1.36",
+                "sh",
+                "-c",
+                &format!("echo PROBE_RAN; nc -w 2 -z {target} {port_s}; echo NC:$?"),
+            ])
+            .await
+            .unwrap_or_else(|e| panic!("la sonde {name} n'a pas tourné : {e}"));
+            let _ = docker_output(&["rm", "-fv", &name]).await;
+            assert!(
+                output.contains("PROBE_RAN"),
+                "la sonde n'a pas confirmé son exécution : {output}"
+            );
+            assert!(
+                output.contains("NC:") && !output.contains("NC:0"),
+                "un conteneur du réseau navigateur a joint {target}:{port} : {output}"
+            );
+        }
         assert!(
             listener.accept().is_err(),
             "le service hôte a reçu une connexion depuis le réseau navigateur"
         );
+    }
+
+    async fn browser_network_gateway() -> Option<String> {
+        let subnet = docker_output(&[
+            "network",
+            "inspect",
+            "-f",
+            "{{(index .IPAM.Config 0).Subnet}}",
+            BROWSER_NETWORK,
+        ])
+        .await
+        .ok()?;
+        let subnet = subnet.trim();
+        let (base, _) = subnet.split_once('/')?;
+        let mut octets: Vec<u8> = base
+            .split('.')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        if octets.len() != 4 {
+            return None;
+        }
+        octets[3] = 1;
+        Some(format!(
+            "{}.{}.{}.{}",
+            octets[0], octets[1], octets[2], octets[3]
+        ))
     }
 
     fn host_ipv4() -> Option<String> {
@@ -1326,7 +1436,19 @@ mod tests {
                     break;
                 };
                 let mut buf = vec![0u8; 1024];
-                let _ = stream.read(&mut buf).await;
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    let Ok(n) = stream.read(&mut buf[filled..]).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
                 let body = "<!doctype html><html><body><div id=a></div><script>document.getElementById('a').textContent='RENDU_JS_OK'</script></body></html>";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
