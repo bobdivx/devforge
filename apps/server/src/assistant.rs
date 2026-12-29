@@ -873,6 +873,18 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
     {
         return Ok(v);
     }
+    if let Some(v) = crate::assistant_mcp_install::dispatch(
+        &host.state,
+        &host.user,
+        &host.workspace,
+        &host.thread_id,
+        name,
+        &args,
+    )
+    .await
+    {
+        return Ok(v);
+    }
     match name {
         "list_projects" => list_projects(&host.state, &host.workspace).await,
         "get_project" => {
@@ -929,6 +941,19 @@ async fn exec_tool(host: &LiveHost, name: &str, args: Value) -> Result<Value, St
         }
         _ => Ok(json!({"ok": false, "error": format!("Outil inconnu : {name}.")})),
     }
+}
+
+fn merge_secret_card(thread_id: &str, mut cards: Value) -> Value {
+    if let Some(card) = crate::assistant_mcp_install::take_card(thread_id) {
+        if let Some(arr) = cards.as_array_mut() {
+            if !arr.iter().any(|c| c.get("kind").and_then(|k| k.as_str()) == Some("mcp_secret")) {
+                arr.push(card);
+            }
+        } else {
+            cards = json!([card]);
+        }
+    }
+    cards
 }
 
 fn arg(args: &Value, key: &str) -> String {
@@ -1192,6 +1217,7 @@ pub(crate) async fn execute_routine(
     let end = match outcome {
         LoopOutcome::Done { reply, traces } => {
             let (visible, cards) = crate::assistant_live::split_cards(&reply);
+            let cards = merge_secret_card(&thread_id, cards);
             let summary = clip(&visible, 500);
             save_message_rich(
                 state,
@@ -2056,6 +2082,7 @@ async fn generate_for_turn(state: &AppState, turn_id: &str) -> Result<(), String
     match Engine::default().run(llm.as_ref(), &host, messages).await {
         Ok(LoopOutcome::Done { reply, traces }) => {
             let (visible, cards) = crate::assistant_live::split_cards(&reply);
+            let cards = merge_secret_card(&thread_id, cards);
             save_message_rich(state, &thread_id, "assistant", &visible, &traces_json(&traces), &json!([]), &cards)
                 .await
                 .map_err(|e| e.message)?;
@@ -2621,6 +2648,7 @@ async fn apply_decision(
         match Engine::default().run(llm.as_ref(), &host, messages).await {
             Ok(LoopOutcome::Done { reply, traces }) => {
                 let (visible, cards) = crate::assistant_live::split_cards(&reply);
+                let cards = merge_secret_card(thread_id, cards);
                 save_message_rich(state, thread_id, "assistant", &visible, &traces_json(&traces), &json!([]), &cards)
                     .await
                     .map_err(|e| e.message)?;

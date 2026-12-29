@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -130,6 +131,7 @@ internal fun AssistantConversation(
     state: AssistantUiState,
     onSend: (String) -> Unit,
     onDecide: (String, Boolean) -> Unit,
+    onSecret: (String, String) -> Unit = { _, _ -> },
     onUpload: (String, String, ByteArray) -> Unit,
     onRemovePending: (String) -> Unit,
     onRename: (String) -> Unit,
@@ -283,7 +285,7 @@ internal fun AssistantConversation(
                                 shown,
                                 enter = fadeIn(tween(280)) + slideInVertically(tween(280)) { it / 4 },
                             ) {
-                                Bubble(message, onDecide, onSend, onFile)
+                                Bubble(message, onDecide, onSend, onFile, onSecret)
                             }
                         }
                         if (home?.activity?.running == true) {
@@ -462,7 +464,7 @@ internal fun AssistantConversation(
                                 contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                items(searched, key = { it.id }) { message -> Bubble(message, onDecide, onSend, onFile) }
+                                items(searched, key = { it.id }) { message -> Bubble(message, onDecide, onSend, onFile, onSecret) }
                                 if (searched.isEmpty()) {
                                     item { Text("Aucun message", color = palette.muted, modifier = Modifier.padding(top = 8.dp)) }
                                 }
@@ -634,12 +636,13 @@ private fun readAndUpload(context: android.content.Context, uri: Uri, onUpload: 
 }
 
 @Composable
-private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Unit, onChoose: (String) -> Unit, onFile: suspend (String) -> ByteArray) {
+private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Unit, onChoose: (String) -> Unit, onFile: suspend (String) -> ByteArray, onSecret: (String, String) -> Unit = { _, _ -> }) {
     val palette = LocalAssistantPalette.current
     val mine = message.role == "user"
     val pending = if (!mine) pendingApproval(message.toolCalls) else null
     val choice = message.cards.firstOrNull { it.kind == "choice" && it.options.size >= 2 }
     val connect = message.cards.firstOrNull { it.kind == "connect_mcp" }
+    val secret = message.cards.firstOrNull { it.kind == "mcp_secret" && it.ticket.isNotBlank() }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = if (mine) Alignment.End else Alignment.Start) {
         if (message.content.isNotBlank() || message.attachments.isNotEmpty()) {
             Column(
@@ -649,6 +652,26 @@ private fun Bubble(message: AssistantMessage, onDecide: (String, Boolean) -> Uni
                     AssistantMarkdown(message.content, if (mine) Color(0xFF18181B) else palette.ink)
                 }
                 message.attachments.forEach { file -> FileRow(file, onFile) }
+            }
+        }
+        if (secret != null) {
+            var token by remember(secret.ticket) { mutableStateOf("") }
+            var saved by remember(secret.ticket) { mutableStateOf(false) }
+            Column(Modifier.padding(top = 8.dp).fillMaxWidth(0.92f).clip(RoundedCornerShape(18.dp)).background(palette.card).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(secret.label.ifBlank { "Saisir le secret" }, color = palette.ink, fontSize = 15.sp)
+                Text("Le secret n’entre pas dans la conversation.", color = palette.muted, fontSize = 14.sp)
+                if (saved) {
+                    Text("Connecteur enregistré.", color = palette.ink, fontSize = 14.sp)
+                } else {
+                    OutlinedTextField(token, { token = it }, label = { Text("Secret") }, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                    Text("Enregistrer le secret", color = palette.ink, modifier = Modifier.clip(RoundedCornerShape(12.dp)).background(palette.field).clickable {
+                        if (token.isNotBlank()) {
+                            onSecret(secret.ticket, token)
+                            token = ""
+                            saved = true
+                        }
+                    }.padding(10.dp))
+                }
             }
         }
         if (connect != null) {

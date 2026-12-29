@@ -135,6 +135,9 @@ const DEPLOY: &[&str] = &[
     "sync_workdir_to_github",
     "publish_to_github",
     "create_github_repo",
+    "mcp_list_servers",
+    "mcp_list_remote_tools",
+    "mcp_call_tool",
     "install_skill",
     "create_skill",
     "edit_skill",
@@ -162,6 +165,9 @@ const REPAIR: &[&str] = &[
     "web_fetch",
     "web_save",
     "read_github_file",
+    "mcp_list_servers",
+    "mcp_list_remote_tools",
+    "mcp_call_tool",
     "install_skill",
     "create_skill",
     "edit_skill",
@@ -182,6 +188,9 @@ const OPS: &[&str] = &[
     "web_search",
     "web_fetch",
     "local_preview_status",
+    "mcp_list_servers",
+    "mcp_list_remote_tools",
+    "mcp_call_tool",
 ];
 
 const REVIEWER: &[&str] = &[
@@ -194,6 +203,9 @@ const REVIEWER: &[&str] = &[
     "read_github_file",
     "web_search",
     "web_fetch",
+    // Lecture seule : découvrir un connecteur, sans l'appeler (un appel MCP peut écrire).
+    "mcp_list_servers",
+    "mcp_list_remote_tools",
 ];
 
 const WATCHER: &[&str] = &[

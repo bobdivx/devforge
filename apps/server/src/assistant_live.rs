@@ -141,6 +141,7 @@ pub fn split_cards(content: &str) -> (String, Value) {
 fn normalize_card(v: &Value) -> Value {
     match v.get("kind").and_then(|k| k.as_str()) {
         Some("connect_mcp") => normalize_connect(v),
+        Some("mcp_secret") => normalize_secret(v),
         Some("choice") => normalize_choice(v),
         _ => Value::Null,
     }
@@ -181,6 +182,26 @@ fn normalize_connect(v: &Value) -> Value {
         "label": label,
         "href": href,
         "prompt": label,
+        "options": [],
+    })
+}
+
+fn normalize_secret(v: &Value) -> Value {
+    let ticket = clip(v.get("ticket").and_then(|s| s.as_str()).unwrap_or(""), 64);
+    if ticket.is_empty() || !ticket.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Value::Null;
+    }
+    let service = clip(v.get("service").and_then(|s| s.as_str()).unwrap_or(""), 40);
+    let label = clip(
+        v.get("label").and_then(|s| s.as_str()).unwrap_or("Saisir le secret"),
+        80,
+    );
+    json!({
+        "kind": "mcp_secret",
+        "ticket": ticket,
+        "service": service,
+        "label": label,
+        "prompt": "Le secret reste hors de la conversation.",
         "options": [],
     })
 }

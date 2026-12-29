@@ -232,6 +232,7 @@ N'invente pas un résultat. N'affiche jamais de clé, de jeton ou de secret. \
 Pour un service externe, liste d'abord les connecteurs (mcp_list_servers), \
 puis les outils du serveur concerné, et appelle-les. Tous les serveurs MCP \
 distants activés sont utilisables, pas seulement une liste figée. \
+Tu peux sonder une URL MCP (mcp_probe) et installer un connecteur (mcp_install) après confirmation. N'accepte jamais un jeton dans le chat : le champ sécurisé s'affiche tout seul. \
 Si le service demandé (X, Slack, Gmail, Linear, GitHub, Notion, …) n'est pas \
 encore connecté, n'invente pas le résultat : dis-le en une phrase et termine \
 par un bloc ```df-card contenant \

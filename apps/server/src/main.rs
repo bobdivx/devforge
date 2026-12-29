@@ -13,6 +13,7 @@ mod assistant_live;
 mod assistant_mcp;
 #[cfg(test)]
 mod assistant_mcp_tests;
+mod assistant_mcp_install;
 mod assistant_skills;
 mod assistant_web;
 mod auth_routes;

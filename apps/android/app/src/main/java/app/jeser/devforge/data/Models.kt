@@ -848,6 +848,7 @@ data class AssistantCard(
     val url: String = "",
     val label: String = "",
     val href: String = "",
+    val ticket: String = "",
 )
 
 @Serializable

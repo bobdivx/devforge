@@ -56,6 +56,7 @@ const LOCAL_READ: &[&str] = &[
     "list_nodes",
     "list_skills",
     "load_skill",
+    "mcp_probe",
 ];
 
 /// Outils locaux qui écrivent, effacent ou lancent quelque chose.
@@ -85,6 +86,7 @@ const LOCAL_WRITE: &[&str] = &[
     "create_skill",
     "edit_skill",
     "remove_skill",
+    "mcp_install",
 ];
 
 fn tokens(name: &str) -> Vec<String> {
@@ -212,6 +214,7 @@ pub fn approval_message(tool: &str, args: &Value) -> String {
         "create_skill" => "créer un skill".to_string(),
         "edit_skill" => "modifier un skill".to_string(),
         "remove_skill" => "retirer un skill".to_string(),
+        "mcp_install" => "installer un connecteur MCP".to_string(),
         _ => format!("exécuter {label}"),
     };
     format!(
