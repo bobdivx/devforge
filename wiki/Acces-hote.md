@@ -12,9 +12,9 @@ DevForge, dans Docker, ne voit que ses volumes (`/data`, socket Docker). En Flat
 
 L'agent `devforge-host` tourne **hors** du conteneur et **hors** du Flatpak. Il :
 
-- n'écoute que sur un socket Unix, jamais sur un port TCP ;
+- n'écoute que sur un canal local : socket Unix sous Linux, named pipe `\\.\pipe\devforge-host` sous Windows, jamais sur un port TCP ;
 - refuse toute requête sans le jeton local ;
-- refuse tout chemin hors des dossiers autorisés, y compris via `..` ou un lien symbolique.
+- refuse tout chemin hors des dossiers autorisés, y compris via `..`, un lien symbolique ou une jonction Windows.
 
 Le jeton reste sur la machine. Il n'est pas dans le dépôt. Pour un autre nœud du cluster, le leader appelle `POST /internal/host` avec le secret de nœud, comme pour `/internal/exec`. Ce nœud parle ensuite à **son** agent hôte. Le jeton de l'agent ne traverse pas le réseau.
 
@@ -88,6 +88,33 @@ Si le service utilisateur ne démarre pas à l'ouverture de session :
 loginctl enable-linger "$USER"
 ```
 
+## PC Windows (assistant d’installation)
+
+L’installeur Windows copie `devforge-host.exe` à côté de `devforge-server.exe`. Au premier lancement il :
+
+1. crée le jeton et la config dans `{app}\data\host\` ;
+2. autorise le dossier personnel (`%USERPROFILE%`) ;
+3. démarre l’agent sur le named pipe `\\.\pipe\devforge-host`.
+
+Le pipe refuse les clients distants (`PIPE_REJECT_REMOTE_CLIENTS`) et sa DACL n’autorise que le compte qui a lancé l’agent. Le jeton et la config ont la même restriction. C’est l’équivalent Windows du socket Unix en `0660` plus le jeton local.
+
+Les chemins refusés sous Windows, en plus des règles communes :
+
+- préfixes de périphérique ou verbatim (`\\.\`, `\\?\`, `\??\`) ;
+- flux de données alternatifs (`fichier.txt:flux`) ;
+- noms réservés (`NUL`, `COM1`, …) ;
+- segments qui finissent par un point ou un espace ;
+- jonctions et liens qui sortent du dossier autorisé, après résolution.
+
+Installation manuelle, depuis le dossier d’installation :
+
+```powershell
+.\devforge-host.exe init --config "$env:LOCALAPPDATA\Programs\DevForge\data\host\config.json" --socket "\\.\pipe\devforge-host" --token-file "$env:LOCALAPPDATA\Programs\DevForge\data\host\token" --allow "$env:USERPROFILE"
+.\devforge-host.exe serve --config "$env:LOCALAPPDATA\Programs\DevForge\data\host\config.json"
+```
+
+Pour changer les dossiers autorisés, édite `allowed_roots` dans `config.json` puis relance `devforge-host.exe`.
+
 ## Cluster
 
 `list_nodes` liste les machines. Une action sur un worker exige que **ce** worker ait son propre agent hôte, installé comme ci-dessus selon Docker ou Flatpak. Le worker doit être joignable par son URL d'annonce.
@@ -96,6 +123,7 @@ loginctl enable-linger "$USER"
 
 - jeton absent ou faux ;
 - chemin relatif, `..`, ou hors des dossiers autorisés ;
+- sous Windows : périphérique, chemin verbatim, ADS, nom réservé, jonction ou lien qui sort de la racine ;
 - suppression d'un dossier autorisé lui-même ;
 - fichier lu ou écrit au-delà de 256 Kio.
 

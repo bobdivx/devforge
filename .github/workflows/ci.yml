@@ -57,6 +57,60 @@ jobs:
           node-version: "22"
       - run: node scripts/check-forbidden-names.mjs
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests agent hôte (named pipe, jeton, jail Windows)
+        run: cargo test -p devforge-host
+      - name: Compile serveur + agent hôte
+        run: cargo build -p devforge-server -p devforge-host --release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build UI
+        working-directory: apps/web
+        env:
+          PUBLIC_SERVER_URL: /api/v1
+        run: |
+          npm install --include=optional
+          npm run build
+      - name: Préparer l’installeur
+        shell: pwsh
+        run: |
+          $stage = Join-Path $pwd "dist\windows-stage"
+          New-Item -ItemType Directory -Force -Path "$stage\web","$stage\templates" | Out-Null
+          Copy-Item "target\release\devforge-server.exe" "$stage\devforge-server.exe"
+          Copy-Item "target\release\devforge-host.exe" "$stage\devforge-host.exe"
+          Copy-Item "deploy\windows\devforge.ico" "$stage\devforge.ico"
+          Copy-Item "apps\web\dist\*" "$stage\web" -Recurse -Force
+          Copy-Item "crates\templates\*" "$stage\templates" -Recurse -Force
+      - name: Installer Inno Setup
+        run: choco install innosetup --no-progress -y
+      - name: Compiler l’assistant (artefact CI, sans publication)
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw "ISCC introuvable" }
+          $stage = Join-Path $pwd "dist\windows-stage"
+          $out = Join-Path $pwd "dist"
+          & $iscc "/DAppVersion=$version" "/DStage=$stage" "/DOutputDir=$out" "deploy\windows\devforge.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Get-ChildItem "$out\DevForge-Setup-*-x64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Installeur Windows absent" }
+          Write-Host "Installeur produit : $($setup.FullName) ($($setup.Length) octets)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          path: dist/DevForge-Setup-*-x64.exe
+          if-no-files-found: error
+
   android:
     runs-on: ubuntu-latest
     defaults:

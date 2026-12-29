@@ -1,4 +1,5 @@
 use crate::config::HostConfig;
+use crate::ipc::IpcListener;
 use crate::jail::Jail;
 use crate::ops::{execute, HostOp};
 use crate::{read_token, token_eq};
@@ -7,7 +8,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -34,33 +34,27 @@ pub async fn serve_with_shutdown(
         return Err("Le jeton de l'agent hôte est trop court.".into());
     }
     let jail = Jail::new(&cfg.allowed_roots)?;
-    if let Some(parent) = cfg.socket.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    if cfg.socket.exists() {
-        std::fs::remove_file(&cfg.socket).map_err(|e| e.to_string())?;
-    }
-    let listener = tokio::net::UnixListener::bind(&cfg.socket).map_err(|e| {
-        format!("Impossible d'écouter sur {} : {e}", cfg.socket.display())
-    })?;
-    let mode = std::fs::Permissions::from_mode(0o660);
-    std::fs::set_permissions(&cfg.socket, mode).map_err(|e| e.to_string())?;
+    let listener = IpcListener::bind(&cfg.socket)?;
+    let endpoint = listener.endpoint().to_path_buf();
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/op", post(handle_op))
         .with_state(Arc::new(App { token, jail }));
 
-    tracing::info!(socket = %cfg.socket.display(), "agent hôte prêt");
-    axum::serve(listener, app)
+    tracing::info!(socket = %endpoint.display(), "agent hôte prêt");
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&cfg.socket);
-    Ok(())
+        .map_err(|e| e.to_string());
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&endpoint);
+    }
+    result
 }
 
-// Les permissions du socket restent volontairement limitées au propriétaire et au groupe.
+// Unix : 0660 sur le socket. Windows : DACL propriétaire + refus des clients distants.
 
 async fn handle_op(
     State(app): State<Arc<App>>,
