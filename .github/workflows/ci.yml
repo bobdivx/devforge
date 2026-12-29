@@ -26,9 +26,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Bac à sable Chromium
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          if [ -f /opt/google/chrome/chrome-sandbox ]; then
+            sudo chown root:root /opt/google/chrome/chrome-sandbox
+            sudo chmod 4755 /opt/google/chrome/chrome-sandbox
+          fi
+          helper=/usr/local/share/chromium/chrome-linux/chrome_sandbox
+          if [ -f "$helper" ]; then
+            sudo chown root:root "$helper"
+            sudo chmod 4755 "$helper"
+          fi
       - name: Test workspace
         env:
           DEVFORGE_TEST_PG: postgres://devforge:devforge@127.0.0.1:54329/postgres?sslmode=disable
+          DEVFORGE_CHROMIUM: /usr/bin/google-chrome
         run: cargo test --workspace
 
   web:
@@ -67,6 +81,8 @@ jobs:
         run: cargo test -p devforge-host
       - name: Compile serveur + agent hôte
         run: cargo build -p devforge-server -p devforge-host --release
+      - name: Compile l'agent
+        run: cargo check -p devforge-agent
       - name: Smoke init + serve de l’agent hôte
         shell: pwsh
         run: |

@@ -28,7 +28,7 @@ Les agents **agissent** : diagnostiquer → corriger (fichiers, env, deploy) →
 
 Les agents de projet et les bots assistant peuvent chercher sur le web (`web_search`) et ouvrir une page publique (`web_fetch`) : texte, HTML source, liste des CSS, JS et images liés. Les agents qui écrivent dans le projet, et le bot dédié d'une app, peuvent enregistrer ces fichiers avec `web_save`.
 
-Limites : HTTP(S) public uniquement ; adresses privées, locales et métadonnées cloud refusées ; pas d'identifiants envoyés ; taille et délai plafonnés. Pas de navigateur headless : le HTML initial est visible, le DOM après JavaScript ne l'est pas.
+Limites : HTTP(S) public uniquement ; adresses privées, locales et métadonnées cloud refusées ; pas d'identifiants envoyés ; taille et délai plafonnés. Sur l'installation Docker, `web_fetch` rend le DOM après JavaScript dans un conteneur Chromium séparé : utilisateur non privilégié, capacités retirées, bac à sable Chromium conservé, aucun montage de `/data` ni du socket Docker, racine en lecture seule, 512 Mo, 1 CPU, 256 processus. Ce conteneur est sur un réseau interne dont le pont n'a pas d'adresse IPv4 côté hôte, donc il ne joint ni le réseau local ni les services de l'hôte ; il ne sort que par un proxy qui réapplique les refus SSRF, y compris pour les websockets. Le proxy reste démarré à la demande (128 Mo). Sans Docker utilisable, un Chromium local n'est lancé que hors root et avec son bac à sable. Sinon, le HTML initial est renvoyé avec un message clair. Un seul rendu à la fois, 15 s, texte plafonné à 16 000 caractères, HTML plafonné à 2 Mo. Pas de profil ni de cookie. L'image gagne Chromium (environ quelques centaines de Mo).
 
 ## Skills
 

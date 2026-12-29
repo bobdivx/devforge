@@ -116,6 +116,43 @@ pub async fn web_fetch(raw: &str, include_html: bool, include_assets: bool) -> V
     .await
 }
 
+/// Comme `web_fetch`, puis rendu JavaScript si demandé ou si la page est une application JS.
+pub async fn web_fetch_rendered(
+    raw: &str,
+    include_html: bool,
+    include_assets: bool,
+    render: Option<bool>,
+) -> Value {
+    let mut base = web_fetch(raw, include_html, include_assets).await;
+    if base.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return base;
+    }
+    let spa = base.get("spa").and_then(|v| v.as_bool()).unwrap_or(false);
+    let want = render.unwrap_or(spa);
+    if !want {
+        return base;
+    }
+    match crate::browser::render_page(raw, false).await {
+        Ok(rendered) => {
+            base["rendered"] = json!(true);
+            if let Some(text) = rendered.get("text") {
+                base["text"] = text.clone();
+            }
+            if rendered.get("title").and_then(|v| v.as_str()).is_some() {
+                base["title"] = rendered["title"].clone();
+            }
+            base["javascript"] = rendered["javascript"].clone();
+            base["text_truncated"] = rendered["text_truncated"].clone();
+            base
+        }
+        Err(e) => {
+            base["rendered"] = json!(false);
+            base["javascript"] = json!(e);
+            base
+        }
+    }
+}
+
 pub async fn web_fetch_with(
     raw: &str,
     include_html: bool,
@@ -376,6 +413,16 @@ pub fn public_http_url(raw: &str) -> Option<String> {
     normalize_fetch_url(raw, false).ok().map(|u| u.to_string())
 }
 
+/// Résout l'hôte et refuse toute adresse privée, locale ou de métadonnées.
+pub async fn pin_public_target(
+    raw: &str,
+    allow_private: bool,
+) -> Result<(Url, Vec<SocketAddr>), String> {
+    let url = normalize_fetch_url(raw, allow_private)?;
+    let addrs = resolve_destination(&url, allow_private).await?;
+    Ok((url, addrs))
+}
+
 async fn resolve_destination(url: &Url, allow_private: bool) -> Result<Vec<SocketAddr>, String> {
     let host = url.host_str().ok_or_else(|| "Hôte manquant.".to_string())?;
     let port = url.port_or_known_default().unwrap_or(80);
@@ -514,7 +561,30 @@ fn ipv6_is_public(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return ipv4_is_public(v4);
     }
+    // NAT64 64:ff9b::/96 et 6to4 2002::/16 encapsulent une IPv4. Une IPv4 privée
+    // ainsi déguisée ne doit pas devenir une destination publique.
+    if segs[0] == 0x0064
+        && segs[1] == 0xff9b
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+    {
+        return ipv4_is_public(embedded_ipv4(segs[6], segs[7]));
+    }
+    if segs[0] == 0x2002 {
+        return ipv4_is_public(embedded_ipv4(segs[1], segs[2]));
+    }
     true
+}
+
+fn embedded_ipv4(hi: u16, lo: u16) -> Ipv4Addr {
+    Ipv4Addr::new(
+        (hi >> 8) as u8,
+        (hi & 0xff) as u8,
+        (lo >> 8) as u8,
+        (lo & 0xff) as u8,
+    )
 }
 
 pub fn html_to_text(html: &str) -> String {
@@ -1066,6 +1136,12 @@ mod tests {
         assert!(public_http_url("http://127.0.0.1/x").is_none());
         assert!(public_http_url("http://192.168.1.2/x").is_none());
         assert!(public_http_url("http://10.0.0.5/").is_none());
+        assert!(!ip_is_public("64:ff9b::192.168.1.1".parse().unwrap()));
+        assert!(!ip_is_public("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(!ip_is_public("2002:c0a8:0101::1".parse().unwrap()));
+        assert!(!ip_is_public("2002:0a00:0001::".parse().unwrap()));
+        assert!(ip_is_public("2002:0808:0808::1".parse().unwrap()));
+        assert!(ip_is_public("64:ff9b::808:808".parse().unwrap()));
         assert!(public_http_url("http://169.254.169.254/").is_none());
         assert!(public_http_url("http://[::1]/").is_none());
         assert!(public_http_url("file:///etc/passwd").is_none());

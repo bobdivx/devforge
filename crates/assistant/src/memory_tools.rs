@@ -225,12 +225,13 @@ pub fn builtin_definitions() -> Vec<ToolDefinition> {
         ),
         def(
             "web_fetch",
-            "Ouvre une page http(s) publique : texte, HTML source, et liste des CSS, JS et images liés. Pas de navigateur : le rendu après JavaScript n'est pas visible. Pour enregistrer dans une app, le bot dédié utilise web_save.",
+            "Ouvre une page http(s) publique : texte, HTML source, et liste des CSS, JS et images liés. Si la page dépend de JavaScript, un navigateur isolé la rend quand il est disponible ; sinon le HTML initial est renvoyé avec un message clair. Pour enregistrer dans une app, le bot dédié utilise web_save.",
             obj(
                 json!({
                     "url": {"type": "string"},
                     "include_html": {"type": "boolean"},
-                    "include_assets": {"type": "boolean"}
+                    "include_assets": {"type": "boolean"},
+                    "render": {"type": "boolean"}
                 }),
                 &["url"],
             ),

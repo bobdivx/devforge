@@ -47,7 +47,7 @@ impl Tool for WebFetchTool {
     }
     fn description(&self) -> &str {
         "Ouvre une page ou un fichier http(s) public. Renvoie le statut, le titre, le texte, le HTML source et la liste des CSS, JS et images liés. \
-         Pas de navigateur : le DOM après JavaScript n'est pas rendu. Adresses privées refusées. Pour enregistrer la page et ses fichiers dans le projet, utilise web_save."
+         Si la page est une application JavaScript, un navigateur isolé rend le DOM quand il est disponible. Adresses privées refusées. Pour enregistrer la page et ses fichiers dans le projet, utilise web_save."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -55,7 +55,8 @@ impl Tool for WebFetchTool {
             "properties": {
                 "url": {"type": "string"},
                 "include_html": {"type": "boolean", "description": "Inclure le HTML source (défaut true)"},
-                "include_assets": {"type": "boolean", "description": "Lister les CSS, JS et images liés (défaut true)"}
+                "include_assets": {"type": "boolean", "description": "Lister les CSS, JS et images liés (défaut true)"},
+                "render": {"type": "boolean", "description": "Exécuter JavaScript dans un navigateur isolé (défaut : seulement si la page est une application JS)"}
             },
             "required": ["url"]
         })
@@ -70,7 +71,8 @@ impl Tool for WebFetchTool {
             .get("include_assets")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        Ok(web::web_fetch(url, include_html, include_assets).await)
+        let render = arguments.get("render").and_then(|v| v.as_bool());
+        Ok(web::web_fetch_rendered(url, include_html, include_assets, render).await)
     }
 }
 

@@ -173,6 +173,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     paths::apply_install_layout();
 
+    // Conteneur proxy du navigateur : pas de base, pas de volume, uniquement le filtre SSRF.
+    if std::env::var("DEVFORGE_BROWSER_PROXY").ok().as_deref() == Some("1") {
+        if let Err(e) = devforge_agent::browser::serve_proxy().await {
+            eprintln!("proxy navigateur : {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if paths::is_packaged_app() {
         let port = listen_port();
         if endpoint_is_up(port).await {
@@ -181,6 +190,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
+
+    // Après le contrôle d'instance unique : ne pas retirer le rendu d'un processus déjà en vie.
+    devforge_agent::browser::cleanup_leftover_containers().await;
 
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:devforge.db?mode=rwc".into());
