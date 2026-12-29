@@ -81,6 +81,8 @@ jobs:
         run: cargo test -p devforge-host
       - name: Compile serveur + agent hôte
         run: cargo build -p devforge-server -p devforge-host --release
+      - name: Compile l'agent
+        run: cargo check -p devforge-agent
       - name: Smoke init + serve de l’agent hôte
         shell: pwsh
         run: |
