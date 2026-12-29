@@ -753,6 +753,48 @@ type SpeechRec = {
   onend: (() => void) | null;
 };
 
+function McpSecretCard({ ticket, label }: { ticket: string; label: string }) {
+  const [value, setValue] = useState('');
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(e: Event) {
+    e.preventDefault();
+    if (!value.trim()) return;
+    try {
+      await api.submitMcpSecret(ticket, { token: value.trim() });
+      setValue('');
+      setDone(true);
+      setError('');
+    } catch (err) {
+      setError(String((err as Error)?.message || err));
+    }
+  }
+  return (
+    <form class="mt-2 rounded-2xl bg-[var(--ab-card)] p-3" onSubmit={(e) => void submit(e)} data-df-mcp-secret={ticket}>
+      <p class="text-sm font-medium">{label}</p>
+      <p class="mt-1 text-sm text-[var(--ab-muted)]">Le secret n’entre pas dans la conversation ni dans le modèle.</p>
+      {done ? (
+        <p class="mt-2 text-sm">Connecteur enregistré.</p>
+      ) : (
+        <>
+          <input
+            type="password"
+            autocomplete="off"
+            class="mt-3 w-full rounded-xl bg-[var(--ab-field)] px-3 py-2 text-sm"
+            value={value}
+            onInput={(e) => setValue((e.target as HTMLInputElement).value)}
+            aria-label="Secret du connecteur"
+          />
+          <button type="submit" class="mt-2 rounded-full bg-zinc-200 px-4 py-2 text-sm font-medium text-zinc-900">
+            Enregistrer le secret
+          </button>
+        </>
+      )}
+      {error && <p class="mt-2 text-sm text-red-400">{error}</p>}
+    </form>
+  );
+}
+
 function MessageBubble({
   message,
   onChoose,
@@ -765,6 +807,7 @@ function MessageBubble({
   const pending = message.role === 'assistant' ? pendingApproval(message.tool_calls) : null;
   const choice = message.cards?.find((card) => card.kind === 'choice' && (card.options || []).length >= 2);
   const connect = message.cards?.find((card) => card.kind === 'connect_mcp');
+  const secret = message.cards?.find((card) => card.kind === 'mcp_secret' && card.ticket);
   const mine = message.role === 'user';
   return (
     <div class={cn('df-bubble max-w-[92%]', mine ? 'self-end' : 'self-start')}>
@@ -780,6 +823,7 @@ function MessageBubble({
         </div>
       )}
       {connect && <ConnectMcpCard card={connect} />}
+      {secret?.ticket && <McpSecretCard ticket={secret.ticket} label={secret.label || 'Saisir le secret'} />}
       {choice && (
         <div class="mt-2 rounded-2xl bg-[var(--ab-card)] p-3">
           <p class="text-sm">{choice.prompt}</p>

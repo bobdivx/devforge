@@ -23,6 +23,7 @@ pub struct BotScopeRow {
 pub fn definitions(scope: BotScope) -> Vec<ToolDefinition> {
     let mut tools = definitions_for(scope);
     tools.extend(crate::assistant_skills::definitions());
+    tools.extend(crate::assistant_mcp_install::definitions());
     tools
 }
 

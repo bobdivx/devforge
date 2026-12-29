@@ -3324,6 +3324,11 @@ export const api = {
         : `/skills/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),
+  submitMcpSecret: (ticket: string, secrets: Record<string, string>) =>
+    request<{ ok: boolean; server_id?: string; name?: string }>(`/mcp/secret-tickets/${encodeURIComponent(ticket)}`, {
+      method: 'POST',
+      body: JSON.stringify({ secrets }),
+    }),
   decideSkill: (id: string, approve: boolean) =>
     request<{ ok: boolean; approved: boolean }>(`/skill-approvals/${encodeURIComponent(id)}`, {
       method: 'POST',

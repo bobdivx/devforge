@@ -384,6 +384,13 @@ class AssistantViewModel(private val graph: AppGraph) : ViewModel() {
 
     suspend fun fileBytes(id: String): ByteArray = graph.api.assistantFile(id)
 
+    fun submitSecret(ticket: String, token: String) {
+        viewModelScope.launch {
+            runCatching { graph.api.submitMcpSecret(ticket, token) }
+                .onFailure { e -> _state.update { it.copy(notice = assistantErrorMessage(e, "Secret refusé.")) } }
+        }
+    }
+
     fun decide(id: String, approve: Boolean) {
         val thread = _state.value.home?.thread?.id
         viewModelScope.launch {
@@ -567,6 +574,7 @@ fun AssistantScreen(
     state: AssistantUiState,
     onSend: (String) -> Unit,
     onDecide: (String, Boolean) -> Unit,
+    onSecret: (String, String) -> Unit = { _, _ -> },
     onNewThread: () -> Unit,
     onSaveRoutine: (String?, String, String, String, String) -> Unit,
     onEnabled: (AssistantRoutine, Boolean) -> Unit,
@@ -643,6 +651,7 @@ fun AssistantScreen(
                 state = state,
                 onSend = onSend,
                 onDecide = onDecide,
+                onSecret = onSecret,
                 onUpload = onUpload,
                 onRemovePending = onRemovePending,
                 onRename = onRename,

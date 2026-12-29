@@ -425,6 +425,14 @@ class ApiClient(
         return send("DELETE", "/skills/${enc(id)}$q", buildJsonObject { }, MemoryOk.serializer())
     }
 
+    suspend fun submitMcpSecret(ticket: String, token: String): MemoryOk =
+        send(
+            "POST",
+            "/mcp/secret-tickets/${enc(ticket)}",
+            buildJsonObject { put("secrets", buildJsonObject { put("token", token) }) },
+            MemoryOk.serializer(),
+        )
+
     suspend fun decideSkill(id: String, approve: Boolean): SkillDecision =
         send("POST", "/skill-approvals/${enc(id)}", buildJsonObject { put("approve", approve) }, SkillDecision.serializer())
 

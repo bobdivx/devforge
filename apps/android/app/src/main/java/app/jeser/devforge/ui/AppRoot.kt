@@ -426,6 +426,7 @@ private fun AssistantRoute(
         state = state,
         onSend = vm::send,
         onDecide = vm::decide,
+        onSecret = vm::submitSecret,
         onNewThread = vm::newThread,
         onSaveRoutine = vm::saveRoutine,
         onEnabled = vm::setEnabled,

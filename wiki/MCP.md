@@ -65,7 +65,9 @@ Page **MCP** (`/app/mcp`) :
 Isolation stdio : argv direct (jamais `sh -c`), `env_clear()` + PATH/HOME minimaux, secrets `env` masqués comme les autres secrets MCP. Si Docker est disponible, `npx` / `uvx` / `node` / `python3` et les images MCP tournent dans un conteneur éphémère (`--rm`, `--cap-drop=ALL`, `no-new-privileges`, 512 Mo, 1 CPU, pas de montage hôte). Sinon, processus local isolé. Variable `DEVFORGE_MCP_STDIO_ISOLATION=auto|docker|local`.
 
 Outils agent : `mcp_list_servers`, `mcp_list_remote_tools`, `mcp_call_tool`.
-L’assistant personnel appelle tous les serveurs MCP activés (distants ou stdio). Si un service manque, il peut afficher une carte `connect_mcp` vers `/app/mcp`.
+L’assistant personnel appelle tous les serveurs MCP activés (distants ou stdio). Il peut sonder une URL (`mcp_probe`) et installer un connecteur distant ou stdio (`mcp_install`) après la carte de confirmation. Un jeton ne se colle pas dans le chat : un champ sécurisé l’envoie hors conversation. OAuth : l’utilisateur se connecte comme aujourd’hui, depuis MCP. Si un service manque, le bot peut aussi afficher une carte `connect_mcp` vers `/app/mcp`.
+
+Les agents de projet : le coordinateur et les workers utilisaient déjà MCP. Deploy, réparation et ops peuvent maintenant lister et appeler les connecteurs (les écritures GitHub restent soumises à validation). Le reviewer peut seulement lister. Les rôles de surveillance (runner, actions, crons) restent sans MCP : ils tournent sans personne devant l’écran.
 
 Sans MCP GitHub, `create_github_repo` échoue avec un hint vers Settings → MCP.
 

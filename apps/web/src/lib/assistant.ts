@@ -37,6 +37,7 @@ export type AssistantCard = {
   url?: string;
   label?: string;
   href?: string;
+  ticket?: string;
 };
 
 export type AssistantActivity = {

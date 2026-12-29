@@ -95,6 +95,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/mcp/catalog", get(list_catalog))
         .route("/api/v1/mcp/probe", post(probe_mcp_url))
         .route("/api/v1/mcp/import", post(import_mcp_json))
+        .route("/api/v1/mcp/secret-tickets/{id}", post(complete_secret_ticket))
         .route(
             "/api/v1/mcp/servers",
             get(list_mcp_servers).post(upsert_mcp_server),
@@ -2155,7 +2156,7 @@ async fn oauth_client_metadata(
     Ok(Json(devforge_mcp::cimd_document(&app_url, Some(&logo))))
 }
 
-async fn persist_mcp(
+pub(crate) async fn persist_mcp(
     state: &AppState,
     cfg: &devforge_mcp::McpServerConfig,
 ) -> Result<(), ApiError> {
@@ -2226,6 +2227,31 @@ async fn persist_mcp(
     .await
     .map_err(ApiError::from)?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct SecretTicketBody {
+    #[serde(default)]
+    secrets: HashMap<String, String>,
+}
+
+async fn complete_secret_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SecretTicketBody>,
+) -> Result<Json<Value>, ApiError> {
+    let (user, team) = crate::auth_routes::current_workspace(&state, &headers)
+        .await
+        .map_err(ApiError::from_auth)?;
+    let ticket = crate::assistant_mcp_install::load_ticket(&id).map_err(ApiError::message)?;
+    if ticket.workspace != team.uuid {
+        return Err(ApiError::not_found("ticket"));
+    }
+    let result = crate::assistant_mcp_install::complete_ticket(&state, &user.uuid, &id, body.secrets)
+        .await
+        .map_err(ApiError::message)?;
+    Ok(Json(result))
 }
 
 #[derive(sqlx::FromRow)]
