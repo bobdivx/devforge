@@ -64,6 +64,7 @@ Name: "autostart"; Description: "{cm:Autostart}"; GroupDescription: "{cm:ExtraIc
 
 [Files]
 Source: "{#Stage}\devforge-server.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\devforge-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\devforge.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\web\*"; DestDir: "{app}\web"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#Stage}\templates\*"; DestDir: "{app}\templates"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -75,7 +76,10 @@ Name: "{autodesktop}\DevForge"; Filename: "{app}\devforge-server.exe"; IconFilen
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DevForge"; ValueData: """{app}\devforge-server.exe"" --background"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DevForgeHost"; ValueData: """{app}\devforge-host.exe"" serve --config ""{app}\data\host\config.json"""; Flags: uninsdeletevalue
 
 [Run]
+Filename: "{app}\devforge-host.exe"; Parameters: "init --config ""{app}\data\host\config.json"" --socket ""\\.\pipe\devforge-host"" --token-file ""{app}\data\host\token"" --allow ""{%USERPROFILE}"""; Flags: runhidden waituntilterminated
+Filename: "{app}\devforge-host.exe"; Parameters: "serve --config ""{app}\data\host\config.json"""; Flags: nowait runhidden
 Filename: "{app}\devforge-server.exe"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\devforge-server.exe"; Flags: nowait skipifnotsilent

@@ -969,11 +969,13 @@ name = "devforge-host"
 version = "2.0.307"
 dependencies = [
  "axum",
+ "getrandom 0.2.17",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

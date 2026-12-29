@@ -115,6 +115,18 @@ pub fn apply_install_layout() {
     if templates.is_dir() {
         set_if_unset("DEVFORGE_TEMPLATES_DIR", &templates.to_string_lossy());
     }
+    #[cfg(windows)]
+    {
+        set_if_unset("DEVFORGE_HOST_SOCKET", r"\\.\pipe\devforge-host");
+        set_if_unset(
+            "DEVFORGE_HOST_TOKEN_FILE",
+            &data.join("host").join("token").to_string_lossy(),
+        );
+        set_if_unset(
+            "DEVFORGE_HOST_CONFIG",
+            &data.join("host").join("config.json").to_string_lossy(),
+        );
+    }
     set_if_unset("DEVFORGE_UPDATE_MODE", "binary");
     tracing::info!(
         resources = %resources.display(),

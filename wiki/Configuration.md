@@ -39,8 +39,8 @@ Sans SSH : executor **local** (Docker de la machine). Cet exécuteur sert aux d�
 
 | Variable | Défaut | Rôle |
 |----------|--------|------|
-| `DEVFORGE_HOST_SOCKET` | `/data/host/host.sock` en Docker ; `~/.local/share/devforge-host/host.sock` sinon | Socket Unix de `devforge-host` |
-| `DEVFORGE_HOST_TOKEN_FILE` | `token` à côté du socket | Jeton local, jamais journalisé |
+| `DEVFORGE_HOST_SOCKET` | `/data/host/host.sock` en Docker ; `~/.local/share/devforge-host/host.sock` sinon ; `\\.\pipe\devforge-host` sous Windows | Canal local de `devforge-host` (socket Unix ou named pipe) |
+| `DEVFORGE_HOST_TOKEN_FILE` | `token` à côté du socket ; `{data}\host\token` sous Windows | Jeton local, jamais journalisé |
 
 Installation : [[Accès hôte des bots|Acces-hote]].
 

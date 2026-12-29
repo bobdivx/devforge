@@ -1,9 +1,9 @@
+use crate::ipc;
 use crate::ops::{HostOp, HostReply};
 use crate::paths::{discover_socket, token_path_for};
 use crate::read_token;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 
 #[derive(Debug, Clone)]
 pub struct HostEndpoint {
@@ -40,9 +40,7 @@ pub async fn call(endpoint: &HostEndpoint, op: &HostOp) -> Result<HostReply, Str
 
 pub async fn call_at(socket: &Path, token: &str, op: &HostOp) -> Result<HostReply, String> {
     let body = serde_json::to_vec(op).map_err(|e| e.to_string())?;
-    let mut stream = UnixStream::connect(socket)
-        .await
-        .map_err(|e| format!("Connexion à l'agent hôte impossible : {e}"))?;
+    let mut stream = ipc::connect(socket).await?;
     let header = format!(
         "POST /v1/op HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
