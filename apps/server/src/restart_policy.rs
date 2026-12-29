@@ -60,24 +60,51 @@ pub fn safe_container_name(name: &str) -> bool {
 pub fn reconcile_script(items: &[RestartItem]) -> String {
     let mut s = format!(
         "set +e\n\
+docker info >/dev/null 2>&1 || exit 0\n\
 fix() {{\n\
   n=\"$1\"\n\
   want=\"$2\"\n\
+  ids=$(docker ps -a --filter \"name=^${{n}}$\" --format '{{{{.ID}}}}' 2>/dev/null) || return 0\n\
+  if [ -z \"$ids\" ]; then\n\
+    if [ \"$want\" = \"1\" ]; then\n\
+      cand=\"$n-new\"\n\
+      cids=$(docker ps -a --filter \"name=^${{cand}}$\" --format '{{{{.ID}}}}' 2>/dev/null) || return 0\n\
+      if [ -n \"$cids\" ]; then\n\
+        docker update --restart={POLICY} \"$cand\" >/dev/null 2>&1 || true\n\
+        crun=$(docker inspect -f '{{{{.State.Running}}}}' \"$cand\" 2>/dev/null) || return 0\n\
+        if [ \"$crun\" != \"true\" ]; then\n\
+          docker start \"$cand\" >/dev/null 2>&1 && echo \"started $cand\" || true\n\
+        fi\n\
+      fi\n\
+    fi\n\
+    return 0\n\
+  fi\n\
   pol=$(docker inspect -f '{{{{.HostConfig.RestartPolicy.Name}}}}' \"$n\" 2>/dev/null) || return 0\n\
   if [ \"$pol\" != \"{POLICY}\" ]; then\n\
     docker update --restart={POLICY} \"$n\" >/dev/null 2>&1 || true\n\
     echo \"policy $n\"\n\
   fi\n\
   if [ \"$want\" = \"1\" ]; then\n\
-    run=$(docker inspect -f '{{{{.State.Running}}}}' \"$n\" 2>/dev/null || echo false)\n\
+    run=$(docker inspect -f '{{{{.State.Running}}}}' \"$n\" 2>/dev/null) || return 0\n\
     if [ \"$run\" != \"true\" ]; then\n\
+      cids=$(docker ps -a --filter \"name=^${{n}}-new$\" --format '{{{{.ID}}}}' 2>/dev/null) || return 0\n\
+      if [ -n \"$cids\" ]; then\n\
+        candrun=$(docker inspect -f '{{{{.State.Running}}}}' \"$n-new\" 2>/dev/null) || return 0\n\
+        if [ \"$candrun\" = \"true\" ]; then\n\
+          echo \"skip $n ($n-new actif)\"\n\
+          return 0\n\
+        fi\n\
+      fi\n\
       docker start \"$n\" >/dev/null 2>&1 && echo \"started $n\" || true\n\
     fi\n\
   fi\n\
 }}\n"
     );
     for item in items {
-        if !safe_container_name(&item.name) || item.name.ends_with("-new") {
+        if !safe_container_name(&item.name)
+            || item.name.ends_with("-new")
+            || item.name.ends_with("-retired")
+        {
             continue;
         }
         let want = if item.should_run { "1" } else { "0" };
@@ -109,7 +136,7 @@ fn remember(
     name: &str,
     should_run: bool,
 ) {
-    if !safe_container_name(name) || name.ends_with("-new") {
+    if !safe_container_name(name) || name.ends_with("-new") || name.ends_with("-retired") {
         return;
     }
     let sid = {
@@ -341,14 +368,46 @@ mod tests {
                 name: "df-abcdef123456-new".into(),
                 should_run: true,
             },
+            RestartItem {
+                name: "df-abcdef123456-retired".into(),
+                should_run: true,
+            },
         ]);
         assert!(script.contains("unless-stopped"));
         assert!(script.contains("docker start"));
         assert!(script.contains("fix df-abcdef123456 1"));
         assert!(script.contains("fix df-stopped0001 0"));
         assert!(!script.contains("df-evil"));
-        assert!(!script.contains("df-abcdef123456-new"));
+        assert!(!script.contains("fix df-abcdef123456-new"));
+        assert!(!script.contains("fix df-abcdef123456-retired"));
         assert!(script.contains("devforge-sso-*"));
         assert!(script.contains("devforge-keeper"));
+        assert!(script.contains("skip $n ($n-new actif)"));
+        assert!(script.contains("started $cand"));
+        assert!(script.contains("docker info"));
+        assert!(!script.contains("|| echo false"));
+    }
+
+    #[test]
+    fn does_not_revive_canonical_while_candidate_is_running() {
+        let script = reconcile_script(&[RestartItem {
+            name: "df-02792add-bf8".into(),
+            should_run: true,
+        }]);
+        assert!(script.contains("candrun=$(docker inspect -f '{{.State.Running}}' \"$n-new\""));
+        assert!(script.contains("skip $n ($n-new actif)"));
+        assert!(script.contains("docker start \"$n\""));
+        assert!(script.contains("|| return 0"));
+    }
+
+    #[test]
+    fn starts_live_candidate_when_canonical_name_is_missing() {
+        let script = reconcile_script(&[RestartItem {
+            name: "df-pv2a8e9b75c9".into(),
+            should_run: true,
+        }]);
+        assert!(script.contains("cand=\"$n-new\""));
+        assert!(script.contains("docker start \"$cand\""));
+        assert!(script.contains("fix df-pv2a8e9b75c9 1"));
     }
 }

@@ -124,14 +124,64 @@ fn arg(args: &Value, key: &str) -> String {
 }
 
 pub fn rejects_secret_args(args: &Value) -> bool {
-    let Some(obj) = args.as_object() else {
-        return false;
-    };
-    obj.iter().any(|(k, v)| {
-        let key = k.to_ascii_lowercase();
-        SECRET_KEYS.iter().any(|s| key.contains(s))
-            || v.as_str().is_some_and(|s| looks_like_secret(s))
-    })
+    value_contains_secret(args)
+}
+
+fn value_contains_secret(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj.iter().any(|(k, v)| {
+            let key = k.to_ascii_lowercase();
+            SECRET_KEYS.iter().any(|s| key.contains(s)) || value_contains_secret(v)
+        }),
+        Value::Array(items) => {
+            let mut expect_secret_value = false;
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    if expect_secret_value && !text.starts_with('-') {
+                        return true;
+                    }
+                    if arg_contains_secret(text) {
+                        return true;
+                    }
+                    expect_secret_value = is_secret_flag(text);
+                } else if value_contains_secret(item) {
+                    return true;
+                } else {
+                    expect_secret_value = false;
+                }
+            }
+            false
+        }
+        Value::String(text) => looks_like_secret(text),
+        _ => false,
+    }
+}
+
+fn is_secret_flag(raw: &str) -> bool {
+    let flag = raw.trim().trim_start_matches('-').to_ascii_lowercase();
+    let flag = flag.split('=').next().unwrap_or("");
+    SECRET_KEYS
+        .iter()
+        .any(|s| flag == *s || flag.replace('_', "-") == s.replace('_', "-"))
+}
+
+fn arg_contains_secret(raw: &str) -> bool {
+    let text = raw.trim();
+    if looks_like_secret(text) {
+        return true;
+    }
+    if let Some((flag, value)) = text.split_once('=') {
+        if !value.trim().is_empty() && is_secret_flag(flag) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 401/403 sans découverte OAuth : le connecteur s'installe via le champ secret.
+/// Les autres échecs de sonde restent des erreurs.
+pub fn remote_probe_is_hard_failure(probed: &devforge_mcp::ProbeResult) -> bool {
+    !probed.ok && probed.auth_mode != "oauth" && probed.auth_mode != "bearer_or_headers"
 }
 
 fn looks_like_secret(s: &str) -> bool {
@@ -208,14 +258,32 @@ async fn install(
         .unwrap_or_default();
 
     if !command.is_empty() || !docker_image.is_empty() {
-        return install_stdio(state, user, workspace, thread_id, &name, &command, cmd_args, &docker_image)
-            .await;
+        return install_stdio(
+            state,
+            user,
+            workspace,
+            thread_id,
+            &name,
+            &command,
+            cmd_args,
+            &docker_image,
+        )
+        .await;
     }
     if url.is_empty() {
         return json!({"ok": false, "error": "Indique une URL, ou une commande stdio."});
     }
-    let probed = devforge_mcp::probe_remote(&url, HashMap::new(), if transport.is_empty() { None } else { Some(transport.as_str()) }).await;
-    if !probed.ok && probed.auth_mode != "oauth" {
+    let probed = devforge_mcp::probe_remote(
+        &url,
+        HashMap::new(),
+        if transport.is_empty() {
+            None
+        } else {
+            Some(transport.as_str())
+        },
+    )
+    .await;
+    if remote_probe_is_hard_failure(&probed) {
         return json!({"ok": false, "error": probed.message, "auth_mode": probed.auth_mode});
     }
     if probed.auth_mode == "oauth" {
@@ -227,7 +295,11 @@ async fn install(
                 url: probed.url.clone(),
                 enabled: true,
                 workspace_uuid: workspace.to_string(),
-                transport: if probed.transport.is_empty() { "auto".into() } else { probed.transport.clone() },
+                transport: if probed.transport.is_empty() {
+                    "auto".into()
+                } else {
+                    probed.transport.clone()
+                },
                 ..Default::default()
             },
         )
@@ -253,7 +325,11 @@ async fn install(
                 url: probed.url,
                 enabled: true,
                 workspace_uuid: workspace.to_string(),
-                transport: if probed.transport.is_empty() { "auto".into() } else { probed.transport },
+                transport: if probed.transport.is_empty() {
+                    "auto".into()
+                } else {
+                    probed.transport
+                },
                 ..Default::default()
             },
         )
@@ -290,9 +366,17 @@ async fn install_stdio(
     let cfg = McpServerConfig {
         name: name.to_string(),
         transport: "stdio".into(),
-        command: if command.is_empty() { None } else { Some(command.to_string()) },
+        command: if command.is_empty() {
+            None
+        } else {
+            Some(command.to_string())
+        },
         args: args.clone(),
-        docker_image: if docker_image.is_empty() { None } else { Some(docker_image.to_string()) },
+        docker_image: if docker_image.is_empty() {
+            None
+        } else {
+            Some(docker_image.to_string())
+        },
         enabled: true,
         workspace_uuid: workspace.to_string(),
         ..Default::default()
@@ -399,7 +483,11 @@ pub async fn complete_ticket(
             continue;
         }
         if k == "token" || k == "api_key" || k == "authorization" {
-            let bearer = if v.starts_with("Bearer ") { v.clone() } else { format!("Bearer {v}") };
+            let bearer = if v.starts_with("Bearer ") {
+                v.clone()
+            } else {
+                format!("Bearer {v}")
+            };
             headers.insert("Authorization".into(), bearer);
             stored.insert("api_token".into(), v);
         } else {
@@ -423,10 +511,22 @@ pub async fn complete_ticket(
         headers,
         secrets: stored,
         workspace_uuid: ticket.workspace.clone(),
-        transport: if ticket.transport.is_empty() { "auto".into() } else { ticket.transport.clone() },
-        command: if ticket.command.is_empty() { None } else { Some(ticket.command.clone()) },
+        transport: if ticket.transport.is_empty() {
+            "auto".into()
+        } else {
+            ticket.transport.clone()
+        },
+        command: if ticket.command.is_empty() {
+            None
+        } else {
+            Some(ticket.command.clone())
+        },
         args: ticket.args.clone(),
-        docker_image: if ticket.docker_image.is_empty() { None } else { Some(ticket.docker_image.clone()) },
+        docker_image: if ticket.docker_image.is_empty() {
+            None
+        } else {
+            Some(ticket.docker_image.clone())
+        },
         ..Default::default()
     };
     let id = save_server(state, &ticket.workspace, cfg).await?;
@@ -440,8 +540,108 @@ mod tests {
 
     #[test]
     fn secret_args_are_rejected_and_plain_url_is_not() {
-        assert!(rejects_secret_args(&json!({"url": "https://mcp.example", "token": "abc"})));
-        assert!(rejects_secret_args(&json!({"url": "https://mcp.example", "note": "Bearer abcdefghijklmnopqrstuvwxyz"})));
-        assert!(!rejects_secret_args(&json!({"name": "X", "url": "https://api.x.com/mcp"})));
+        assert!(rejects_secret_args(
+            &json!({"url": "https://mcp.example", "token": "abc"})
+        ));
+        assert!(rejects_secret_args(
+            &json!({"url": "https://mcp.example", "note": "Bearer abcdefghijklmnopqrstuvwxyz"})
+        ));
+        assert!(!rejects_secret_args(
+            &json!({"name": "X", "url": "https://api.x.com/mcp"})
+        ));
+        assert!(rejects_secret_args(&json!({
+            "name": "local",
+            "command": "npx",
+            "args": ["-y", "pkg", "--token=super-secret-value"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "name": "local",
+            "command": "npx",
+            "args": ["--api-key", "abcd1234"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "command": "node",
+            "args": ["server.js", "ghp_abcdefghijklmnopqrstuvwxyz"]
+        })));
+        assert!(rejects_secret_args(&json!({
+            "headers": {"Authorization": "Bearer abc"}
+        })));
+        assert!(!rejects_secret_args(&json!({
+            "name": "local",
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp/projet"]
+        })));
+        assert!(!rejects_secret_args(&json!({
+            "command": "uvx",
+            "args": ["mcp-server", "--port", "3000", "--verbose"]
+        })));
+    }
+
+    #[test]
+    fn unauthorized_without_oauth_is_not_a_hard_failure() {
+        let bearer = devforge_mcp::ProbeResult {
+            ok: false,
+            auth_mode: "bearer_or_headers".into(),
+            message: "Authentification requise.".into(),
+            ..Default::default()
+        };
+        assert!(!remote_probe_is_hard_failure(&bearer));
+        let broken = devforge_mcp::ProbeResult {
+            ok: false,
+            auth_mode: "none".into(),
+            message: "Délai dépassé.".into(),
+            ..Default::default()
+        };
+        assert!(remote_probe_is_hard_failure(&broken));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_remote_without_oauth_reaches_secret_ticket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}/mcp");
+        let probed = devforge_mcp::probe_remote(&url, HashMap::new(), None).await;
+        assert!(!probed.ok, "{probed:?}");
+        assert_eq!(probed.auth_mode, "bearer_or_headers", "{probed:?}");
+        assert!(
+            !remote_probe_is_hard_failure(&probed),
+            "un 401 sans OAuth doit ouvrir le ticket secret"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("devforge-mcp-ticket-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("DEVFORGE_DATA_DIR", &dir);
+        let ticket = secret_ticket(
+            "user",
+            "ws",
+            "thread-secret",
+            "Demo",
+            &probed.url,
+            &probed.transport,
+            "",
+            Vec::new(),
+            "",
+            vec!["token".into()],
+        );
+        assert_eq!(ticket["kind"], "mcp_secret");
+        assert_eq!(ticket["needs_user_action"], true);
+        let id = ticket["ticket"].as_str().unwrap();
+        assert!(dir.join("mcp-tickets").join(format!("{id}.json")).is_file());
+        let card = take_card("thread-secret").expect("carte mcp_secret");
+        assert_eq!(card["kind"], "mcp_secret");
     }
 }

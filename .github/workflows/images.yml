@@ -119,13 +119,14 @@ jobs:
           name: web-dist
           path: web-dist
       - name: Build
-        run: cargo build -p devforge-server --release
+        run: cargo build -p devforge-server -p devforge-host --release
       - name: Préparer les fichiers
         shell: pwsh
         run: |
           $stage = Join-Path $pwd "dist\windows-stage"
           New-Item -ItemType Directory -Force -Path "$stage\web","$stage\templates" | Out-Null
           Copy-Item "target\release\devforge-server.exe" "$stage\devforge-server.exe"
+          Copy-Item "target\release\devforge-host.exe" "$stage\devforge-host.exe"
           Copy-Item "deploy\windows\devforge.ico" "$stage\devforge.ico"
           Copy-Item "web-dist\*" "$stage\web" -Recurse -Force
           Copy-Item "crates\templates\*" "$stage\templates" -Recurse -Force

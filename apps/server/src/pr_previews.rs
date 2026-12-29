@@ -857,7 +857,10 @@ async fn run_preview_deploy(
         .await;
         if !superseded.is_empty() {
             let server = project.server_id.as_deref().unwrap_or("default");
-            state.deploy.abort_in_flight_swap(&instance, server).await;
+            state
+                .deploy
+                .abort_in_flight_swap(&instance, server, true)
+                .await;
         }
     }
     let pat: Option<String> =
@@ -948,7 +951,7 @@ async fn run_preview_deploy(
         crate::deploy_queue::SlotOutcome::Cancelled => {
             state
                 .deploy
-                .abort_in_flight_swap(&instance, &server_id)
+                .abort_in_flight_swap(&instance, &server_id, true)
                 .await;
             DeployRunOutcome {
                 result: devforge_deploy::DeployResult {
