@@ -20,6 +20,7 @@ mod publish;
 mod routines;
 mod sdd;
 mod security;
+mod skills;
 mod sync_workdir;
 mod tests;
 mod web;
@@ -58,6 +59,10 @@ pub use routines::{
 };
 pub use sdd::SddLoopTool;
 pub use security::ReviewProjectSecurityTool;
+pub use skills::{
+    CreateSkillTool, EditSkillTool, InstallSkillTool, ListSkillsTool, LoadSkillTool,
+    RemoveSkillTool, SKILL_IDENTITY_ARGS,
+};
 pub use sync_workdir::SyncWorkdirToGitHubTool;
 pub use tests::RunApplicationTestsTool;
 pub use web::{WebFetchTool, WebSaveTool, WebSearchTool};

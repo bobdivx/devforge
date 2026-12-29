@@ -54,6 +54,8 @@ const LOCAL_READ: &[&str] = &[
     "run_application_tests",
     "review_project_security",
     "list_nodes",
+    "list_skills",
+    "load_skill",
 ];
 
 /// Outils locaux qui écrivent, effacent ou lancent quelque chose.
@@ -79,6 +81,10 @@ const LOCAL_WRITE: &[&str] = &[
     "node_mkdir",
     "node_move",
     "node_delete",
+    "install_skill",
+    "create_skill",
+    "edit_skill",
+    "remove_skill",
 ];
 
 fn tokens(name: &str) -> Vec<String> {
@@ -202,6 +208,10 @@ pub fn approval_message(tool: &str, args: &Value) -> String {
         "write_project_file" => "écrire un fichier".to_string(),
         "run_workdir_command" => "exécuter une commande".to_string(),
         "mcp_call_tool" => format!("appeler {label}"),
+        "install_skill" => "installer un skill (contenu non fiable)".to_string(),
+        "create_skill" => "créer un skill".to_string(),
+        "edit_skill" => "modifier un skill".to_string(),
+        "remove_skill" => "retirer un skill".to_string(),
         _ => format!("exécuter {label}"),
     };
     format!(

@@ -19,6 +19,7 @@
 - [[Domaines et Traefik|Domaines-et-Traefik]]
 - [[Variables projet|Variables-projet]]
 - [[MCP]]
+- [[Skills]]
 - [[Runners]]
 - [[Stockage et sauvegardes|Stockage-et-sauvegardes]]
 - [[Mises à jour|Mises-a-jour]]

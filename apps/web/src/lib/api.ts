@@ -3277,6 +3277,58 @@ export const api = {
   proxyRestart: () => request<{ ok: boolean; container: string; message: string; output: string }>('/system/proxy/restart', { method: 'POST', body: '{}' }),
   proxyEnsure: () => request<{ ok: boolean; status: string; container: string; message: string }>('/system/proxy/ensure', { method: 'POST', body: '{}' }),
   systemHealth: () => request<SystemHealth>('/system/health'),
+
+  skills: (projectUuid?: string) =>
+    request<{
+      data: {
+        skills: Array<{
+          id: string;
+          name: string;
+          description: string;
+          scope: string;
+          project_uuid?: string | null;
+          source?: string | null;
+        }>;
+        pending: Array<{ id: string; project_uuid: string; action: string; summary: string }>;
+      };
+    }>(projectUuid ? `/skills?project_uuid=${encodeURIComponent(projectUuid)}` : '/skills'),
+  skill: (id: string, projectUuid?: string) =>
+    request<{
+      data: {
+        id: string;
+        name: string;
+        description: string;
+        scope: string;
+        project_uuid?: string | null;
+        source?: string | null;
+        body: string;
+      };
+    }>(
+      projectUuid
+        ? `/skills/${encodeURIComponent(id)}?project_uuid=${encodeURIComponent(projectUuid)}`
+        : `/skills/${encodeURIComponent(id)}`,
+    ),
+  saveSkill: (body: {
+    id?: string;
+    name?: string;
+    description?: string;
+    body?: string;
+    markdown?: string;
+    url?: string;
+    project_uuid?: string;
+  }) => request<{ data: { id: string; name: string } }>('/skills', { method: 'POST', body: JSON.stringify(body) }),
+  deleteSkill: (id: string, projectUuid?: string) =>
+    request<{ ok: boolean }>(
+      projectUuid
+        ? `/skills/${encodeURIComponent(id)}?project_uuid=${encodeURIComponent(projectUuid)}`
+        : `/skills/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  decideSkill: (id: string, approve: boolean) =>
+    request<{ ok: boolean; approved: boolean }>(`/skill-approvals/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: JSON.stringify({ approve }),
+    }),
 };
 
 export type WorkerLinkState = 'unknown' | 'ok' | 'down';

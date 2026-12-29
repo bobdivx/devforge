@@ -21,7 +21,9 @@ pub struct BotScopeRow {
 }
 
 pub fn definitions(scope: BotScope) -> Vec<ToolDefinition> {
-    definitions_for(scope)
+    let mut tools = definitions_for(scope);
+    tools.extend(crate::assistant_skills::definitions());
+    tools
 }
 
 pub async fn load_scope(state: &AppState, user: &str, bot_id: &str) -> BotScopeRow {

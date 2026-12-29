@@ -249,6 +249,7 @@ fun SettingsScreen(
     onOpenMemory: () -> Unit = {},
     onOpenReceipts: () -> Unit = {},
     onOpenWatches: () -> Unit = {},
+    onOpenSkills: () -> Unit = {},
 ) {
     var confirmOut by remember { mutableStateOf(false) }
     TabScaffold("Réglages") { padding ->
@@ -295,6 +296,19 @@ fun SettingsScreen(
                         }
                     }
                     Text("Déploiements suivis ~toutes les 20 s ; alertes ~toutes les 15 min, sans service tiers.", color = DfColors.InkFaint, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp))
+                }
+            }
+            item(key = "skills") {
+                SectionTitle("Skills")
+                Card(onClick = onOpenSkills) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text("📘", fontSize = 24.sp)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            Text("Consignes réutilisables", fontWeight = FontWeight.Medium)
+                            Text("Les agents les chargent seulement quand une tâche en a besoin.", color = DfColors.InkMuted, fontSize = 13.sp)
+                        }
+                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Ouvrir les skills", tint = DfColors.InkFaint)
+                    }
                 }
             }
             item(key = "memory") {

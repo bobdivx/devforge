@@ -13,6 +13,7 @@ mod assistant_live;
 mod assistant_mcp;
 #[cfg(test)]
 mod assistant_mcp_tests;
+mod assistant_skills;
 mod assistant_web;
 mod auth_routes;
 mod auto_deploy;
@@ -45,10 +46,10 @@ mod github_checks;
 mod github_migration;
 mod github_repos;
 mod grok_bot;
-mod host_access;
 #[cfg(test)]
 mod grok_bot_tests;
 mod group_routes;
+mod host_access;
 mod infra_routes;
 mod infra_sqlite;
 mod kube_routes;
@@ -86,6 +87,7 @@ mod runner_routes;
 mod runner_store;
 mod secret_box;
 mod security;
+mod skill_routes;
 mod spec_routes;
 mod sso;
 mod sso_routes;
@@ -437,6 +439,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(run_routes::router())
         .merge(receipts::router())
         .merge(playbooks::router())
+        .merge(skill_routes::router())
         .merge(grok_bot::router())
         .merge(page_watch_routes::router())
         .merge(rich_chat::router())

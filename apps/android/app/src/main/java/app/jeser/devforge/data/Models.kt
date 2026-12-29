@@ -566,6 +566,34 @@ data class MemoryWriteResult(val ok: Boolean = false, val outcome: String = "", 
 @Serializable
 data class MemoryOk(val ok: Boolean = false)
 
+@Serializable
+data class SkillItem(
+    val id: String,
+    val name: String = "",
+    val description: String = "",
+    val scope: String = "account",
+    @SerialName("project_uuid") val projectUuid: String? = null,
+    val source: String? = null,
+    val body: String? = null,
+)
+
+@Serializable
+data class SkillPending(
+    val id: String,
+    @SerialName("project_uuid") val projectUuid: String = "",
+    val action: String = "",
+    val summary: String = "",
+)
+
+@Serializable
+data class SkillCatalog(
+    val skills: List<SkillItem> = emptyList(),
+    val pending: List<SkillPending> = emptyList(),
+)
+
+@Serializable
+data class SkillDecision(val ok: Boolean = false, val approved: Boolean = false)
+
 /* ---------------- Runs d'agent et cartes de job (P4) ---------------- */
 
 @Serializable

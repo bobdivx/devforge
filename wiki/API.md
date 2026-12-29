@@ -27,6 +27,7 @@ Le front utilise `PUBLIC_SERVER_URL` en dev. En image Docker, UI et API sont le 
 - **Webhooks** `POST /webhooks/github`
 - **Cluster** voir [[Cluster]]
 - **MCP** `/mcp/tools` · `/mcp/servers` · `POST /mcp`
+- **Skills** `/skills` · `/skill-approvals/{id}`
 - **LLM** `/llm/catalog` · providers · connect
 - **Runners** `/runners`
 - **Tokens** `/tokens`
