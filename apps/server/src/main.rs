@@ -11,9 +11,9 @@ mod assistant;
 mod assistant_apps;
 mod assistant_live;
 mod assistant_mcp;
+mod assistant_mcp_install;
 #[cfg(test)]
 mod assistant_mcp_tests;
-mod assistant_mcp_install;
 mod assistant_skills;
 mod assistant_web;
 mod auth_routes;
@@ -193,6 +193,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Après le contrôle d'instance unique : ne pas retirer le rendu d'un processus déjà en vie.
     devforge_agent::browser::cleanup_leftover_containers().await;
+    // Un proxy déjà là peut dater d'avant la mise à jour : le remplacer sans bloquer le démarrage.
+    tokio::spawn(async {
+        devforge_agent::browser::replace_obsolete_proxy_on_startup().await;
+    });
 
     let database_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite:devforge.db?mode=rwc".into());

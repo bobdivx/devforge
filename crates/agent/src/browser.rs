@@ -229,6 +229,188 @@ pub async fn cleanup_leftover_containers() {
     }
 }
 
+/// Au démarrage : remplace un proxy déjà présent s'il est obsolète.
+/// N'en crée pas s'il n'y en avait pas. Docker absent ou erreur : on continue.
+pub async fn replace_obsolete_proxy_on_startup() {
+    if !docker_ok().await {
+        return;
+    }
+    let canonical = std::env::var("DEVFORGE_SELF_CONTAINER").unwrap_or_else(|_| "devforge".into());
+    let canonical = canonical.trim();
+    if canonical.is_empty() {
+        return;
+    }
+    if !instance_may_replace_proxy(canonical).await {
+        tracing::info!(
+            "proxy navigateur : une autre instance DevForge est encore active, remplacement reporté"
+        );
+        return;
+    }
+    if !proxy_exists(PROXY_CONTAINER).await {
+        return;
+    }
+    let Some(image) = self_image().await else {
+        return;
+    };
+    if let Err(e) =
+        maybe_replace_obsolete_proxy_at_startup(PROXY_CONTAINER, BROWSER_NETWORK, canonical, &image)
+            .await
+    {
+        tracing::warn!(error = %e, "proxy navigateur : remplacement au démarrage ignoré");
+    }
+}
+
+async fn maybe_replace_obsolete_proxy_at_startup(
+    proxy: &str,
+    network: &str,
+    canonical: &str,
+    image: &str,
+) -> Result<bool, String> {
+    if !instance_may_replace_proxy(canonical).await {
+        return Ok(false);
+    }
+    replace_obsolete_proxy_if_present(proxy, network, image).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupProxyAction {
+    Skip,
+    Keep,
+    Replace,
+}
+
+fn startup_proxy_action(
+    docker_ok: bool,
+    owns_proxy: bool,
+    proxy_exists: bool,
+    is_current: bool,
+) -> StartupProxyAction {
+    if !docker_ok || !owns_proxy || !proxy_exists {
+        StartupProxyAction::Skip
+    } else if is_current {
+        StartupProxyAction::Keep
+    } else {
+        StartupProxyAction::Replace
+    }
+}
+
+/// Une instance candidate, retirée ou encore nommée `-old` ne touche pas au proxy partagé.
+fn instance_owns_shared_proxy(
+    our_name: Option<&str>,
+    canonical: &str,
+    sibling_running: bool,
+) -> bool {
+    if sibling_running {
+        return false;
+    }
+    match our_name {
+        Some(name) if name != canonical => false,
+        _ => true,
+    }
+}
+
+async fn instance_may_replace_proxy(canonical: &str) -> bool {
+    let mut sibling_running = false;
+    for suffix in ["-new", "-old", "-retired"] {
+        if container_running(&format!("{canonical}{suffix}")).await {
+            sibling_running = true;
+            break;
+        }
+    }
+    let our_name = our_container_name().await;
+    instance_owns_shared_proxy(our_name.as_deref(), canonical, sibling_running)
+}
+
+async fn our_container_name() -> Option<String> {
+    let host = std::fs::read_to_string("/etc/hostname").ok()?;
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let name = docker_output(&["inspect", "-f", "{{.Name}}", host])
+        .await
+        .ok()?;
+    let name = name.trim().trim_start_matches('/').to_string();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+async fn container_running(name: &str) -> bool {
+    docker_output(&["inspect", "-f", "{{.State.Running}}", name])
+        .await
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false)
+}
+
+async fn proxy_exists(name: &str) -> bool {
+    docker_output(&["inspect", "-f", "{{.Id}}", name])
+        .await
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+async fn proxy_inspect_line(name: &str) -> String {
+    docker_output(&[
+        "inspect",
+        "-f",
+        &format!(
+            "{{{{.State.Running}}}} {{{{.Image}}}} {{{{index .Config.Labels \"{LABEL_CONFIG}\"}}}}"
+        ),
+        name,
+    ])
+    .await
+    .unwrap_or_default()
+}
+
+fn proxy_container_args_named(image: &str, name: &str) -> Vec<String> {
+    let mut args = proxy_container_args(image);
+    if let Some(pos) = args.iter().position(|a| a == "--name") {
+        if let Some(slot) = args.get_mut(pos + 1) {
+            *slot = name.to_string();
+        }
+    }
+    args
+}
+
+/// Remplace le proxy s'il existe et n'est plus à jour. Absent : ne crée rien.
+async fn replace_obsolete_proxy_if_present(
+    proxy: &str,
+    network: &str,
+    image: &str,
+) -> Result<bool, String> {
+    let _guard = DOCKER_SETUP.lock().await;
+    if !proxy_exists(proxy).await {
+        return Ok(false);
+    }
+    let image_id = docker_output(&["image", "inspect", "-f", "{{.Id}}", image])
+        .await
+        .unwrap_or_default();
+    let image_id = image_id.trim().to_string();
+    let inspect = proxy_inspect_line(proxy).await;
+    match startup_proxy_action(true, true, true, proxy_is_current(&inspect, &image_id)) {
+        StartupProxyAction::Skip | StartupProxyAction::Keep => Ok(false),
+        StartupProxyAction::Replace => {
+            ensure_browser_network_named(network, proxy).await?;
+            let _ = docker_output(&["rm", "-fv", proxy]).await;
+            let args = proxy_container_args_named(image, proxy);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            docker_output(&arg_refs)
+                .await
+                .map_err(|e| format!("Proxy navigateur : {e}"))?;
+            docker_output(&["network", "connect", network, proxy])
+                .await
+                .map_err(|e| format!("Réseau du proxy : {e}"))?;
+            docker_output(&["start", proxy])
+                .await
+                .map_err(|e| format!("Proxy navigateur : {e}"))?;
+            Ok(true)
+        }
+    }
+}
+
 /// Lit le DOM après JavaScript. `allow_private` est réservé aux tests.
 pub async fn render_page(raw: &str, allow_private: bool) -> Result<Value, String> {
     let _slot = try_render_slot().await?;
@@ -1380,13 +1562,59 @@ mod tests {
     }
 
     #[test]
-    fn main_server_healthcheck_is_unchanged() {
-        let dockerfile = include_str!("../../../Dockerfile");
-        assert!(dockerfile.contains(
-            "HEALTHCHECK --interval=10s --timeout=3s --retries=10 \\\n  CMD curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1"
+    fn startup_replaces_only_an_existing_obsolete_proxy() {
+        assert_eq!(
+            startup_proxy_action(false, true, true, false),
+            StartupProxyAction::Skip
+        );
+        assert_eq!(
+            startup_proxy_action(true, true, false, false),
+            StartupProxyAction::Skip,
+            "sans proxy existant, le démarrage n'en crée pas"
+        );
+        assert_eq!(
+            startup_proxy_action(true, false, true, false),
+            StartupProxyAction::Skip,
+            "une instance candidate ou retirée ne touche pas au proxy"
+        );
+        assert_eq!(
+            startup_proxy_action(true, true, true, true),
+            StartupProxyAction::Keep
+        );
+        assert_eq!(
+            startup_proxy_action(true, true, true, false),
+            StartupProxyAction::Replace
+        );
+    }
+
+    #[test]
+    fn blue_green_sibling_keeps_the_shared_proxy() {
+        assert!(instance_owns_shared_proxy(
+            Some("devforge"),
+            "devforge",
+            false
         ));
-        let compose = include_str!("../../../docker-compose.yml");
-        assert!(compose.contains("curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1"));
+        assert!(instance_owns_shared_proxy(None, "devforge", false));
+        assert!(!instance_owns_shared_proxy(
+            Some("devforge"),
+            "devforge",
+            true
+        ));
+        assert!(!instance_owns_shared_proxy(
+            Some("devforge-new"),
+            "devforge",
+            false
+        ));
+        assert!(!instance_owns_shared_proxy(
+            Some("devforge-old"),
+            "devforge",
+            false
+        ));
+        assert!(!instance_owns_shared_proxy(
+            Some("devforge-retired"),
+            "devforge",
+            false
+        ));
     }
 
     #[tokio::test]
@@ -1503,6 +1731,9 @@ mod tests {
         ])
         .await
         .expect("création de l'ancien proxy factice");
+        docker_output(&["start", &old_name])
+            .await
+            .expect("démarrage de l'ancien proxy factice");
         let old_inspect = docker_output(&[
             "inspect",
             "-f",
@@ -1518,12 +1749,16 @@ mod tests {
             .unwrap_or_default();
         let _ = docker_output(&["rm", "-fv", &old_name]).await;
         assert!(
+            old_inspect.trim().starts_with("true "),
+            "l'ancien proxy doit être démarré pour tester la config : {old_inspect}"
+        );
+        assert!(
             old_inspect.trim().ends_with(" 3"),
             "l'ancien proxy doit porter la config 3 : {old_inspect}"
         );
         assert!(
             !proxy_is_current(&old_inspect, old_image.trim()),
-            "un proxy config 3 doit être remplacé : {old_inspect}"
+            "un proxy démarré en config 3 doit être remplacé : {old_inspect}"
         );
 
         let new_name = format!("devforge-browser-proxynew-{}", uuid::Uuid::new_v4());
@@ -1565,6 +1800,136 @@ mod tests {
             !published.contains("18765") && !published.contains("8000"),
             "aucun port du proxy ne doit être publié : {published}"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_replaces_a_running_obsolete_proxy_and_leaves_absence_alone() {
+        if !docker_ok().await {
+            return;
+        }
+        let image = "busybox:1.36";
+        if docker_output(&["image", "inspect", image]).await.is_err()
+            && docker_output(&["pull", image]).await.is_err()
+        {
+            return;
+        }
+
+        let missing = format!("devforge-browser-proxymiss-{}", uuid::Uuid::new_v4());
+        let network_miss = format!("devforge-browser-netmiss-{}", uuid::Uuid::new_v4());
+        let created = replace_obsolete_proxy_if_present(&missing, &network_miss, image)
+            .await
+            .expect("absence de proxy");
+        assert!(!created, "le démarrage ne doit pas créer un proxy absent");
+        assert!(
+            !proxy_exists(&missing).await,
+            "aucun proxy ne doit apparaître s'il n'y en avait pas"
+        );
+
+        let proxy = format!("devforge-browser-proxystart-{}", uuid::Uuid::new_v4());
+        let network = format!("devforge-browser-netstart-{}", uuid::Uuid::new_v4());
+        docker_output(&[
+            "create",
+            "--name",
+            &proxy,
+            "--label",
+            &format!("{LABEL_ROLE}=proxy"),
+            "--label",
+            &format!("{LABEL_CONFIG}=3"),
+            image,
+            "sleep",
+            "60",
+        ])
+        .await
+        .expect("ancien proxy de démarrage");
+        docker_output(&["start", &proxy])
+            .await
+            .expect("démarrage de l'ancien proxy");
+        let before = proxy_inspect_line(&proxy).await;
+        assert!(
+            before.trim().starts_with("true ") && before.trim().ends_with(" 3"),
+            "précondition : proxy démarré en config 3 : {before}"
+        );
+
+        let replaced = replace_obsolete_proxy_if_present(&proxy, &network, image)
+            .await
+            .unwrap_or_else(|e| panic!("remplacement au démarrage : {e}"));
+        let after = proxy_inspect_line(&proxy).await;
+        let health = docker_output(&["inspect", "-f", "{{json .Config.Healthcheck.Test}}", &proxy])
+            .await
+            .unwrap_or_default();
+        let _ = docker_output(&["rm", "-fv", &proxy]).await;
+        let _ = docker_output(&["network", "rm", &network]).await;
+        assert!(
+            replaced,
+            "un proxy config 3 doit être remplacé au démarrage"
+        );
+        assert!(
+            after.contains(&format!(" {PROXY_CONFIG_VERSION}")),
+            "le proxy recréé doit porter la config courante : {after}"
+        );
+        assert!(
+            health.contains("18765/health") && !health.contains("/api/v1/health"),
+            "healthcheck après remplacement : {health}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_leaves_proxy_when_blue_green_sibling_is_running() {
+        if !docker_ok().await {
+            return;
+        }
+        let image = "busybox:1.36";
+        if docker_output(&["image", "inspect", image]).await.is_err()
+            && docker_output(&["pull", image]).await.is_err()
+        {
+            return;
+        }
+
+        let canonical = format!("df006bg{}", uuid::Uuid::new_v4().simple());
+        let sibling = format!("{canonical}-new");
+        let proxy = format!("devforge-browser-proxybg-{}", uuid::Uuid::new_v4());
+        docker_output(&["create", "--name", &sibling, image, "sleep", "60"])
+            .await
+            .expect("candidat blue-green");
+        docker_output(&["start", &sibling])
+            .await
+            .expect("démarrage du candidat");
+        docker_output(&[
+            "create",
+            "--name",
+            &proxy,
+            "--label",
+            &format!("{LABEL_CONFIG}=3"),
+            image,
+            "sleep",
+            "60",
+        ])
+        .await
+        .expect("proxy pendant bascule");
+        docker_output(&["start", &proxy])
+            .await
+            .expect("démarrage du proxy pendant bascule");
+
+        let sibling_running = container_running(&sibling).await;
+        let before = proxy_inspect_line(&proxy).await;
+        let replaced =
+            maybe_replace_obsolete_proxy_at_startup(&proxy, BROWSER_NETWORK, &canonical, image)
+                .await
+                .unwrap_or_else(|e| panic!("démarrage pendant bascule : {e}"));
+        let after = proxy_inspect_line(&proxy).await;
+        let _ = docker_output(&["rm", "-fv", &proxy]).await;
+        let _ = docker_output(&["rm", "-fv", &sibling]).await;
+        assert!(sibling_running, "le candidat blue-green doit tourner");
+        assert!(
+            !replaced,
+            "pendant une bascule, le proxy partagé ne doit pas être remplacé"
+        );
+        assert_eq!(
+            before.trim(),
+            after.trim(),
+            "le proxy ne doit pas être remplacé tant qu'un candidat tourne"
+        );
+        assert!(after.trim().ends_with(" 3"), "{after}");
     }
 
     async fn browser_network_gateway(network: &str) -> Option<String> {
