@@ -58,6 +58,6 @@ POST /api/v1/projects/{uuid}/oidc/provision
 
 Prérequis : `production_url`, token API Pocket ID, provider `pocket_id`.
 
-Callbacks générés depuis l’URL de prod (`/api/auth/callback/pocket-id`, `/oauth2/callback`, etc.) — pas de wildcard partagé entre apps.
+Callbacks générés depuis l’URL de prod et chaque domaine attaché au projet (`/api/auth/callback/pocket-id`, `/oauth2/callback`, etc.) — pas de wildcard partagé entre apps.
 
 Les secrets OIDC sont injectés dans l’env du projet.
