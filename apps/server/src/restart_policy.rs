@@ -23,7 +23,7 @@ pub struct RestartItem {
     pub should_run: bool,
     /// Runner géré : si `should_run` est faux, arrêter le conteneur (`--restart=no`).
     pub halt_when_unwanted: bool,
-    /// Runner géré encore activé : backoff si `RestartCount` élevé.
+    /// Runner géré encore activé : backoff si crashs récents (pas le RestartCount cumulé).
     pub crash_backoff: bool,
 }
 
@@ -114,22 +114,47 @@ fix() {{\n\
     fi\n\
     return 0\n\
   fi\n\
-  rc=$(docker inspect -f '{{{{.RestartCount}}}}' \"$n\" 2>/dev/null) || rc=0\n\
   st=$(docker inspect -f '{{{{.State.Status}}}}' \"$n\" 2>/dev/null) || st=\n\
   run=$(docker inspect -f '{{{{.State.Running}}}}' \"$n\" 2>/dev/null) || run=\n\
+  bdir=/tmp/devforge-runner-backoff\n\
+  bf=\"$bdir/$n\"\n\
+  now_s=$(date -u +%s)\n\
   if [ \"$run\" = \"true\" ]; then\n\
     pol=$(docker inspect -f '{{{{.HostConfig.RestartPolicy.Name}}}}' \"$n\" 2>/dev/null) || return 0\n\
     if [ \"$pol\" != \"{POLICY}\" ]; then\n\
       docker update --restart={POLICY} \"$n\" >/dev/null 2>&1 || true\n\
       echo \"policy $n\"\n\
     fi\n\
+    started=$(docker inspect -f '{{{{.State.StartedAt}}}}' \"$n\" 2>/dev/null) || started=\n\
+    st_s=$(date -u -d \"$started\" +%s 2>/dev/null || echo 0)\n\
+    if [ \"$st_s\" -gt 0 ] && [ $((now_s - st_s)) -ge 90 ]; then\n\
+      rm -f \"$bf\" >/dev/null 2>&1 || true\n\
+    fi\n\
     return 0\n\
   fi\n\
-  if [ \"$backoff\" = \"1\" ] && [ \"$rc\" -ge 3 ] 2>/dev/null; then\n\
+  recent=0\n\
+  start=$(docker inspect -f '{{{{.State.StartedAt}}}}' \"$n\" 2>/dev/null) || start=\n\
+  fin=$(docker inspect -f '{{{{.State.FinishedAt}}}}' \"$n\" 2>/dev/null) || fin=\n\
+  st_s=$(date -u -d \"$start\" +%s 2>/dev/null || echo 0)\n\
+  fin_s=$(date -u -d \"$fin\" +%s 2>/dev/null || echo 0)\n\
+  if [ \"$backoff\" = \"1\" ]; then\n\
+    mkdir -p \"$bdir\" >/dev/null 2>&1 || true\n\
+    if [ -f \"$bf\" ]; then\n\
+      awk -v now=\"$now_s\" '$1 > now-600 {{ print }}' \"$bf\" > \"$bf.tmp\" 2>/dev/null && mv \"$bf.tmp\" \"$bf\" || true\n\
+    fi\n\
+    if [ \"$st_s\" -gt 0 ] && [ \"$fin_s\" -gt \"$st_s\" ] && [ $((fin_s - st_s)) -lt 90 ]; then\n\
+      grep -qx \"$fin_s\" \"$bf\" 2>/dev/null || echo \"$fin_s\" >> \"$bf\"\n\
+    fi\n\
+    if [ -f \"$bf\" ]; then\n\
+      recent=$(wc -l < \"$bf\" 2>/dev/null | tr -d ' ')\n\
+    fi\n\
+    [ -z \"$recent\" ] && recent=0\n\
+  fi\n\
+  if [ \"$backoff\" = \"1\" ] && [ \"$recent\" -ge 3 ] 2>/dev/null; then\n\
     docker update --restart=no \"$n\" >/dev/null 2>&1 || true\n\
     if [ \"$st\" = \"restarting\" ]; then\n\
       docker stop \"$n\" >/dev/null 2>&1 || true\n\
-      echo \"backoff $n restarting rc=$rc\"\n\
+      echo \"backoff $n restarting recent=$recent\"\n\
       return 0\n\
     fi\n\
   else\n\
@@ -150,21 +175,14 @@ fix() {{\n\
           return 0\n\
         fi\n\
       fi\n\
-      if [ \"$backoff\" = \"1\" ] && [ \"$rc\" -ge 3 ] 2>/dev/null; then\n\
-        exp=$((rc - 3))\n\
+      if [ \"$backoff\" = \"1\" ] && [ \"$recent\" -ge 3 ] 2>/dev/null; then\n\
+        exp=$((recent - 3))\n\
         [ \"$exp\" -gt 5 ] && exp=5\n\
         wait=$((30 << exp))\n\
         [ \"$wait\" -gt 600 ] && wait=600\n\
-        fin=$(docker inspect -f '{{{{.State.FinishedAt}}}}' \"$n\" 2>/dev/null) || fin=\n\
-        fin_s=$(date -u -d \"$fin\" +%s 2>/dev/null || echo 0)\n\
-        now_s=$(date -u +%s)\n\
         if [ \"$fin_s\" -gt 0 ] && [ $((now_s - fin_s)) -lt \"$wait\" ]; then\n\
-          echo \"backoff $n wait=${{wait}}s rc=$rc\"\n\
+          echo \"backoff $n wait=${{wait}}s recent=$recent\"\n\
           return 0\n\
-        fi\n\
-        img=$(docker inspect -f '{{{{.Config.Image}}}}' \"$n\" 2>/dev/null) || img=\n\
-        if [ -n \"$img\" ]; then\n\
-          docker run --rm --entrypoint /bin/bash -v \"${{n}}-state:/runner-state\" \"$img\" -lc 'rm -rf /runner-state/_diag /runner-state/_work /runner-state/bin /runner-state/externals /runner-state/_update /runner-state/_tool 2>/dev/null || true' >/dev/null 2>&1 || true\n\
         fi\n\
       fi\n\
       docker start \"$n\" >/dev/null 2>&1 && echo \"started $n\" || true\n\
@@ -366,15 +384,20 @@ async fn collect(
         remember(&mut map, server, &name, run);
     }
 
-    let runners: Vec<(String, String, i64)> = sqlx::query_as(
+    let runners: Vec<(String, String, i64, String, String)> = sqlx::query_as(
         r#"SELECT COALESCE(NULLIF(trim(server_id), ''), 'default'),
-                  container_name, COALESCE(enabled, 0)
+                  container_name, COALESCE(enabled, 0),
+                  COALESCE(op_status, 'idle'), COALESCE(updated_at, '')
            FROM managed_runners"#,
     )
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
-    for (server, name, enabled) in runners {
+    let now = chrono::Utc::now().to_rfc3339();
+    for (server, name, enabled, op_status, updated_at) in runners {
+        if devforge_runner::runner_recreate_blocks_reconcile(&op_status, &updated_at, &now) {
+            continue;
+        }
         remember_item(&mut map, &server, RestartItem::runner(name, enabled != 0));
     }
 
@@ -483,8 +506,10 @@ mod tests {
         assert!(script.contains("halted $n"));
         assert!(script.contains("docker update --restart=no"));
         assert!(script.contains("backoff $n"));
-        assert!(script.contains("RestartCount"));
-        assert!(script.contains("/runner-state/_diag"));
+        assert!(script.contains("recent="));
+        assert!(script.contains("devforge-runner-backoff"));
+        assert!(!script.contains("RestartCount"));
+        assert!(!script.contains("/runner-state/_diag"));
         let healthy = reconcile_script(&[RestartItem::app("df-abcdef123456", true)]);
         assert!(!healthy.contains("fix df-abcdef123456 1 1"));
         assert!(healthy.contains("fix df-abcdef123456 1 0 0"));

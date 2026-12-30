@@ -17,7 +17,8 @@ pub use compat::{
 pub use docker::{
     assert_safe_volume_mount, assert_valid_container_name, build_docker_run_command,
     crash_backoff_secs, discovery_command, parse_docker_ps_json_lines,
-    registration_deleted_confirmed, runner_logs_registration_deleted, slugify_runner_name,
+    registration_deleted_confirmed, runner_logs_registration_deleted,
+    runner_op_in_progress, runner_recreate_blocks_reconcile, slugify_runner_name,
     REGISTRATION_DELETED_ERROR,
 };
 pub use events::RunnerEventBus;

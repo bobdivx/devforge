@@ -3,10 +3,10 @@ use crate::docker::{
     assert_safe_volume_mount, assert_valid_container_name, build_docker_run_command,
     build_docker_run_from_inspect, docker_halt_runner_cmd, docker_inspect_json_cmd, docker_logs_cmd,
     docker_pull_cmd, docker_restart_cmd, docker_rm_cmd, docker_rm_state_volume_cmd,
-    docker_start_cmd, docker_update_restart_cmd, parse_inspect_env, prune_runner_state_cmd,
+    docker_start_cmd, docker_update_restart_cmd, parse_inspect_env,
     registration_deleted_confirmed, runner_logs_need_reregistration,
-    runner_logs_registration_deleted, slugify_runner_name, stale_network_cleanup,
-    REGISTRATION_DELETED_ERROR,
+    runner_logs_registration_deleted, runner_op_in_progress, slugify_runner_name,
+    stale_network_cleanup, REGISTRATION_DELETED_ERROR,
 };
 use crate::events::RunnerEventBus;
 use crate::models::{
@@ -413,15 +413,6 @@ impl RunnerFacade {
                     15,
                 )
                 .await;
-            let _ = self
-                .executor
-                .exec(
-                    &runner.server_id,
-                    "",
-                    &prune_runner_state_cmd(&runner.container_name, &runner.image),
-                    30,
-                )
-                .await;
         }
 
         self.store.set_op_status(id, op.as_str(), None).await?;
@@ -466,8 +457,6 @@ impl RunnerFacade {
             .await?
             .ok_or_else(|| DevForgeError::NotFound(format!("runner {id}")))?;
         runner.pull_image = true;
-        runner.enabled = true;
-        runner.last_error = None;
         self.store.upsert(&runner).await?;
 
         // Prefer managed recreate path
@@ -582,6 +571,10 @@ impl RunnerFacade {
             }
         }
 
+        // N'activer qu'une fois le nouveau conteneur démarré. En cas d'échec plus haut,
+        // `enabled` reste la valeur précédente.
+        self.store.set_enabled(id, true).await?;
+        self.store.set_last_error(id, None).await?;
         self.store
             .set_op_status(id, OpStatus::Idle.as_str(), None)
             .await?;
@@ -791,7 +784,8 @@ impl RunnerFacade {
         };
         let mut healed = 0;
         for r in runners {
-            if !r.enabled || r.op_status != OpStatus::Idle.as_str() {
+            let now = Utc::now().to_rfc3339();
+            if !r.enabled || runner_op_in_progress(&r.op_status, &r.updated_at, &now) {
                 continue;
             }
             let gh_ok = matches!(r.github_status.as_deref(), Some("online") | Some("busy"));
@@ -850,8 +844,9 @@ impl RunnerFacade {
             return 0;
         };
         let mut disabled = 0;
+        let now = Utc::now().to_rfc3339();
         for r in runners {
-            if !r.enabled || r.op_status != OpStatus::Idle.as_str() {
+            if !r.enabled || runner_op_in_progress(&r.op_status, &r.updated_at, &now) {
                 continue;
             }
             let suspicious = r.live_state == "restarting"
@@ -898,12 +893,23 @@ impl RunnerFacade {
             if !confirmed {
                 continue;
             }
+            let Ok(Some(fresh)) = self.store.get(&r.id).await else {
+                continue;
+            };
+            if !fresh.enabled
+                || runner_op_in_progress(&fresh.op_status, &fresh.updated_at, &now)
+                || fresh.container_name != r.container_name
+                || fresh.container_id != r.container_id
+                || fresh.live_state != r.live_state
+            {
+                continue;
+            }
             tracing::warn!(
-                runner_id = %r.id,
-                container = %r.container_name,
+                runner_id = %fresh.id,
+                container = %fresh.container_name,
                 "runner: inscription GitHub supprimée — désactivation"
             );
-            if self.quarantine_deleted_registration(&r).await.is_ok() {
+            if self.quarantine_deleted_registration(&fresh).await.is_ok() {
                 disabled += 1;
             }
         }

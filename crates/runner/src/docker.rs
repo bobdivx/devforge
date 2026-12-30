@@ -151,26 +151,14 @@ const RUNNER_STATE_DIR: &str = "/runner-state";
 /// Message français affiché quand GitHub a confirmé la suppression de l'inscription.
 pub const REGISTRATION_DELETED_ERROR: &str = "L'enregistrement GitHub de ce runner a été supprimé. DevForge a arrêté les redémarrages. Le volume d'état est conservé : recréez le runner ou supprimez-le.";
 
-const PRUNE_STATE_SH: &str = "rm -rf /runner-state/_diag /runner-state/_work /runner-state/bin /runner-state/externals /runner-state/_update /runner-state/_tool 2>/dev/null || true";
+/// Au-delà, un statut d'opération encore « en cours » est considéré comme périmé.
+pub const OP_IN_PROGRESS_STALE_SECS: i64 = 10 * 60;
 
-/// Script exécuté à la place de l'entrypoint image : purge l'état volumineux puis
-/// délègue à `/entrypoint.sh` (qui ne copie plus que la config restante).
-pub fn slim_reuse_entrypoint_script() -> &'static str {
-    "STATE=/runner-state; if [ -d \"$STATE\" ]; then rm -rf \"$STATE/_diag\" \"$STATE/_work\" \"$STATE/bin\" \"$STATE/externals\" \"$STATE/_update\" \"$STATE/_tool\" 2>/dev/null || true; fi; exec /entrypoint.sh ./bin/Runner.Listener run --startuptype service"
-}
+/// Durée de vie max d'un démarrage pour compter comme crash récent (pas un arrêt sain).
+pub const CRASH_LIFE_SECS: u64 = 90;
 
-/// Purge le volume d'état sans démarrer le runner (conteneurs déjà créés).
-pub fn prune_runner_state_cmd(container_name: &str, image: &str) -> String {
-    format!(
-        "docker run --rm --entrypoint /bin/bash -v {} {} -lc {} >/dev/null 2>&1 || true",
-        shell_escape(&format!(
-            "{}:{RUNNER_STATE_DIR}",
-            runner_state_volume(container_name)
-        )),
-        shell_escape(image),
-        shell_escape(PRUNE_STATE_SH)
-    )
-}
+/// Fenêtre des crashs récents pris en compte pour le backoff.
+pub const RECENT_CRASH_WINDOW_SECS: u64 = 600;
 
 pub fn docker_update_restart_cmd(name: &str, policy: &str) -> String {
     format!(
@@ -289,18 +277,7 @@ pub fn build_docker_run_command(
     ));
     parts.push(format!("--label {}", shell_escape("devforge.managed=true")));
     parts.push(format!("--label {}", shell_escape("devforge.type=service")));
-    let slim_reuse = reuse_env
-        .iter()
-        .any(|(k, v)| k == "CONFIGURED_ACTIONS_RUNNER_FILES_DIR" && v == RUNNER_STATE_DIR);
-    if slim_reuse {
-        parts.push("--entrypoint".into());
-        parts.push(shell_escape("/bin/bash"));
-    }
     parts.push(shell_escape(image));
-    if slim_reuse {
-        parts.push(shell_escape("-lc"));
-        parts.push(shell_escape(slim_reuse_entrypoint_script()));
-    }
 
     Ok(parts.join(" "))
 }
@@ -479,7 +456,7 @@ pub fn runner_logs_need_reregistration(logs: &str) -> bool {
 /// Décide si l'on peut désactiver le runner. `github_list` :
 /// - `Err` : API GitHub injoignable → on ne désactive pas (erreur transitoire)
 /// - `Ok(None)` : liste OK, runner absent
-/// - `Ok(Some(status))` : encore inscrit (`online` / `busy` / `offline`)
+/// - `Ok(Some(_))` : encore inscrit, même hors ligne → on ne désactive pas
 pub fn registration_deleted_confirmed(
     logs: &str,
     github_list: std::result::Result<Option<&str>, ()>,
@@ -487,24 +464,63 @@ pub fn registration_deleted_confirmed(
     if !runner_logs_registration_deleted(logs) {
         return false;
     }
-    match github_list {
-        Err(()) => false,
-        Ok(Some(status)) => {
-            let s = status.trim().to_ascii_lowercase();
-            s != "online" && s != "busy"
-        }
-        Ok(None) => true,
-    }
+    matches!(github_list, Ok(None))
 }
 
 /// Backoff (secondes) avant de relancer un runner en crash-loop.
-/// En dessous de 3 redémarrages : 0 (comportement sain inchangé).
-pub fn crash_backoff_secs(restart_count: u32) -> u64 {
-    if restart_count < 3 {
+/// `recent_crashes` = démarrages courts dans la fenêtre récente, pas le
+/// `RestartCount` cumulé de Docker.
+pub fn crash_backoff_secs(recent_crashes: u32) -> u64 {
+    if recent_crashes < 3 {
         return 0;
     }
-    let exp = (restart_count - 3).min(5);
+    let exp = (recent_crashes - 3).min(5);
     (30u64 << exp).min(600)
+}
+
+/// Un crash récent : le dernier démarrage a duré moins de [`CRASH_LIFE_SECS`].
+/// Un runner sain arrêté après des heures de marche ne compte pas, même si
+/// Docker affiche un `RestartCount` historique élevé.
+pub fn is_recent_crash(started_unix: i64, finished_unix: i64) -> bool {
+    if started_unix <= 0 || finished_unix <= 0 || finished_unix < started_unix {
+        return false;
+    }
+    (finished_unix - started_unix) < CRASH_LIFE_SECS as i64
+}
+
+/// Opération encore réellement en cours. `failed` / `idle` ne bloquent pas.
+/// Un statut en cours plus vieux que [`OP_IN_PROGRESS_STALE_SECS`] est périmé.
+pub fn runner_op_in_progress(op_status: &str, updated_at: &str, now_rfc3339: &str) -> bool {
+    let st = op_status.trim().to_ascii_lowercase();
+    let in_progress = matches!(
+        st.as_str(),
+        "creating"
+            | "pulling"
+            | "starting"
+            | "recreating"
+            | "stopping"
+            | "starting_action"
+            | "restarting"
+            | "deleting"
+    );
+    if !in_progress {
+        return false;
+    }
+    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) else {
+        return true;
+    };
+    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now_rfc3339) else {
+        return true;
+    };
+    now.signed_duration_since(updated).num_seconds() < OP_IN_PROGRESS_STALE_SECS
+}
+
+/// Recréation en cours et encore fraîche : la politique de relance ne doit
+/// ni démarrer ni arrêter l'ancien conteneur.
+pub fn runner_recreate_blocks_reconcile(op_status: &str, updated_at: &str, now_rfc3339: &str) -> bool {
+    let st = op_status.trim().to_ascii_lowercase();
+    matches!(st.as_str(), "recreating" | "pulling" | "starting")
+        && runner_op_in_progress(op_status, updated_at, now_rfc3339)
 }
 
 pub fn docker_start_cmd(name: &str) -> String {
@@ -746,12 +762,7 @@ mod tests {
         );
         assert!(cmd.contains("CONFIGURED_ACTIONS_RUNNER_FILES_DIR=/runner-state"));
         assert!(cmd.contains("DISABLE_AUTOMATIC_DEREGISTRATION=true"));
-        assert!(cmd.contains("--entrypoint"));
-        assert!(cmd.contains("$STATE/_diag"));
-        assert!(cmd.contains("/entrypoint.sh"));
-        let prune = prune_runner_state_cmd("github-runner-app", "myoung34/github-runner:latest");
-        assert!(prune.contains("github-runner-app-state:/runner-state"));
-        assert!(prune.contains("/runner-state/_diag"));
+        assert!(!cmd.contains("--entrypoint"));
         // Autre image : pas d'injection.
         let other = build_docker_run_command(
             "github-runner-ci",
@@ -801,7 +812,7 @@ mod tests {
             "Runner connect error: Connection timed out. Retrying until reconnected."
         ));
         assert!(registration_deleted_confirmed(deleted, Ok(None)));
-        assert!(registration_deleted_confirmed(deleted, Ok(Some("offline"))));
+        assert!(!registration_deleted_confirmed(deleted, Ok(Some("offline"))));
         assert!(!registration_deleted_confirmed(deleted, Ok(Some("online"))));
         assert!(!registration_deleted_confirmed(
             deleted,
@@ -816,6 +827,19 @@ mod tests {
         assert_eq!(crash_backoff_secs(3), 30);
         assert_eq!(crash_backoff_secs(4), 60);
         assert_eq!(crash_backoff_secs(20), 600);
+        assert!(is_recent_crash(1_000, 1_030));
+        assert!(!is_recent_crash(1_000, 1_000 + 3_600));
+        let now = "2026-12-30T22:00:00Z";
+        assert!(!runner_op_in_progress("failed", now, now));
+        assert!(!runner_op_in_progress("idle", now, now));
+        assert!(runner_op_in_progress("stopping", "2026-12-30T21:55:00Z", now));
+        assert!(!runner_op_in_progress("stopping", "2026-12-30T21:40:00Z", now));
+        assert!(runner_recreate_blocks_reconcile(
+            "recreating",
+            "2026-12-30T21:55:00Z",
+            now
+        ));
+        assert!(!runner_recreate_blocks_reconcile("failed", now, now));
         assert!(docker_halt_runner_cmd("github-runner-app").contains("--restart='no'"));
     }
 

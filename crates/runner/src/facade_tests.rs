@@ -313,3 +313,76 @@ async fn online_github_runner_is_not_disabled_on_stale_deleted_log() {
     assert_eq!(n, 0);
     assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
 }
+
+#[tokio::test]
+async fn failed_op_status_still_quarantines_deleted_registration() {
+    let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
+    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    r.op_status = "failed".into();
+    store.upsert(&r).await.unwrap();
+    let n = facade.enforce_health_once().await;
+    assert_eq!(n, 1);
+    let after = store.get("rn_test").await.unwrap().unwrap();
+    assert!(!after.enabled);
+    assert_eq!(after.last_error.as_deref(), Some(REGISTRATION_DELETED_ERROR));
+}
+
+#[tokio::test]
+async fn stale_stopping_is_not_treated_as_in_progress() {
+    let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
+    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    r.op_status = "stopping".into();
+    r.updated_at = "2020-01-01T00:00:00Z".into();
+    store.upsert(&r).await.unwrap();
+    let n = facade.enforce_health_once().await;
+    assert_eq!(n, 1);
+    assert!(!store.get("rn_test").await.unwrap().unwrap().enabled);
+}
+
+#[tokio::test]
+async fn fresh_stopping_skips_quarantine() {
+    let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
+    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    r.op_status = "stopping".into();
+    r.updated_at = chrono::Utc::now().to_rfc3339();
+    store.upsert(&r).await.unwrap();
+    let n = facade.enforce_health_once().await;
+    assert_eq!(n, 0);
+    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+}
+
+#[tokio::test]
+async fn offline_listed_runner_is_not_quarantined() {
+    let (facade, store, _) = setup(
+        DELETED_LOG,
+        Ok(vec![RepoRunner {
+            id: 9,
+            name: "ci".into(),
+            status: "offline".into(),
+            busy: false,
+            labels: vec![],
+        }]),
+    )
+    .await;
+    let n = facade.enforce_health_once().await;
+    assert_eq!(n, 0);
+    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+}
+
+#[tokio::test]
+async fn recreate_failure_keeps_previous_enabled_flag() {
+    let (facade, store, _) = setup("Listening for Jobs", Ok(vec![])).await;
+    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    r.enabled = false;
+    store.upsert(&r).await.unwrap();
+    facade.action("rn_test", "recreate").await.unwrap();
+    for _ in 0..40 {
+        let cur = store.get("rn_test").await.unwrap().unwrap();
+        if cur.op_status == "failed" {
+            assert!(!cur.enabled);
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("recreate did not fail as expected");
+}
