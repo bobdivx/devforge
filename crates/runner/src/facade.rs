@@ -13,7 +13,7 @@ use crate::models::{
     AuthMode, CreateRunnerRequest, LogLine, ManagedRunner, OpStatus, RunnerEvent, RunnerJob,
     RunnerLogs, DEFAULT_IMAGE, DEFAULT_LABELS, DEFAULT_SERVER_ID,
 };
-use crate::active_ops::{note_runner_op, runner_op_in_progress};
+use crate::active_ops::{note_runner_op, runner_op_in_progress, RunnerOpGuard};
 use crate::store::RunnerStore;
 use crate::sync::RunnerSyncWorker;
 use chrono::Utc;
@@ -182,7 +182,11 @@ impl RunnerFacade {
         };
 
         self.store.upsert(&runner).await?;
-        note_runner_op(&runner.id, &runner.container_name, OpStatus::Creating.as_str());
+        let guard = RunnerOpGuard::begin(
+            &runner.id,
+            &runner.container_name,
+            OpStatus::Creating.as_str(),
+        );
         self.bus.publish(RunnerEvent::Updated {
             runner: runner.clone(),
         });
@@ -190,6 +194,7 @@ impl RunnerFacade {
         let this = self.clone_handles();
         let runner_id = id.clone();
         tokio::spawn(async move {
+            let _guard = RunnerOpGuard::adopt(&runner_id);
             if let Err(e) = this.perform_create(&runner_id).await {
                 tracing::error!(runner_id = %runner_id, error = %e, "runner create failed");
                 let _ = this
@@ -200,6 +205,7 @@ impl RunnerFacade {
                 }
             }
         });
+        guard.disarm();
 
         Ok(json!({
             "ok": true,
@@ -351,10 +357,12 @@ impl RunnerFacade {
         if action == "recreate" {
             self.set_op_status(id, OpStatus::Recreating.as_str(), None)
                 .await?;
+            let guard = RunnerOpGuard::adopt(id);
             self.publish_id(id).await;
             let this = self.clone_handles();
             let rid = id.to_string();
             tokio::spawn(async move {
+                let _guard = RunnerOpGuard::adopt(&rid);
                 if let Err(e) = this.perform_recreate(&rid).await {
                     tracing::error!(runner_id = %rid, error = %e, "runner recreate failed");
                     let _ = this
@@ -365,6 +373,7 @@ impl RunnerFacade {
                     }
                 }
             });
+            guard.disarm();
             let runner = self.store.get(id).await?.unwrap_or(runner);
             return Ok(json!({
                 "ok": true,
@@ -412,6 +421,7 @@ impl RunnerFacade {
         }
 
         self.set_op_status(id, op.as_str(), None).await?;
+        let _guard = RunnerOpGuard::adopt(id);
         self.publish_id(id).await;
 
         let res = self.executor.exec(&runner.server_id, "", &cmd, 60).await?;
@@ -583,6 +593,7 @@ impl RunnerFacade {
 
         self.set_op_status(id, OpStatus::Deleting.as_str(), None)
             .await?;
+        let _guard = RunnerOpGuard::adopt(id);
         self.publish_id(id).await;
 
         let _ = self

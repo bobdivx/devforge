@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 struct RecExec {
     cmds: Mutex<Vec<String>>,
     logs: String,
+    fail_exec: bool,
 }
 
 #[async_trait]
@@ -27,6 +28,11 @@ impl RemoteExecutor for RecExec {
         _timeout_secs: u64,
     ) -> Result<ExecResult> {
         self.cmds.lock().unwrap().push(command.to_string());
+        if self.fail_exec {
+            return Err(devforge_shared::DevForgeError::Message(
+                "executor indisponible".into(),
+            ));
+        }
         let output = if command.contains("docker logs") {
             self.logs.clone()
         } else {
@@ -190,11 +196,11 @@ impl GitHubClient for ListGitHub {
     }
 }
 
-fn sample_runner() -> ManagedRunner {
+fn sample_runner(id: &str, container_name: &str) -> ManagedRunner {
     ManagedRunner {
-        id: "rn_test".into(),
+        id: id.into(),
         server_id: "default".into(),
-        container_name: "github-runner-ci".into(),
+        container_name: container_name.into(),
         runner_name: "ci".into(),
         owner: "acme".into(),
         repo: "app".into(),
@@ -227,19 +233,25 @@ fn sample_runner() -> ManagedRunner {
 async fn setup(
     logs: &str,
     list: std::result::Result<Vec<RepoRunner>, String>,
-) -> (RunnerFacade, Arc<MemoryRunnerStore>, Arc<RecExec>) {
+) -> (RunnerFacade, Arc<MemoryRunnerStore>, Arc<RecExec>, String) {
+    let id = format!("rn_{}", uuid::Uuid::new_v4().simple());
+    let container = format!("github-runner-{}", &id[3..15]);
     let store = Arc::new(MemoryRunnerStore::new());
-    store.upsert(&sample_runner()).await.unwrap();
+    store
+        .upsert(&sample_runner(&id, &container))
+        .await
+        .unwrap();
     let exec = Arc::new(RecExec {
         cmds: Mutex::new(Vec::new()),
         logs: logs.into(),
+        fail_exec: false,
     });
     let github = Arc::new(GitHubFacade::new(
         Arc::new(ListGitHub { list }),
         "http",
     ));
     let facade = RunnerFacade::new(store.clone(), exec.clone(), github);
-    (facade, store, exec)
+    (facade, store, exec, id)
 }
 
 const DELETED_LOG: &str =
@@ -247,26 +259,26 @@ const DELETED_LOG: &str =
 
 #[tokio::test]
 async fn user_stop_persists_disabled_and_start_reenables() {
-    let (facade, store, exec) = setup("Listening for Jobs", Ok(vec![])).await;
-    facade.action("rn_test", "stop").await.unwrap();
-    let stopped = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, exec, id) = setup("Listening for Jobs", Ok(vec![])).await;
+    facade.action(&id, "stop").await.unwrap();
+    let stopped = store.get(&id).await.unwrap().unwrap();
     assert!(!stopped.enabled);
     let cmds = exec.cmds.lock().unwrap().clone();
     assert!(cmds.iter().any(|c| c.contains("docker stop")));
     assert!(cmds.iter().any(|c| c.contains("--restart='no'") || c.contains("--restart=no")));
     assert!(!cmds.iter().any(|c| c.contains("volume rm")));
 
-    facade.action("rn_test", "start").await.unwrap();
-    let started = store.get("rn_test").await.unwrap().unwrap();
+    facade.action(&id, "start").await.unwrap();
+    let started = store.get(&id).await.unwrap().unwrap();
     assert!(started.enabled);
 }
 
 #[tokio::test]
 async fn deleted_registration_disables_and_keeps_volume() {
-    let (facade, store, exec) = setup(DELETED_LOG, Ok(vec![])).await;
+    let (facade, store, exec, id) = setup(DELETED_LOG, Ok(vec![])).await;
     let n = facade.enforce_health_once().await;
     assert_eq!(n, 1);
-    let r = store.get("rn_test").await.unwrap().unwrap();
+    let r = store.get(&id).await.unwrap().unwrap();
     assert!(!r.enabled);
     assert_eq!(r.last_error.as_deref(), Some(REGISTRATION_DELETED_ERROR));
     let cmds = exec.cmds.lock().unwrap().clone();
@@ -276,29 +288,29 @@ async fn deleted_registration_disables_and_keeps_volume() {
 
 #[tokio::test]
 async fn github_api_error_does_not_disable() {
-    let (facade, store, _) = setup(DELETED_LOG, Err("timeout github".into())).await;
+    let (facade, store, _, id) = setup(DELETED_LOG, Err("timeout github".into())).await;
     let n = facade.enforce_health_once().await;
     assert_eq!(n, 0);
-    let r = store.get("rn_test").await.unwrap().unwrap();
+    let r = store.get(&id).await.unwrap().unwrap();
     assert!(r.enabled);
     assert!(r.last_error.is_none());
 }
 
 #[tokio::test]
 async fn transient_session_error_does_not_disable() {
-    let (facade, store, _) = setup(
+    let (facade, store, _, id) = setup(
         "Failed to create a session. Http response code: ServiceUnavailable from 'POST https://pipelines.actions.githubusercontent.com'",
         Ok(vec![]),
     )
     .await;
     let n = facade.enforce_health_once().await;
     assert_eq!(n, 0);
-    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+    assert!(store.get(&id).await.unwrap().unwrap().enabled);
 }
 
 #[tokio::test]
 async fn online_github_runner_is_not_disabled_on_stale_deleted_log() {
-    let (facade, store, _) = setup(
+    let (facade, store, _, id) = setup(
         DELETED_LOG,
         Ok(vec![RepoRunner {
             id: 9,
@@ -311,66 +323,66 @@ async fn online_github_runner_is_not_disabled_on_stale_deleted_log() {
     .await;
     let n = facade.enforce_health_once().await;
     assert_eq!(n, 0);
-    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+    assert!(store.get(&id).await.unwrap().unwrap().enabled);
 }
 
 #[tokio::test]
 async fn failed_op_status_still_quarantines_deleted_registration() {
-    let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
-    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, _, id) = setup(DELETED_LOG, Ok(vec![])).await;
+    let mut r = store.get(&id).await.unwrap().unwrap();
     r.op_status = "failed".into();
     store.upsert(&r).await.unwrap();
     let n = facade.enforce_health_once().await;
     assert_eq!(n, 1);
-    let after = store.get("rn_test").await.unwrap().unwrap();
+    let after = store.get(&id).await.unwrap().unwrap();
     assert!(!after.enabled);
     assert_eq!(after.last_error.as_deref(), Some(REGISTRATION_DELETED_ERROR));
 }
 
 #[tokio::test]
 async fn stale_stopping_is_not_treated_as_in_progress() {
-    let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
-    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, _, id) = setup(DELETED_LOG, Ok(vec![])).await;
+    let mut r = store.get(&id).await.unwrap().unwrap();
     r.op_status = "stopping".into();
     // La sync réécrit updated_at : seul le registre en processus compte.
     r.updated_at = chrono::Utc::now().to_rfc3339();
     store.upsert(&r).await.unwrap();
     crate::active_ops::note_runner_op_started_ago(
-        "rn_test",
-        "github-runner-ci",
+        &id,
+        &r.container_name,
         "stopping",
         std::time::Duration::from_secs(11 * 60),
     );
     let n = facade.enforce_health_once().await;
-    crate::active_ops::clear_runner_op("rn_test");
+    crate::active_ops::clear_runner_op(&id);
     assert_eq!(n, 1);
-    assert!(!store.get("rn_test").await.unwrap().unwrap().enabled);
+    assert!(!store.get(&id).await.unwrap().unwrap().enabled);
 }
 
 #[tokio::test]
 async fn fresh_stopping_skips_quarantine() {
-    let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
-    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, _, id) = setup(DELETED_LOG, Ok(vec![])).await;
+    let mut r = store.get(&id).await.unwrap().unwrap();
     r.op_status = "stopping".into();
     store.upsert(&r).await.unwrap();
-    crate::active_ops::note_runner_op("rn_test", "github-runner-ci", "stopping");
+    crate::active_ops::note_runner_op(&id, &r.container_name, "stopping");
     let n = facade.enforce_health_once().await;
-    crate::active_ops::clear_runner_op("rn_test");
+    crate::active_ops::clear_runner_op(&id);
     assert_eq!(n, 0);
-    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+    assert!(store.get(&id).await.unwrap().unwrap().enabled);
 }
 
 #[tokio::test]
 async fn failed_runner_with_ci_job_failure_is_never_auto_recreated() {
     let logs = "Runner reusage is enabled\nThe runner has already been configured\n√ Connected to GitHub\nListening for Jobs\nJob CI / rust failed";
-    let (facade, store, exec) = setup(logs, Ok(vec![])).await;
-    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, exec, id) = setup(logs, Ok(vec![])).await;
+    let mut r = store.get(&id).await.unwrap().unwrap();
     r.op_status = "failed".into();
     r.live_state = "exited".into();
     store.upsert(&r).await.unwrap();
     let n = facade.self_heal_once().await;
     assert_eq!(n, 0);
-    let after = store.get("rn_test").await.unwrap().unwrap();
+    let after = store.get(&id).await.unwrap().unwrap();
     assert!(after.enabled);
     assert_eq!(after.op_status, "failed");
     let cmds = exec.cmds.lock().unwrap().clone();
@@ -380,21 +392,21 @@ async fn failed_runner_with_ci_job_failure_is_never_auto_recreated() {
 #[tokio::test]
 async fn idle_runner_with_ci_job_failure_is_never_auto_recreated() {
     let logs = "The runner has already been configured\nListening for Jobs\nJob web failed";
-    let (facade, store, exec) = setup(logs, Ok(vec![])).await;
-    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, exec, id) = setup(logs, Ok(vec![])).await;
+    let mut r = store.get(&id).await.unwrap().unwrap();
     r.op_status = "idle".into();
     r.live_state = "exited".into();
     store.upsert(&r).await.unwrap();
     let n = facade.self_heal_once().await;
     assert_eq!(n, 0);
-    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+    assert!(store.get(&id).await.unwrap().unwrap().enabled);
     let cmds = exec.cmds.lock().unwrap().clone();
     assert!(!cmds.iter().any(|c| c.contains("volume rm") || c.contains("docker rm")));
 }
 
 #[tokio::test]
 async fn offline_listed_runner_is_not_quarantined() {
-    let (facade, store, _) = setup(
+    let (facade, store, _, id) = setup(
         DELETED_LOG,
         Ok(vec![RepoRunner {
             id: 9,
@@ -407,18 +419,18 @@ async fn offline_listed_runner_is_not_quarantined() {
     .await;
     let n = facade.enforce_health_once().await;
     assert_eq!(n, 0);
-    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+    assert!(store.get(&id).await.unwrap().unwrap().enabled);
 }
 
 #[tokio::test]
 async fn recreate_failure_keeps_previous_enabled_flag() {
-    let (facade, store, _) = setup("Listening for Jobs", Ok(vec![])).await;
-    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    let (facade, store, _, id) = setup("Listening for Jobs", Ok(vec![])).await;
+    let mut r = store.get(&id).await.unwrap().unwrap();
     r.enabled = false;
     store.upsert(&r).await.unwrap();
-    facade.action("rn_test", "recreate").await.unwrap();
+    facade.action(&id, "recreate").await.unwrap();
     for _ in 0..40 {
-        let cur = store.get("rn_test").await.unwrap().unwrap();
+        let cur = store.get(&id).await.unwrap().unwrap();
         if cur.op_status == "failed" {
             assert!(!cur.enabled);
             return;
@@ -426,4 +438,29 @@ async fn recreate_failure_keeps_previous_enabled_flag() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("recreate did not fail as expected");
+}
+
+#[tokio::test]
+async fn executor_error_releases_active_op() {
+    let id = format!("rn_{}", uuid::Uuid::new_v4().simple());
+    let container = format!("github-runner-{}", &id[3..15]);
+    let store = Arc::new(MemoryRunnerStore::new());
+    store
+        .upsert(&sample_runner(&id, &container))
+        .await
+        .unwrap();
+    let exec = Arc::new(RecExec {
+        cmds: Mutex::new(Vec::new()),
+        logs: String::new(),
+        fail_exec: true,
+    });
+    let github = Arc::new(GitHubFacade::new(
+        Arc::new(ListGitHub { list: Ok(vec![]) }),
+        "http",
+    ));
+    let facade = RunnerFacade::new(store.clone(), exec, github);
+    assert!(facade.action(&id, "stop").await.is_err());
+    assert!(!crate::active_ops::runner_op_in_progress(&id));
+    assert!(facade.destroy(&id).await.is_ok());
+    assert!(!crate::active_ops::runner_op_in_progress(&id));
 }

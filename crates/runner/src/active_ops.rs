@@ -41,6 +41,51 @@ fn is_fresh(op: &ActiveOp) -> bool {
     op.started.elapsed() < OP_IN_PROGRESS_STALE
 }
 
+/// Retire l'entrée du registre, quel que soit le statut persisté.
+pub fn release_runner_op(id: &str) {
+    if let Ok(mut map) = registry().lock() {
+        map.remove(id);
+    }
+}
+
+/// Libère l'opération à la sortie de portée, y compris sur `?` ou panique.
+/// `disarm` laisse l'entrée en place quand le travail continue dans une tâche
+/// spawnée (création / recréation distante encore en vol).
+pub struct RunnerOpGuard {
+    id: String,
+    active: bool,
+}
+
+impl RunnerOpGuard {
+    pub fn begin(id: &str, container_name: &str, op_status: &str) -> Self {
+        note_runner_op(id, container_name, op_status);
+        Self {
+            id: id.to_string(),
+            active: true,
+        }
+    }
+
+    /// Reprend une opération déjà enregistrée sans remettre le chrono à zéro.
+    pub fn adopt(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            active: true,
+        }
+    }
+
+    pub fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RunnerOpGuard {
+    fn drop(&mut self) {
+        if self.active {
+            release_runner_op(&self.id);
+        }
+    }
+}
+
 /// Enregistre ou termine une opération. `idle` / `failed` retirent l'entrée.
 pub fn note_runner_op(id: &str, container_name: &str, op_status: &str) {
     let Ok(mut map) = registry().lock() else {
@@ -97,9 +142,7 @@ pub fn note_runner_op_started_ago(
 
 #[cfg(test)]
 pub fn clear_runner_op(id: &str) {
-    if let Ok(mut map) = registry().lock() {
-        map.remove(id);
-    }
+    release_runner_op(id);
 }
 
 #[cfg(test)]
@@ -108,18 +151,48 @@ mod tests {
 
     #[test]
     fn registry_tracks_fresh_ops_and_ignores_stale_or_finished() {
-        let id = "rn_registry_test";
+        let id = "rn_registry_test_unique";
         clear_runner_op(id);
         assert!(!runner_op_in_progress(id));
-        note_runner_op(id, "github-runner-ci", "stopping");
+        note_runner_op(id, "github-runner-registry-unique", "stopping");
         assert!(runner_op_in_progress(id));
-        note_runner_op_started_ago(id, "github-runner-ci", "stopping", Duration::from_secs(11 * 60));
+        note_runner_op_started_ago(
+            id,
+            "github-runner-registry-unique",
+            "stopping",
+            Duration::from_secs(11 * 60),
+        );
         assert!(!runner_op_in_progress(id));
-        note_runner_op(id, "github-runner-ci", "recreating");
-        assert!(runner_container_recreate_blocks_reconcile("github-runner-ci"));
-        note_runner_op(id, "github-runner-ci", "failed");
+        note_runner_op(id, "github-runner-registry-unique", "recreating");
+        assert!(runner_container_recreate_blocks_reconcile(
+            "github-runner-registry-unique"
+        ));
+        note_runner_op(id, "github-runner-registry-unique", "failed");
         assert!(!runner_op_in_progress(id));
-        assert!(!runner_container_recreate_blocks_reconcile("github-runner-ci"));
+        assert!(!runner_container_recreate_blocks_reconcile(
+            "github-runner-registry-unique"
+        ));
+        clear_runner_op(id);
+    }
+
+    #[test]
+    fn drop_guard_releases_unless_disarmed() {
+        let id = "rn_guard_drop";
+        clear_runner_op(id);
+        {
+            let _guard = RunnerOpGuard::begin(id, "github-runner-guard", "stopping");
+            assert!(runner_op_in_progress(id));
+        }
+        assert!(!runner_op_in_progress(id));
+
+        let guard = RunnerOpGuard::begin(id, "github-runner-guard", "recreating");
+        guard.disarm();
+        assert!(runner_op_in_progress(id));
+        {
+            let _guard = RunnerOpGuard::adopt(id);
+            assert!(runner_op_in_progress(id));
+        }
+        assert!(!runner_op_in_progress(id));
         clear_runner_op(id);
     }
 }
