@@ -5,7 +5,7 @@ use crate::docker::{
     docker_pull_cmd, docker_restart_cmd, docker_rm_cmd, docker_rm_state_volume_cmd,
     docker_start_cmd, docker_update_restart_cmd, parse_inspect_env,
     registration_deleted_confirmed, runner_logs_need_reregistration,
-    runner_logs_registration_deleted, runner_op_in_progress, slugify_runner_name,
+    runner_logs_registration_deleted, slugify_runner_name,
     stale_network_cleanup, REGISTRATION_DELETED_ERROR,
 };
 use crate::events::RunnerEventBus;
@@ -13,6 +13,7 @@ use crate::models::{
     AuthMode, CreateRunnerRequest, LogLine, ManagedRunner, OpStatus, RunnerEvent, RunnerJob,
     RunnerLogs, DEFAULT_IMAGE, DEFAULT_LABELS, DEFAULT_SERVER_ID,
 };
+use crate::active_ops::{note_runner_op, runner_op_in_progress};
 use crate::store::RunnerStore;
 use crate::sync::RunnerSyncWorker;
 use chrono::Utc;
@@ -181,6 +182,7 @@ impl RunnerFacade {
         };
 
         self.store.upsert(&runner).await?;
+        note_runner_op(&runner.id, &runner.container_name, OpStatus::Creating.as_str());
         self.bus.publish(RunnerEvent::Updated {
             runner: runner.clone(),
         });
@@ -191,7 +193,6 @@ impl RunnerFacade {
             if let Err(e) = this.perform_create(&runner_id).await {
                 tracing::error!(runner_id = %runner_id, error = %e, "runner create failed");
                 let _ = this
-                    .store
                     .set_op_status(&runner_id, OpStatus::Failed.as_str(), Some(&e.to_string()))
                     .await;
                 if let Ok(Some(r)) = this.store.get(&runner_id).await {
@@ -219,8 +220,7 @@ impl RunnerFacade {
         let token = self.resolve_auth_token_fixed(&runner, auth_mode).await?;
 
         if runner.pull_image {
-            self.store
-                .set_op_status(id, OpStatus::Pulling.as_str(), None)
+            self.set_op_status(id, OpStatus::Pulling.as_str(), None)
                 .await?;
             self.publish_id(id).await;
             let pull = self
@@ -235,8 +235,7 @@ impl RunnerFacade {
             }
         }
 
-        self.store
-            .set_op_status(id, OpStatus::Starting.as_str(), None)
+        self.set_op_status(id, OpStatus::Starting.as_str(), None)
             .await?;
         self.publish_id(id).await;
 
@@ -298,8 +297,7 @@ impl RunnerFacade {
             )));
         }
 
-        self.store
-            .set_op_status(id, OpStatus::Idle.as_str(), None)
+        self.set_op_status(id, OpStatus::Idle.as_str(), None)
             .await?;
         let now = Utc::now().to_rfc3339();
         let _ = self
@@ -351,8 +349,7 @@ impl RunnerFacade {
             .ok_or_else(|| DevForgeError::NotFound(format!("runner {id}")))?;
 
         if action == "recreate" {
-            self.store
-                .set_op_status(id, OpStatus::Recreating.as_str(), None)
+            self.set_op_status(id, OpStatus::Recreating.as_str(), None)
                 .await?;
             self.publish_id(id).await;
             let this = self.clone_handles();
@@ -361,7 +358,6 @@ impl RunnerFacade {
                 if let Err(e) = this.perform_recreate(&rid).await {
                     tracing::error!(runner_id = %rid, error = %e, "runner recreate failed");
                     let _ = this
-                        .store
                         .set_op_status(&rid, OpStatus::Failed.as_str(), Some(&e.to_string()))
                         .await;
                     if let Ok(Some(r)) = this.store.get(&rid).await {
@@ -415,13 +411,12 @@ impl RunnerFacade {
                 .await;
         }
 
-        self.store.set_op_status(id, op.as_str(), None).await?;
+        self.set_op_status(id, op.as_str(), None).await?;
         self.publish_id(id).await;
 
         let res = self.executor.exec(&runner.server_id, "", &cmd, 60).await?;
         if !res.ok {
-            self.store
-                .set_op_status(id, OpStatus::Failed.as_str(), Some(&res.output))
+            self.set_op_status(id, OpStatus::Failed.as_str(), Some(&res.output))
                 .await?;
             self.publish_id(id).await;
             return Err(DevForgeError::Message(format!(
@@ -430,8 +425,7 @@ impl RunnerFacade {
             )));
         }
 
-        self.store
-            .set_op_status(id, OpStatus::Idle.as_str(), None)
+        self.set_op_status(id, OpStatus::Idle.as_str(), None)
             .await?;
         if action == "stop" {
             self.store.set_last_error(id, None).await?;
@@ -473,8 +467,7 @@ impl RunnerFacade {
             }
         };
 
-        self.store
-            .set_op_status(id, OpStatus::Pulling.as_str(), None)
+        self.set_op_status(id, OpStatus::Pulling.as_str(), None)
             .await?;
         self.publish_id(id).await;
 
@@ -514,8 +507,7 @@ impl RunnerFacade {
             .exec(&runner.server_id, "", &cleanup, 15)
             .await;
 
-        self.store
-            .set_op_status(id, OpStatus::Starting.as_str(), None)
+        self.set_op_status(id, OpStatus::Starting.as_str(), None)
             .await?;
         self.publish_id(id).await;
 
@@ -575,8 +567,7 @@ impl RunnerFacade {
         // `enabled` reste la valeur précédente.
         self.store.set_enabled(id, true).await?;
         self.store.set_last_error(id, None).await?;
-        self.store
-            .set_op_status(id, OpStatus::Idle.as_str(), None)
+        self.set_op_status(id, OpStatus::Idle.as_str(), None)
             .await?;
         self.publish_id(id).await;
         let _ = self.sync.sync_once(false).await;
@@ -590,8 +581,7 @@ impl RunnerFacade {
             .await?
             .ok_or_else(|| DevForgeError::NotFound(format!("runner {id}")))?;
 
-        self.store
-            .set_op_status(id, OpStatus::Deleting.as_str(), None)
+        self.set_op_status(id, OpStatus::Deleting.as_str(), None)
             .await?;
         self.publish_id(id).await;
 
@@ -784,8 +774,8 @@ impl RunnerFacade {
         };
         let mut healed = 0;
         for r in runners {
-            let now = Utc::now().to_rfc3339();
-            if !r.enabled || runner_op_in_progress(&r.op_status, &r.updated_at, &now) {
+            // Éligibilité inchangée par rapport à main : idle uniquement.
+            if !r.enabled || r.op_status != OpStatus::Idle.as_str() {
                 continue;
             }
             let gh_ok = matches!(r.github_status.as_deref(), Some("online") | Some("busy"));
@@ -844,9 +834,8 @@ impl RunnerFacade {
             return 0;
         };
         let mut disabled = 0;
-        let now = Utc::now().to_rfc3339();
         for r in runners {
-            if !r.enabled || runner_op_in_progress(&r.op_status, &r.updated_at, &now) {
+            if !r.enabled || runner_op_in_progress(&r.id) {
                 continue;
             }
             let suspicious = r.live_state == "restarting"
@@ -897,7 +886,7 @@ impl RunnerFacade {
                 continue;
             };
             if !fresh.enabled
-                || runner_op_in_progress(&fresh.op_status, &fresh.updated_at, &now)
+                || runner_op_in_progress(&fresh.id)
                 || fresh.container_name != r.container_name
                 || fresh.container_id != r.container_id
                 || fresh.live_state != r.live_state
@@ -927,8 +916,7 @@ impl RunnerFacade {
                 60,
             )
             .await;
-        self.store
-            .set_op_status(&runner.id, OpStatus::Idle.as_str(), None)
+        self.set_op_status(&runner.id, OpStatus::Idle.as_str(), None)
             .await?;
         self.store
             .set_last_error(&runner.id, Some(REGISTRATION_DELETED_ERROR))
@@ -950,6 +938,22 @@ impl RunnerFacade {
             .await;
         self.publish_id(&runner.id).await;
         Ok(())
+    }
+
+    async fn set_op_status(
+        &self,
+        id: &str,
+        op_status: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let container = self
+            .store
+            .get(id)
+            .await?
+            .map(|r| r.container_name)
+            .unwrap_or_default();
+        note_runner_op(id, &container, op_status);
+        self.store.set_op_status(id, op_status, last_error).await
     }
 
     async fn publish_id(&self, id: &str) {

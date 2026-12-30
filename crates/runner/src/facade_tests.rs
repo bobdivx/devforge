@@ -332,9 +332,17 @@ async fn stale_stopping_is_not_treated_as_in_progress() {
     let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
     let mut r = store.get("rn_test").await.unwrap().unwrap();
     r.op_status = "stopping".into();
-    r.updated_at = "2020-01-01T00:00:00Z".into();
+    // La sync réécrit updated_at : seul le registre en processus compte.
+    r.updated_at = chrono::Utc::now().to_rfc3339();
     store.upsert(&r).await.unwrap();
+    crate::active_ops::note_runner_op_started_ago(
+        "rn_test",
+        "github-runner-ci",
+        "stopping",
+        std::time::Duration::from_secs(11 * 60),
+    );
     let n = facade.enforce_health_once().await;
+    crate::active_ops::clear_runner_op("rn_test");
     assert_eq!(n, 1);
     assert!(!store.get("rn_test").await.unwrap().unwrap().enabled);
 }
@@ -344,11 +352,44 @@ async fn fresh_stopping_skips_quarantine() {
     let (facade, store, _) = setup(DELETED_LOG, Ok(vec![])).await;
     let mut r = store.get("rn_test").await.unwrap().unwrap();
     r.op_status = "stopping".into();
-    r.updated_at = chrono::Utc::now().to_rfc3339();
     store.upsert(&r).await.unwrap();
+    crate::active_ops::note_runner_op("rn_test", "github-runner-ci", "stopping");
     let n = facade.enforce_health_once().await;
+    crate::active_ops::clear_runner_op("rn_test");
     assert_eq!(n, 0);
     assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+}
+
+#[tokio::test]
+async fn failed_runner_with_ci_job_failure_is_never_auto_recreated() {
+    let logs = "Runner reusage is enabled\nThe runner has already been configured\n√ Connected to GitHub\nListening for Jobs\nJob CI / rust failed";
+    let (facade, store, exec) = setup(logs, Ok(vec![])).await;
+    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    r.op_status = "failed".into();
+    r.live_state = "exited".into();
+    store.upsert(&r).await.unwrap();
+    let n = facade.self_heal_once().await;
+    assert_eq!(n, 0);
+    let after = store.get("rn_test").await.unwrap().unwrap();
+    assert!(after.enabled);
+    assert_eq!(after.op_status, "failed");
+    let cmds = exec.cmds.lock().unwrap().clone();
+    assert!(!cmds.iter().any(|c| c.contains("volume rm") || c.contains("docker rm")));
+}
+
+#[tokio::test]
+async fn idle_runner_with_ci_job_failure_is_never_auto_recreated() {
+    let logs = "The runner has already been configured\nListening for Jobs\nJob web failed";
+    let (facade, store, exec) = setup(logs, Ok(vec![])).await;
+    let mut r = store.get("rn_test").await.unwrap().unwrap();
+    r.op_status = "idle".into();
+    r.live_state = "exited".into();
+    store.upsert(&r).await.unwrap();
+    let n = facade.self_heal_once().await;
+    assert_eq!(n, 0);
+    assert!(store.get("rn_test").await.unwrap().unwrap().enabled);
+    let cmds = exec.cmds.lock().unwrap().clone();
+    assert!(!cmds.iter().any(|c| c.contains("volume rm") || c.contains("docker rm")));
 }
 
 #[tokio::test]

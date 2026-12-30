@@ -151,9 +151,6 @@ const RUNNER_STATE_DIR: &str = "/runner-state";
 /// Message français affiché quand GitHub a confirmé la suppression de l'inscription.
 pub const REGISTRATION_DELETED_ERROR: &str = "L'enregistrement GitHub de ce runner a été supprimé. DevForge a arrêté les redémarrages. Le volume d'état est conservé : recréez le runner ou supprimez-le.";
 
-/// Au-delà, un statut d'opération encore « en cours » est considéré comme périmé.
-pub const OP_IN_PROGRESS_STALE_SECS: i64 = 10 * 60;
-
 /// Durée de vie max d'un démarrage pour compter comme crash récent (pas un arrêt sain).
 pub const CRASH_LIFE_SECS: u64 = 90;
 
@@ -450,7 +447,18 @@ pub fn runner_logs_need_reregistration(logs: &str) -> bool {
     ]
     .iter()
     .any(|m| l.contains(m))
-        || (l.contains("has already been configured") && l.contains("failed"))
+        || already_configured_configure_failed(&l)
+}
+
+/// Un job CI en échec écrit souvent « failed » à côté du message de démarrage
+/// « already been configured ». Seul un échec de configuration compte.
+fn already_configured_configure_failed(logs_lower: &str) -> bool {
+    let configured = logs_lower.contains("has already been configured")
+        || logs_lower.contains("already configured");
+    configured
+        && (logs_lower.contains("cannot configure the runner")
+            || logs_lower.contains("failed to configure")
+            || logs_lower.contains("configuration failed"))
 }
 
 /// Décide si l'on peut désactiver le runner. `github_list` :
@@ -486,41 +494,6 @@ pub fn is_recent_crash(started_unix: i64, finished_unix: i64) -> bool {
         return false;
     }
     (finished_unix - started_unix) < CRASH_LIFE_SECS as i64
-}
-
-/// Opération encore réellement en cours. `failed` / `idle` ne bloquent pas.
-/// Un statut en cours plus vieux que [`OP_IN_PROGRESS_STALE_SECS`] est périmé.
-pub fn runner_op_in_progress(op_status: &str, updated_at: &str, now_rfc3339: &str) -> bool {
-    let st = op_status.trim().to_ascii_lowercase();
-    let in_progress = matches!(
-        st.as_str(),
-        "creating"
-            | "pulling"
-            | "starting"
-            | "recreating"
-            | "stopping"
-            | "starting_action"
-            | "restarting"
-            | "deleting"
-    );
-    if !in_progress {
-        return false;
-    }
-    let Ok(updated) = chrono::DateTime::parse_from_rfc3339(updated_at) else {
-        return true;
-    };
-    let Ok(now) = chrono::DateTime::parse_from_rfc3339(now_rfc3339) else {
-        return true;
-    };
-    now.signed_duration_since(updated).num_seconds() < OP_IN_PROGRESS_STALE_SECS
-}
-
-/// Recréation en cours et encore fraîche : la politique de relance ne doit
-/// ni démarrer ni arrêter l'ancien conteneur.
-pub fn runner_recreate_blocks_reconcile(op_status: &str, updated_at: &str, now_rfc3339: &str) -> bool {
-    let st = op_status.trim().to_ascii_lowercase();
-    matches!(st.as_str(), "recreating" | "pulling" | "starting")
-        && runner_op_in_progress(op_status, updated_at, now_rfc3339)
 }
 
 pub fn docker_start_cmd(name: &str) -> String {
@@ -798,6 +771,12 @@ mod tests {
         assert!(!runner_logs_need_reregistration(
             "Runner reusage is enabled\nThe runner has already been configured\n√ Connected to GitHub\nListening for Jobs"
         ));
+        assert!(!runner_logs_need_reregistration(
+            "The runner has already been configured\nListening for Jobs\nJob CI / test failed"
+        ));
+        assert!(runner_logs_need_reregistration(
+            "The runner has already been configured\nCannot configure the runner because it is already configured"
+        ));
     }
 
     #[test]
@@ -829,17 +808,6 @@ mod tests {
         assert_eq!(crash_backoff_secs(20), 600);
         assert!(is_recent_crash(1_000, 1_030));
         assert!(!is_recent_crash(1_000, 1_000 + 3_600));
-        let now = "2026-12-30T22:00:00Z";
-        assert!(!runner_op_in_progress("failed", now, now));
-        assert!(!runner_op_in_progress("idle", now, now));
-        assert!(runner_op_in_progress("stopping", "2026-12-30T21:55:00Z", now));
-        assert!(!runner_op_in_progress("stopping", "2026-12-30T21:40:00Z", now));
-        assert!(runner_recreate_blocks_reconcile(
-            "recreating",
-            "2026-12-30T21:55:00Z",
-            now
-        ));
-        assert!(!runner_recreate_blocks_reconcile("failed", now, now));
         assert!(docker_halt_runner_cmd("github-runner-app").contains("--restart='no'"));
     }
 

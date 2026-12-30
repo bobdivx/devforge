@@ -384,18 +384,16 @@ async fn collect(
         remember(&mut map, server, &name, run);
     }
 
-    let runners: Vec<(String, String, i64, String, String)> = sqlx::query_as(
+    let runners: Vec<(String, String, i64)> = sqlx::query_as(
         r#"SELECT COALESCE(NULLIF(trim(server_id), ''), 'default'),
-                  container_name, COALESCE(enabled, 0),
-                  COALESCE(op_status, 'idle'), COALESCE(updated_at, '')
+                  container_name, COALESCE(enabled, 0)
            FROM managed_runners"#,
     )
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
-    let now = chrono::Utc::now().to_rfc3339();
-    for (server, name, enabled, op_status, updated_at) in runners {
-        if devforge_runner::runner_recreate_blocks_reconcile(&op_status, &updated_at, &now) {
+    for (server, name, enabled) in runners {
+        if devforge_runner::runner_container_recreate_blocks_reconcile(&name) {
             continue;
         }
         remember_item(&mut map, &server, RestartItem::runner(name, enabled != 0));
