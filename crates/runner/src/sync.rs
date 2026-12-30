@@ -117,15 +117,16 @@ impl RunnerSyncWorker {
         let futs = repos.into_iter().map(|(owner, repo)| {
             let gh = gh.clone();
             async move {
-                let list = gh
-                    .list_repo_runners(&owner, &repo)
-                    .await
-                    .unwrap_or_default();
+                let list = gh.list_repo_runners(&owner, &repo).await;
                 ((owner, repo), list)
             }
         });
-        let gh_results: HashMap<(String, String), Vec<RepoRunner>> =
-            futures::future::join_all(futs).await.into_iter().collect();
+        let gh_results: HashMap<(String, String), Result<Vec<RepoRunner>, String>> =
+            futures::future::join_all(futs)
+                .await
+                .into_iter()
+                .map(|(k, r)| (k, r.map_err(|e| e.to_string())))
+                .collect();
 
         let mut changed = 0usize;
         for r in runners {
@@ -148,22 +149,49 @@ impl RunnerSyncWorker {
                 ("stopped".to_string(), "Désactivé".to_string(), None)
             };
 
-            let gh_list = gh_results
-                .get(&(r.owner.clone(), r.repo.clone()))
-                .cloned()
-                .unwrap_or_default();
-            let match_gh = gh_list.iter().find(|g| {
-                g.name.eq_ignore_ascii_case(&r.runner_name)
-                    || g.name.eq_ignore_ascii_case(&r.container_name)
-            });
-            let (github_status, github_busy, github_runner_id) = if let Some(g) = match_gh {
-                let mut status = g.status.to_lowercase();
-                if g.busy {
-                    status = "busy".into();
+            let gh_lookup = gh_results.get(&(r.owner.clone(), r.repo.clone()));
+            let (github_status, github_busy, github_runner_id) = match gh_lookup {
+                Some(Ok(gh_list)) => {
+                    let match_gh = gh_list.iter().find(|g| {
+                        g.name.eq_ignore_ascii_case(&r.runner_name)
+                            || g.name.eq_ignore_ascii_case(&r.container_name)
+                    });
+                    if let Some(g) = match_gh {
+                        let mut status = g.status.to_lowercase();
+                        if g.busy {
+                            status = "busy".into();
+                        }
+                        (Some(status), Some(g.busy), Some(g.id as i64))
+                    } else {
+                        (None, None, None)
+                    }
                 }
-                (Some(status), Some(g.busy), Some(g.id as i64))
+                // Erreur GitHub transitoire : on conserve le dernier snapshot connu.
+                Some(Err(_)) | None => (
+                    r.github_status.clone(),
+                    r.github_busy,
+                    r.github_runner_id,
+                ),
+            };
+
+            let live_status = if !r.enabled {
+                if r.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("enregistrement GitHub"))
+                {
+                    "Désactivé — inscription GitHub supprimée".to_string()
+                } else {
+                    "Arrêté".to_string()
+                }
             } else {
-                (None, None, None)
+                live_status
+            };
+
+            // Conserver l'erreur de désactivation ; ne pas l'écraser à chaque sync.
+            let keep_error = if !r.enabled {
+                r.last_error.as_deref()
+            } else {
+                None
             };
 
             let prev_state = r.live_state.clone();
@@ -179,7 +207,7 @@ impl RunnerSyncWorker {
                     github_busy,
                     github_runner_id,
                     &now,
-                    None,
+                    keep_error,
                 )
                 .await;
 

@@ -1,10 +1,12 @@
 use crate::compat::parse_version;
 use crate::docker::{
     assert_safe_volume_mount, assert_valid_container_name, build_docker_run_command,
-    build_docker_run_from_inspect, docker_inspect_json_cmd, docker_logs_cmd, docker_pull_cmd,
-    docker_restart_cmd, docker_rm_cmd, docker_rm_state_volume_cmd, docker_start_cmd,
-    docker_stop_cmd, parse_inspect_env, runner_logs_need_reregistration, slugify_runner_name,
-    stale_network_cleanup,
+    build_docker_run_from_inspect, docker_halt_runner_cmd, docker_inspect_json_cmd, docker_logs_cmd,
+    docker_pull_cmd, docker_restart_cmd, docker_rm_cmd, docker_rm_state_volume_cmd,
+    docker_start_cmd, docker_update_restart_cmd, parse_inspect_env, prune_runner_state_cmd,
+    registration_deleted_confirmed, runner_logs_need_reregistration,
+    runner_logs_registration_deleted, slugify_runner_name, stale_network_cleanup,
+    REGISTRATION_DELETED_ERROR,
 };
 use crate::events::RunnerEventBus;
 use crate::models::{
@@ -385,7 +387,7 @@ impl RunnerFacade {
             ),
             "stop" => (
                 OpStatus::Stopping,
-                docker_stop_cmd(&runner.container_name),
+                docker_halt_runner_cmd(&runner.container_name),
                 "Runner arrêté",
             ),
             "restart" => (
@@ -395,6 +397,32 @@ impl RunnerFacade {
             ),
             _ => unreachable!(),
         };
+
+        // Stop utilisateur : desired state d'abord, pour que restart_policy ne relance pas.
+        if action == "stop" {
+            self.store.set_enabled(id, false).await?;
+        } else {
+            self.store.set_enabled(id, true).await?;
+            self.store.set_last_error(id, None).await?;
+            let _ = self
+                .executor
+                .exec(
+                    &runner.server_id,
+                    "",
+                    &docker_update_restart_cmd(&runner.container_name, "unless-stopped"),
+                    15,
+                )
+                .await;
+            let _ = self
+                .executor
+                .exec(
+                    &runner.server_id,
+                    "",
+                    &prune_runner_state_cmd(&runner.container_name, &runner.image),
+                    30,
+                )
+                .await;
+        }
 
         self.store.set_op_status(id, op.as_str(), None).await?;
         self.publish_id(id).await;
@@ -414,6 +442,9 @@ impl RunnerFacade {
         self.store
             .set_op_status(id, OpStatus::Idle.as_str(), None)
             .await?;
+        if action == "stop" {
+            self.store.set_last_error(id, None).await?;
+        }
         let _ = self.sync.sync_once(false).await;
         let runner = self
             .store
@@ -435,6 +466,8 @@ impl RunnerFacade {
             .await?
             .ok_or_else(|| DevForgeError::NotFound(format!("runner {id}")))?;
         runner.pull_image = true;
+        runner.enabled = true;
+        runner.last_error = None;
         self.store.upsert(&runner).await?;
 
         // Prefer managed recreate path
@@ -788,6 +821,10 @@ impl RunnerFacade {
             else {
                 continue;
             };
+            // Inscription supprimée : désactivation durable, pas de recréation auto.
+            if runner_logs_registration_deleted(&res.output) {
+                continue;
+            }
             if !runner_logs_need_reregistration(&res.output) {
                 continue;
             }
@@ -804,6 +841,109 @@ impl RunnerFacade {
             }
         }
         healed
+    }
+
+    /// Coupe le crash-loop d'un runner dont GitHub a confirmé la suppression
+    /// d'inscription. Conserve le volume. N'agit pas sur une erreur GitHub/réseau.
+    pub async fn enforce_health_once(&self) -> usize {
+        let Ok(runners) = self.store.list().await else {
+            return 0;
+        };
+        let mut disabled = 0;
+        for r in runners {
+            if !r.enabled || r.op_status != OpStatus::Idle.as_str() {
+                continue;
+            }
+            let suspicious = r.live_state == "restarting"
+                || r.live_state == "exited"
+                || r.live_state == "dead"
+                || (r.live_state == "running"
+                    && !matches!(r.github_status.as_deref(), Some("online") | Some("busy")));
+            if !suspicious {
+                continue;
+            }
+            let Ok(res) = self
+                .executor
+                .exec(
+                    &r.server_id,
+                    "",
+                    &docker_logs_cmd(&r.container_name, 80),
+                    15,
+                )
+                .await
+            else {
+                continue;
+            };
+            if !runner_logs_registration_deleted(&res.output) {
+                continue;
+            }
+            let gh = self.github.list_repo_runners(&r.owner, &r.repo).await;
+            let confirmed = match gh {
+                Err(_) => registration_deleted_confirmed(&res.output, Err(())),
+                Ok(list) => {
+                    let found = list.iter().find(|g| {
+                        g.name.eq_ignore_ascii_case(&r.runner_name)
+                            || g.name.eq_ignore_ascii_case(&r.container_name)
+                    });
+                    let status = found.map(|g| {
+                        if g.busy {
+                            "busy"
+                        } else {
+                            g.status.as_str()
+                        }
+                    });
+                    registration_deleted_confirmed(&res.output, Ok(status))
+                }
+            };
+            if !confirmed {
+                continue;
+            }
+            tracing::warn!(
+                runner_id = %r.id,
+                container = %r.container_name,
+                "runner: inscription GitHub supprimée — désactivation"
+            );
+            if self.quarantine_deleted_registration(&r).await.is_ok() {
+                disabled += 1;
+            }
+        }
+        disabled
+    }
+
+    async fn quarantine_deleted_registration(&self, runner: &ManagedRunner) -> Result<()> {
+        self.store.set_enabled(&runner.id, false).await?;
+        let _ = self
+            .executor
+            .exec(
+                &runner.server_id,
+                "",
+                &docker_halt_runner_cmd(&runner.container_name),
+                60,
+            )
+            .await;
+        self.store
+            .set_op_status(&runner.id, OpStatus::Idle.as_str(), None)
+            .await?;
+        self.store
+            .set_last_error(&runner.id, Some(REGISTRATION_DELETED_ERROR))
+            .await?;
+        let now = Utc::now().to_rfc3339();
+        let _ = self
+            .store
+            .update_live(
+                &runner.id,
+                "exited",
+                "Désactivé — inscription GitHub supprimée",
+                runner.container_id.as_deref(),
+                runner.github_status.as_deref(),
+                runner.github_busy,
+                runner.github_runner_id,
+                &now,
+                Some(REGISTRATION_DELETED_ERROR),
+            )
+            .await;
+        self.publish_id(&runner.id).await;
+        Ok(())
     }
 
     async fn publish_id(&self, id: &str) {

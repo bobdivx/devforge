@@ -340,6 +340,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::time::sleep(std::time::Duration::from_secs(120)).await;
             }
         });
+        // Inscription GitHub supprimée : désactiver vite pour couper le crash-loop.
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+            loop {
+                let n = st.runners.enforce_health_once().await;
+                if n > 0 {
+                    tracing::info!(count = n, "runners désactivés (inscription GitHub supprimée)");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            }
+        });
     }
 
     // Background scheduler for automatic instance backups (local + S3).

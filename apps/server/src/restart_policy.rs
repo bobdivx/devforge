@@ -21,6 +21,30 @@ const LOOP_SECS: u64 = 60;
 pub struct RestartItem {
     pub name: String,
     pub should_run: bool,
+    /// Runner géré : si `should_run` est faux, arrêter le conteneur (`--restart=no`).
+    pub halt_when_unwanted: bool,
+    /// Runner géré encore activé : backoff si `RestartCount` élevé.
+    pub crash_backoff: bool,
+}
+
+impl RestartItem {
+    pub fn app(name: impl Into<String>, should_run: bool) -> Self {
+        Self {
+            name: name.into(),
+            should_run,
+            halt_when_unwanted: false,
+            crash_backoff: false,
+        }
+    }
+
+    pub fn runner(name: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            name: name.into(),
+            should_run: enabled,
+            halt_when_unwanted: true,
+            crash_backoff: enabled,
+        }
+    }
 }
 
 /// Arrêt voulu par l'utilisateur (ou pause). On ne relance pas.
@@ -64,6 +88,8 @@ docker info >/dev/null 2>&1 || exit 0\n\
 fix() {{\n\
   n=\"$1\"\n\
   want=\"$2\"\n\
+  halt=\"$3\"\n\
+  backoff=\"$4\"\n\
   ids=$(docker ps -a --filter \"name=^${{n}}$\" --format '{{{{.ID}}}}' 2>/dev/null) || return 0\n\
   if [ -z \"$ids\" ]; then\n\
     if [ \"$want\" = \"1\" ]; then\n\
@@ -79,10 +105,39 @@ fix() {{\n\
     fi\n\
     return 0\n\
   fi\n\
-  pol=$(docker inspect -f '{{{{.HostConfig.RestartPolicy.Name}}}}' \"$n\" 2>/dev/null) || return 0\n\
-  if [ \"$pol\" != \"{POLICY}\" ]; then\n\
-    docker update --restart={POLICY} \"$n\" >/dev/null 2>&1 || true\n\
-    echo \"policy $n\"\n\
+  if [ \"$want\" = \"0\" ] && [ \"$halt\" = \"1\" ]; then\n\
+    docker update --restart=no \"$n\" >/dev/null 2>&1 || true\n\
+    run=$(docker inspect -f '{{{{.State.Running}}}}' \"$n\" 2>/dev/null) || true\n\
+    st=$(docker inspect -f '{{{{.State.Status}}}}' \"$n\" 2>/dev/null) || true\n\
+    if [ \"$run\" = \"true\" ] || [ \"$st\" = \"restarting\" ]; then\n\
+      docker stop \"$n\" >/dev/null 2>&1 && echo \"halted $n\" || true\n\
+    fi\n\
+    return 0\n\
+  fi\n\
+  rc=$(docker inspect -f '{{{{.RestartCount}}}}' \"$n\" 2>/dev/null) || rc=0\n\
+  st=$(docker inspect -f '{{{{.State.Status}}}}' \"$n\" 2>/dev/null) || st=\n\
+  run=$(docker inspect -f '{{{{.State.Running}}}}' \"$n\" 2>/dev/null) || run=\n\
+  if [ \"$run\" = \"true\" ]; then\n\
+    pol=$(docker inspect -f '{{{{.HostConfig.RestartPolicy.Name}}}}' \"$n\" 2>/dev/null) || return 0\n\
+    if [ \"$pol\" != \"{POLICY}\" ]; then\n\
+      docker update --restart={POLICY} \"$n\" >/dev/null 2>&1 || true\n\
+      echo \"policy $n\"\n\
+    fi\n\
+    return 0\n\
+  fi\n\
+  if [ \"$backoff\" = \"1\" ] && [ \"$rc\" -ge 3 ] 2>/dev/null; then\n\
+    docker update --restart=no \"$n\" >/dev/null 2>&1 || true\n\
+    if [ \"$st\" = \"restarting\" ]; then\n\
+      docker stop \"$n\" >/dev/null 2>&1 || true\n\
+      echo \"backoff $n restarting rc=$rc\"\n\
+      return 0\n\
+    fi\n\
+  else\n\
+    pol=$(docker inspect -f '{{{{.HostConfig.RestartPolicy.Name}}}}' \"$n\" 2>/dev/null) || return 0\n\
+    if [ \"$pol\" != \"{POLICY}\" ]; then\n\
+      docker update --restart={POLICY} \"$n\" >/dev/null 2>&1 || true\n\
+      echo \"policy $n\"\n\
+    fi\n\
   fi\n\
   if [ \"$want\" = \"1\" ]; then\n\
     run=$(docker inspect -f '{{{{.State.Running}}}}' \"$n\" 2>/dev/null) || return 0\n\
@@ -93,6 +148,23 @@ fix() {{\n\
         if [ \"$candrun\" = \"true\" ]; then\n\
           echo \"skip $n ($n-new actif)\"\n\
           return 0\n\
+        fi\n\
+      fi\n\
+      if [ \"$backoff\" = \"1\" ] && [ \"$rc\" -ge 3 ] 2>/dev/null; then\n\
+        exp=$((rc - 3))\n\
+        [ \"$exp\" -gt 5 ] && exp=5\n\
+        wait=$((30 << exp))\n\
+        [ \"$wait\" -gt 600 ] && wait=600\n\
+        fin=$(docker inspect -f '{{{{.State.FinishedAt}}}}' \"$n\" 2>/dev/null) || fin=\n\
+        fin_s=$(date -u -d \"$fin\" +%s 2>/dev/null || echo 0)\n\
+        now_s=$(date -u +%s)\n\
+        if [ \"$fin_s\" -gt 0 ] && [ $((now_s - fin_s)) -lt \"$wait\" ]; then\n\
+          echo \"backoff $n wait=${{wait}}s rc=$rc\"\n\
+          return 0\n\
+        fi\n\
+        img=$(docker inspect -f '{{{{.Config.Image}}}}' \"$n\" 2>/dev/null) || img=\n\
+        if [ -n \"$img\" ]; then\n\
+          docker run --rm --entrypoint /bin/bash -v \"${{n}}-state:/runner-state\" \"$img\" -lc 'rm -rf /runner-state/_diag /runner-state/_work /runner-state/bin /runner-state/externals /runner-state/_update /runner-state/_tool 2>/dev/null || true' >/dev/null 2>&1 || true\n\
         fi\n\
       fi\n\
       docker start \"$n\" >/dev/null 2>&1 && echo \"started $n\" || true\n\
@@ -108,13 +180,15 @@ fix() {{\n\
             continue;
         }
         let want = if item.should_run { "1" } else { "0" };
-        s.push_str(&format!("fix {} {want}\n", item.name));
+        let halt = if item.halt_when_unwanted { "1" } else { "0" };
+        let backoff = if item.crash_backoff { "1" } else { "0" };
+        s.push_str(&format!("fix {} {want} {halt} {backoff}\n", item.name));
     }
     s.push_str(
         r#"docker ps -a --format '{{.Names}}' 2>/dev/null | while read -r n; do
   case "$n" in
     devforge-sso-*|devforge-keeper|devforge-keeper-*)
-      fix "$n" 1
+      fix "$n" 1 0 0
       ;;
   esac
 done
@@ -131,11 +205,20 @@ fn sidecar_names(runtime_json: &str) -> Vec<String> {
 }
 
 fn remember(
-    map: &mut BTreeMap<String, BTreeMap<String, bool>>,
+    map: &mut BTreeMap<String, BTreeMap<String, RestartItem>>,
     server: &str,
     name: &str,
     should_run: bool,
 ) {
+    remember_item(map, server, RestartItem::app(name, should_run));
+}
+
+fn remember_item(
+    map: &mut BTreeMap<String, BTreeMap<String, RestartItem>>,
+    server: &str,
+    item: RestartItem,
+) {
+    let name = item.name.as_str();
     if !safe_container_name(name) || name.ends_with("-new") || name.ends_with("-retired") {
         return;
     }
@@ -149,9 +232,13 @@ fn remember(
     };
     map.entry(sid.to_string())
         .or_default()
-        .entry(name.to_string())
-        .and_modify(|cur| *cur = *cur && should_run)
-        .or_insert(should_run);
+        .entry(item.name.clone())
+        .and_modify(|cur| {
+            cur.should_run = cur.should_run && item.should_run;
+            cur.halt_when_unwanted = cur.halt_when_unwanted || item.halt_when_unwanted;
+            cur.crash_backoff = cur.crash_backoff && item.crash_backoff && cur.should_run;
+        })
+        .or_insert(item);
 }
 
 pub fn spawn_loop(state: AppState) {
@@ -189,14 +276,7 @@ pub async fn reconcile_once(state: &AppState) {
     for sid in servers {
         let items: Vec<RestartItem> = plan
             .get(&sid)
-            .map(|m| {
-                m.iter()
-                    .map(|(name, should_run)| RestartItem {
-                        name: name.clone(),
-                        should_run: *should_run,
-                    })
-                    .collect()
-            })
+            .map(|m| m.values().cloned().collect())
             .unwrap_or_default();
         let script = reconcile_script(&items);
         match state.deploy.exec(&sid, "", &script, 120).await {
@@ -211,7 +291,9 @@ pub async fn reconcile_once(state: &AppState) {
     }
 }
 
-async fn collect(state: &AppState) -> Result<BTreeMap<String, BTreeMap<String, bool>>, String> {
+async fn collect(
+    state: &AppState,
+) -> Result<BTreeMap<String, BTreeMap<String, RestartItem>>, String> {
     let mut map = BTreeMap::new();
 
     let projects: Vec<(i64, String, String, Option<String>, String, Option<String>)> =
@@ -293,7 +375,7 @@ async fn collect(state: &AppState) -> Result<BTreeMap<String, BTreeMap<String, b
     .await
     .unwrap_or_default();
     for (server, name, enabled) in runners {
-        remember(&mut map, &server, &name, enabled != 0);
+        remember_item(&mut map, &server, RestartItem::runner(name, enabled != 0));
     }
 
     let pgs: Vec<(String, String, String)> = sqlx::query_as(
@@ -352,31 +434,16 @@ mod tests {
     #[test]
     fn script_sets_policy_and_starts_only_wanted() {
         let script = reconcile_script(&[
-            RestartItem {
-                name: "df-abcdef123456".into(),
-                should_run: true,
-            },
-            RestartItem {
-                name: "df-stopped0001".into(),
-                should_run: false,
-            },
-            RestartItem {
-                name: "df-evil;rm".into(),
-                should_run: true,
-            },
-            RestartItem {
-                name: "df-abcdef123456-new".into(),
-                should_run: true,
-            },
-            RestartItem {
-                name: "df-abcdef123456-retired".into(),
-                should_run: true,
-            },
+            RestartItem::app("df-abcdef123456", true),
+            RestartItem::app("df-stopped0001", false),
+            RestartItem::app("df-evil;rm", true),
+            RestartItem::app("df-abcdef123456-new", true),
+            RestartItem::app("df-abcdef123456-retired", true),
         ]);
         assert!(script.contains("unless-stopped"));
         assert!(script.contains("docker start"));
-        assert!(script.contains("fix df-abcdef123456 1"));
-        assert!(script.contains("fix df-stopped0001 0"));
+        assert!(script.contains("fix df-abcdef123456 1 0 0"));
+        assert!(script.contains("fix df-stopped0001 0 0 0"));
         assert!(!script.contains("df-evil"));
         assert!(!script.contains("fix df-abcdef123456-new"));
         assert!(!script.contains("fix df-abcdef123456-retired"));
@@ -390,10 +457,7 @@ mod tests {
 
     #[test]
     fn does_not_revive_canonical_while_candidate_is_running() {
-        let script = reconcile_script(&[RestartItem {
-            name: "df-02792add-bf8".into(),
-            should_run: true,
-        }]);
+        let script = reconcile_script(&[RestartItem::app("df-02792add-bf8", true)]);
         assert!(script.contains("candrun=$(docker inspect -f '{{.State.Running}}' \"$n-new\""));
         assert!(script.contains("skip $n ($n-new actif)"));
         assert!(script.contains("docker start \"$n\""));
@@ -402,12 +466,27 @@ mod tests {
 
     #[test]
     fn starts_live_candidate_when_canonical_name_is_missing() {
-        let script = reconcile_script(&[RestartItem {
-            name: "df-pv2a8e9b75c9".into(),
-            should_run: true,
-        }]);
+        let script = reconcile_script(&[RestartItem::app("df-pv2a8e9b75c9", true)]);
         assert!(script.contains("cand=\"$n-new\""));
         assert!(script.contains("docker start \"$cand\""));
-        assert!(script.contains("fix df-pv2a8e9b75c9 1"));
+        assert!(script.contains("fix df-pv2a8e9b75c9 1 0 0"));
+    }
+
+    #[test]
+    fn disabled_runner_is_halted_and_crash_loop_backs_off() {
+        let script = reconcile_script(&[
+            RestartItem::runner("github-runner-gone", false),
+            RestartItem::runner("github-runner-flaky", true),
+        ]);
+        assert!(script.contains("fix github-runner-gone 0 1 0"));
+        assert!(script.contains("fix github-runner-flaky 1 1 1"));
+        assert!(script.contains("halted $n"));
+        assert!(script.contains("docker update --restart=no"));
+        assert!(script.contains("backoff $n"));
+        assert!(script.contains("RestartCount"));
+        assert!(script.contains("/runner-state/_diag"));
+        let healthy = reconcile_script(&[RestartItem::app("df-abcdef123456", true)]);
+        assert!(!healthy.contains("fix df-abcdef123456 1 1"));
+        assert!(healthy.contains("fix df-abcdef123456 1 0 0"));
     }
 }

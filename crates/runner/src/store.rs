@@ -34,6 +34,8 @@ pub trait RunnerStore: Send + Sync {
         op_status: &str,
         last_error: Option<&str>,
     ) -> Result<()>;
+    async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()>;
+    async fn set_last_error(&self, id: &str, last_error: Option<&str>) -> Result<()>;
 }
 
 #[derive(Default, Clone)]
@@ -126,6 +128,24 @@ impl RunnerStore for MemoryRunnerStore {
             } else if op_status == "idle" {
                 r.last_error = None;
             }
+            r.updated_at = chrono::Utc::now().to_rfc3339();
+        }
+        Ok(())
+    }
+
+    async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if let Some(r) = guard.get_mut(id) {
+            r.enabled = enabled;
+            r.updated_at = chrono::Utc::now().to_rfc3339();
+        }
+        Ok(())
+    }
+
+    async fn set_last_error(&self, id: &str, last_error: Option<&str>) -> Result<()> {
+        let mut guard = self.inner.write().await;
+        if let Some(r) = guard.get_mut(id) {
+            r.last_error = last_error.map(str::to_string);
             r.updated_at = chrono::Utc::now().to_rfc3339();
         }
         Ok(())

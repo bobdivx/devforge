@@ -282,4 +282,28 @@ impl RunnerStore for SqliteRunnerStore {
         }
         Ok(())
     }
+
+    async fn set_enabled(&self, id: &str, enabled: bool) -> DfResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("UPDATE managed_runners SET enabled = $1, updated_at = $2 WHERE id = $3")
+            .bind(if enabled { 1i64 } else { 0 })
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DevForgeError::Message(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn set_last_error(&self, id: &str, last_error: Option<&str>) -> DfResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query("UPDATE managed_runners SET last_error = $1, updated_at = $2 WHERE id = $3")
+            .bind(last_error)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DevForgeError::Message(e.to_string()))?;
+        Ok(())
+    }
 }
