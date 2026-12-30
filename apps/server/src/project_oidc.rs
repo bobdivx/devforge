@@ -49,6 +49,22 @@ pub fn derive_client_id(project_slug: &str) -> String {
     format!("devforge-app-{}", slug)
 }
 
+const CALLBACK_PATHS: [&str; 6] = [
+    "/api/auth/callback/pocket-id",
+    "/api/auth/callback/pocket-id/",
+    "/api/auth/callback/oidc",
+    "/api/auth/callback/oidc/",
+    "/oauth2/callback",
+    "/oauth2/callback/",
+];
+
+fn callback_urls_for_origin(origin: &str) -> Vec<String> {
+    CALLBACK_PATHS
+        .iter()
+        .map(|path| format!("{origin}{path}"))
+        .collect()
+}
+
 /// Construit les callback URLs précis pour un projet donné.
 /// Inclut les variantes hostname (*.briseteia.me legacy, www.) pour couvrir les routes Traefik.
 pub fn project_callback_urls(project: &Project) -> Vec<String> {
@@ -59,17 +75,78 @@ pub fn project_callback_urls(project: &Project) -> Vec<String> {
         if !origin.is_empty() {
             let origins = derive_callback_origins(&origin);
             for base in &origins {
-                urls.push(format!("{}/api/auth/callback/pocket-id", base));
-                urls.push(format!("{}/api/auth/callback/pocket-id/", base));
-                urls.push(format!("{}/api/auth/callback/oidc", base));
-                urls.push(format!("{}/api/auth/callback/oidc/", base));
-                urls.push(format!("{}/oauth2/callback", base));
-                urls.push(format!("{}/oauth2/callback/", base));
+                urls.extend(callback_urls_for_origin(base));
             }
         }
     }
 
     urls
+}
+
+/// Host exact d’un domaine attaché. Ignore les wildcards et les hôtes invalides.
+pub fn exact_attached_host(raw: &str) -> Option<String> {
+    let mut host = raw.trim().to_lowercase();
+    if let Some(rest) = host.strip_prefix("https://") {
+        host = rest.to_string();
+    } else if let Some(rest) = host.strip_prefix("http://") {
+        host = rest.to_string();
+    }
+    let host = host
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('.')
+        .to_string();
+    if host.is_empty() || host.contains('*') || !host.contains('.') {
+        return None;
+    }
+    if host.contains(':') || host.contains(' ') || host.starts_with('.') || host.contains("..") {
+        return None;
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// Callbacks HTTPS pour un alias : hôte exact uniquement, sans origine dérivée.
+pub fn attached_host_callback_urls(fqdn: &str) -> Vec<String> {
+    let Some(host) = exact_attached_host(fqdn) else {
+        return Vec::new();
+    };
+    callback_urls_for_origin(&format!("https://{host}"))
+}
+
+fn dedupe_urls(urls: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(urls.len());
+    for url in urls {
+        if seen.insert(url.clone()) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+async fn load_attached_hosts(
+    pool: &sqlx::PgPool,
+    project_uuid: &str,
+) -> Result<Vec<String>, String> {
+    sqlx::query_as::<_, (String,)>(
+        "SELECT fqdn FROM project_domains WHERE project_uuid = $1 ORDER BY fqdn",
+    )
+    .bind(project_uuid)
+    .fetch_all(pool)
+    .await
+    .map(|rows| rows.into_iter().map(|(fqdn,)| fqdn).collect())
+    .map_err(|e| format!("Impossible de lister les domaines du projet: {e}"))
 }
 
 /// Origine de la preview atelier : `https://dev-{8 premiers caractères uuid}.{wildcard}`.
@@ -99,8 +176,12 @@ pub fn preview_callback_urls(project_uuid: &str, wildcard_domain: &str) -> Vec<S
     ]
 }
 
-/// Callbacks production + preview atelier.
-pub async fn all_callback_urls(pool: &sqlx::PgPool, project: &Project) -> Vec<String> {
+/// Callbacks production + preview atelier + domaines attachés au projet.
+/// Si le listing des domaines échoue, renvoie une erreur pour ne pas pousser une liste réduite.
+pub async fn all_callback_urls(
+    pool: &sqlx::PgPool,
+    project: &Project,
+) -> Result<Vec<String>, String> {
     let mut urls = project_callback_urls(project);
     let domain =
         crate::user_prefs::effective_wildcard_for_workspace(pool, &project.workspace_uuid).await;
@@ -108,7 +189,10 @@ pub async fn all_callback_urls(pool: &sqlx::PgPool, project: &Project) -> Vec<St
         urls.extend(preview_callback_urls(&project.uuid, &domain));
     }
     urls.extend(dev_env_callback_urls(project));
-    urls
+    for host in load_attached_hosts(pool, &project.uuid).await? {
+        urls.extend(attached_host_callback_urls(&host));
+    }
+    Ok(dedupe_urls(urls))
 }
 
 /// Callbacks de l'environnement dev (`dev-…` / `dev.…`) quand il est activé.
@@ -150,7 +234,7 @@ pub async fn sync_project_oidc_client(
     if !settings.is_pocket_id() || settings.sso_pocket_id_api_token.trim().is_empty() {
         return Ok(false);
     }
-    if all_callback_urls(pool, project).await.is_empty() {
+    if all_callback_urls(pool, project).await?.is_empty() {
         return Ok(false);
     }
     let existing = load_project_oidc_client(pool, &project.uuid).await;
@@ -161,6 +245,24 @@ pub async fn sync_project_oidc_client(
         .await
         .map(|_| true)
         .map_err(|e| e.message)
+}
+
+/// Met à jour les callbacks d’un client dédié déjà provisionné.
+/// Ne crée pas de client et ne tourne pas le secret.
+pub async fn refresh_dedicated_client_callbacks(
+    pool: &sqlx::PgPool,
+    project_uuid: &str,
+) -> Result<bool, String> {
+    let project = sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE uuid = $1")
+        .bind(project_uuid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "projet introuvable".to_string())?;
+    if load_project_oidc_client(pool, project_uuid).await.is_none() {
+        return Ok(false);
+    }
+    sync_project_oidc_client(pool, &project, true).await
 }
 
 /// Dérive les origines alternatives pour callbacks OIDC (legacy *.briseteia.me, www.).
@@ -270,7 +372,13 @@ pub async fn provision_project_oidc_client(
     }
 
     let client_id = derive_client_id(&project.slug);
-    let callbacks = all_callback_urls(pool, project).await;
+    let callbacks =
+        all_callback_urls(pool, project)
+            .await
+            .map_err(|message| pocket_id::PocketIdError {
+                message,
+                status: None,
+            })?;
 
     if callbacks.is_empty() {
         return Err(pocket_id::PocketIdError {
@@ -496,5 +604,292 @@ mod tests {
         assert!(is_apex_domain("example.co.uk"));
         assert!(!is_apex_domain("sub.example.com"));
         assert!(!is_apex_domain("www.example.com"));
+    }
+
+    fn sample_project(uuid: &str, production_url: Option<&str>) -> Project {
+        Project {
+            id: 1,
+            uuid: uuid.into(),
+            name: "Popcornn".into(),
+            slug: "popcornn".into(),
+            status: "live".into(),
+            git_repository: None,
+            git_branch: None,
+            server_id: None,
+            workdir: None,
+            test_command: None,
+            production_url: production_url.map(|s| s.to_string()),
+            workspace_uuid: "".into(),
+            build_pack: "nixpacks".into(),
+            port: 3000,
+            is_static: 0,
+            is_sso_protected: None,
+            has_own_user_system: None,
+            publish_directory: None,
+            base_directory: "/".into(),
+            docker_compose_location: None,
+            dockerfile_path: None,
+            docker_build_context: None,
+            auto_deploy: 1,
+            gpu_nvidia: 0,
+            gpu_dri: 0,
+            volumes_json: "[]".into(),
+            runtime_json: "{}".into(),
+            domain_apex: "".into(),
+            dev_branch: None,
+            created_at: "".into(),
+            updated_at: "".into(),
+        }
+    }
+
+    #[test]
+    fn attached_alias_uses_exact_host_without_derived_origins() {
+        let urls = attached_host_callback_urls("popcornn.jeser.app");
+        assert!(urls.contains(&"https://popcornn.jeser.app/api/auth/callback/pocket-id".into()));
+        assert!(urls.contains(&"https://popcornn.jeser.app/oauth2/callback".into()));
+        assert!(!urls.iter().any(|u| u.contains("briseteia.me")));
+        assert!(!urls.iter().any(|u| u.contains("www.")));
+    }
+
+    #[test]
+    fn attached_alias_skips_invalid_and_wildcard_hosts() {
+        assert!(attached_host_callback_urls("*.jeser.app").is_empty());
+        assert!(attached_host_callback_urls("*").is_empty());
+        assert!(attached_host_callback_urls("localhost").is_empty());
+        assert!(attached_host_callback_urls("").is_empty());
+        assert!(attached_host_callback_urls("bad host.com").is_empty());
+        assert_eq!(
+            exact_attached_host("HTTPS://Popcornn.App/path"),
+            Some("popcornn.app".into())
+        );
+    }
+
+    #[test]
+    fn production_callbacks_keep_derived_origins() {
+        let project = sample_project("p1", Some("https://popcornn.jeser.app"));
+        let urls = project_callback_urls(&project);
+        assert!(urls.contains(&"https://popcornn.jeser.app/api/auth/callback/pocket-id".into()));
+        assert!(urls.contains(&"https://popcornn.briseteia.me/api/auth/callback/pocket-id".into()));
+    }
+
+    async fn test_pool() -> sqlx::PgPool {
+        let pool = devforge_database::ephemeral_pg().await;
+        crate::db::migrate(&pool).await.unwrap();
+        pool
+    }
+
+    async fn insert_project(pool: &sqlx::PgPool, uuid: &str, slug: &str, production_url: &str) {
+        sqlx::query(
+            "INSERT INTO projects (uuid, name, slug, production_url, created_at, updated_at) VALUES ($1, $2, $3, $4, 't', 't')",
+        )
+        .bind(uuid)
+        .bind(slug)
+        .bind(slug)
+        .bind(production_url)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_domain(pool: &sqlx::PgPool, id: &str, project_uuid: &str, fqdn: &str) {
+        sqlx::query(
+            "INSERT INTO project_domains (id, project_uuid, fqdn, tls, status) VALUES ($1, $2, $3, 1, 'active')",
+        )
+        .bind(id)
+        .bind(project_uuid)
+        .bind(fqdn)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn all_callback_urls_include_attached_domains_of_same_project() {
+        let pool = test_pool().await;
+        insert_project(&pool, "proj-a", "popcornn", "https://popcornn.app").await;
+        insert_project(&pool, "proj-b", "other", "https://other.example.com").await;
+        insert_domain(&pool, "d1", "proj-a", "popcornn.app").await;
+        insert_domain(&pool, "d2", "proj-a", "popcornn.jeser.app").await;
+        insert_domain(&pool, "d3", "proj-a", "*.wild.example.com").await;
+        insert_domain(&pool, "d4", "proj-b", "stolen.example.com").await;
+
+        let project = sample_project("proj-a", Some("https://popcornn.app"));
+        let urls = all_callback_urls(&pool, &project).await.unwrap();
+
+        assert!(urls.contains(&"https://popcornn.app/api/auth/callback/pocket-id".into()));
+        assert!(urls.contains(&"https://www.popcornn.app/api/auth/callback/pocket-id".into()));
+        assert!(urls.contains(&"https://popcornn.jeser.app/api/auth/callback/pocket-id".into()));
+        assert!(!urls.iter().any(|u| u.contains("briseteia.me")));
+        assert!(!urls.iter().any(|u| u.contains("stolen.example.com")));
+        assert!(!urls.iter().any(|u| u.contains('*')));
+        let pocket: Vec<_> = urls
+            .iter()
+            .filter(|u| u.as_str() == "https://popcornn.app/api/auth/callback/pocket-id")
+            .collect();
+        assert_eq!(pocket.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_domains_failure_does_not_return_reduced_callbacks() {
+        let pool = test_pool().await;
+        insert_project(&pool, "proj-a", "popcornn", "https://popcornn.app").await;
+        seed_pocket_id(&pool, "http://127.0.0.1:9").await;
+        sqlx::query("DROP TABLE project_domains")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let project = sample_project("proj-a", Some("https://popcornn.app"));
+        let err = all_callback_urls(&pool, &project).await.unwrap_err();
+        assert!(err.contains("domaines"));
+        let sync_err = sync_project_oidc_client(&pool, &project, true)
+            .await
+            .unwrap_err();
+        assert!(sync_err.contains("domaines"));
+    }
+
+    async fn seed_pocket_id(pool: &sqlx::PgPool, pocket_url: &str) {
+        sqlx::query(
+            r#"UPDATE instance_settings SET
+                 sso_oidc_provider = 'pocket_id',
+                 sso_pocket_id_url = $1,
+                 sso_pocket_id_api_token = 'pk_test',
+                 sso_apps_client_id = 'devforge'
+               WHERE id = 1"#,
+        )
+        .bind(pocket_url)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_dedicated_client(pool: &sqlx::PgPool, project_uuid: &str) {
+        sqlx::query(
+            "INSERT INTO project_oidc_clients (project_uuid, client_id, client_secret, created_at, updated_at) VALUES ($1, 'devforge-app-popcornn', 'secret-keep', 't', 't')",
+        )
+        .bind(project_uuid)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_without_dedicated_client_does_not_create_one() {
+        let pool = test_pool().await;
+        insert_project(&pool, "proj-a", "popcornn", "https://popcornn.app").await;
+        let server = wiremock::MockServer::start().await;
+        seed_pocket_id(&pool, &server.uri()).await;
+        let updated = refresh_dedicated_client_callbacks(&pool, "proj-a")
+            .await
+            .unwrap();
+        assert!(!updated);
+        assert!(load_project_oidc_client(&pool, "proj-a").await.is_none());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_dedicated_client_updates_alias_callbacks_without_rotating_secret() {
+        let pool = test_pool().await;
+        insert_project(&pool, "proj-a", "popcornn", "https://popcornn.app").await;
+        insert_domain(&pool, "d1", "proj-a", "popcornn.app").await;
+        insert_domain(&pool, "d2", "proj-a", "popcornn.jeser.app").await;
+        insert_dedicated_client(&pool, "proj-a").await;
+
+        let server = wiremock::MockServer::start().await;
+        seed_pocket_id(&pool, &server.uri()).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/api/oidc/clients/devforge-app-popcornn",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "pid-1"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/api/oidc/clients/pid-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let updated = refresh_dedicated_client_callbacks(&pool, "proj-a")
+            .await
+            .unwrap();
+        assert!(updated);
+
+        let reqs = server.received_requests().await.unwrap();
+        assert!(reqs.iter().all(|r| r.method.as_str() != "POST"));
+        let put = reqs
+            .iter()
+            .find(|r| r.method.as_str() == "PUT")
+            .expect("PUT client");
+        let body: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        let callbacks = body["callbackURLs"].as_array().unwrap();
+        let callbacks: Vec<&str> = callbacks.iter().filter_map(|v| v.as_str()).collect();
+        assert!(callbacks.contains(&"https://popcornn.app/api/auth/callback/pocket-id"));
+        assert!(callbacks.contains(&"https://popcornn.jeser.app/api/auth/callback/pocket-id"));
+
+        let stored = load_project_oidc_client(&pool, "proj-a").await.unwrap();
+        assert_eq!(stored.client_secret, "secret-keep");
+    }
+
+    #[tokio::test]
+    async fn detach_alias_refresh_drops_its_callbacks() {
+        let pool = test_pool().await;
+        insert_project(&pool, "proj-a", "popcornn", "https://popcornn.app").await;
+        insert_domain(&pool, "d1", "proj-a", "popcornn.app").await;
+        insert_dedicated_client(&pool, "proj-a").await;
+
+        let server = wiremock::MockServer::start().await;
+        seed_pocket_id(&pool, &server.uri()).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/api/oidc/clients/devforge-app-popcornn",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id": "pid-1"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/api/oidc/clients/pid-1"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        refresh_dedicated_client_callbacks(&pool, "proj-a")
+            .await
+            .unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let put = reqs
+            .iter()
+            .find(|r| r.method.as_str() == "PUT")
+            .expect("PUT client");
+        let body: serde_json::Value = serde_json::from_slice(&put.body).unwrap();
+        let callbacks = body["callbackURLs"].as_array().unwrap();
+        assert!(!callbacks
+            .iter()
+            .any(|v| { v.as_str().unwrap_or("").contains("popcornn.jeser.app") }));
+        assert!(callbacks
+            .iter()
+            .any(|v| { v.as_str() == Some("https://popcornn.app/api/auth/callback/pocket-id") }));
+    }
+
+    #[tokio::test]
+    async fn pocket_id_failure_is_returned_by_refresh() {
+        let pool = test_pool().await;
+        insert_project(&pool, "proj-a", "popcornn", "https://popcornn.app").await;
+        insert_dedicated_client(&pool, "proj-a").await;
+        let server = wiremock::MockServer::start().await;
+        seed_pocket_id(&pool, &server.uri()).await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let err = refresh_dedicated_client_callbacks(&pool, "proj-a")
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
     }
 }

@@ -346,6 +346,18 @@ fn normalize_fqdn(raw: &str) -> Option<String> {
     }
 }
 
+async fn refresh_oidc_after_domain_change(state: &AppState, project_uuid: &str) {
+    if let Err(e) =
+        crate::project_oidc::refresh_dedicated_client_callbacks(&state.pool, project_uuid).await
+    {
+        tracing::warn!(
+            project = %project_uuid,
+            error = %e,
+            "sync callbacks OIDC après changement de domaine"
+        );
+    }
+}
+
 async fn apply_primary_fqdn(
     state: &AppState,
     project: &Project,
@@ -432,6 +444,7 @@ async fn attach_domain(
         crate::sso::sync_project_proxy(&state, &project).await;
     }
     crate::dns::sync_project(&state, &uuid).await;
+    refresh_oidc_after_domain_change(&state, &uuid).await;
     Ok(Json(out))
 }
 
@@ -515,6 +528,7 @@ async fn detach_domain(
     if let Some(ref fqdn) = detached_fqdn {
         crate::dns::remove_fqdn(&state, fqdn).await;
     }
+    refresh_oidc_after_domain_change(&state, &uuid).await;
     Ok(Json(out))
 }
 
@@ -545,6 +559,7 @@ async fn set_primary_domain(
             )
         })?;
     let primary_fqdn = apply_primary_fqdn(&state, &project, fqdn).await?;
+    refresh_oidc_after_domain_change(&state, &uuid).await;
     Ok(Json(json!({
         "ok": true,
         "primary_fqdn": primary_fqdn,
@@ -565,6 +580,7 @@ async fn set_primary_domain_fqdn(
 ) -> Result<Json<Value>, (axum::http::StatusCode, Json<Value>)> {
     let project = auth_project(&state, &headers, &uuid).await?;
     let primary_fqdn = apply_primary_fqdn(&state, &project, &body.fqdn).await?;
+    refresh_oidc_after_domain_change(&state, &uuid).await;
     Ok(Json(json!({
         "ok": true,
         "primary_fqdn": primary_fqdn,

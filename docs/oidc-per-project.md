@@ -61,7 +61,7 @@ Content-Type: application/json
 
 ### Callbacks générés
 
-Le système génère des callbacks **précis** basés sur `production_url` :
+Le système génère des callbacks **précis** basés sur `production_url` (avec les origines dérivées déjà en place : variante `www` / apex, et `*.briseteia.me` pour un hôte `*.jeser.app`) :
 
 ```
 https://{production_url}/api/auth/callback/pocket-id
@@ -71,6 +71,8 @@ https://{production_url}/api/auth/callback/oidc/
 https://{production_url}/oauth2/callback
 https://{production_url}/oauth2/callback/
 ```
+
+Chaque domaine attaché au même projet ajoute aussi les callbacks de son hôte exact (`https://{fqdn}/…`). Les alias n’héritent pas des origines dérivées. Les wildcards et les hôtes invalides sont ignorés. Attacher ou détacher un alias resynchronise un client dédié déjà créé, sans tourner le secret.
 
 Plus de wildcards `*.domain` partagés entre applications.
 

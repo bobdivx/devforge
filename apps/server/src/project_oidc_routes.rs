@@ -72,7 +72,9 @@ async fn get_project_oidc_status(
     let client = project_oidc::load_project_oidc_client(&state.pool, &project.uuid).await;
 
     let derived_client_id = project_oidc::derive_client_id(&project.slug);
-    let callbacks = project_oidc::all_callback_urls(&state.pool, &project).await;
+    let callbacks = project_oidc::all_callback_urls(&state.pool, &project)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
 
     Ok(Json(json!({
         "ok": true,
@@ -108,10 +110,10 @@ async fn provision_project_oidc(
         ));
     }
 
-    if project_oidc::all_callback_urls(&state.pool, &project)
+    let callbacks = project_oidc::all_callback_urls(&state.pool, &project)
         .await
-        .is_empty()
-    {
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
+    if callbacks.is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({
