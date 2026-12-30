@@ -148,6 +148,33 @@ fn runner_reuse_env(image: &str, extra_env: &[EnvEntry]) -> Vec<(String, String)
 
 const RUNNER_STATE_DIR: &str = "/runner-state";
 
+/// Message français affiché quand GitHub a confirmé la suppression de l'inscription.
+pub const REGISTRATION_DELETED_ERROR: &str = "L'enregistrement GitHub de ce runner a été supprimé. DevForge a arrêté les redémarrages. Le volume d'état est conservé : recréez le runner ou supprimez-le.";
+
+/// Durée de vie max d'un démarrage pour compter comme crash récent (pas un arrêt sain).
+pub const CRASH_LIFE_SECS: u64 = 90;
+
+/// Fenêtre des crashs récents pris en compte pour le backoff.
+pub const RECENT_CRASH_WINDOW_SECS: u64 = 600;
+
+pub fn docker_update_restart_cmd(name: &str, policy: &str) -> String {
+    format!(
+        "docker update --restart={} {}",
+        shell_escape(policy),
+        shell_escape(name)
+    )
+}
+
+/// Arrêt durable : `unless-stopped` ne relance pas un conteneur arrêté à la main,
+/// mais un crash-loop Docker si. `--restart=no` puis `stop` coupe les deux.
+pub fn docker_halt_runner_cmd(name: &str) -> String {
+    format!(
+        "{} >/dev/null 2>&1 || true ; {}",
+        docker_update_restart_cmd(name, "no"),
+        docker_stop_cmd(name)
+    )
+}
+
 pub fn build_docker_run_command(
     container_name: &str,
     image: &str,
@@ -396,14 +423,23 @@ fn infer_state_from_status(status: &str) -> String {
     }
 }
 
+/// Inscription GitHub confirmée supprimée. Les erreurs réseau / HTTP transitoires
+/// (« failed to create a session », timeout, 5xx) ne matchent pas.
+pub fn runner_logs_registration_deleted(logs: &str) -> bool {
+    let l = logs.to_ascii_lowercase();
+    l.contains("runner registration has been deleted")
+        || l.contains("registration has been deleted from the server")
+}
+
 /// Logs d’un runner dont l’inscription locale n’est plus valable côté GitHub
 /// (supprimée, jamais finalisée, ou config résiduelle) : seule une recréation avec
 /// un jeton neuf le répare — le jeton d’inscription figé dans l’env expire en 1 h.
 pub fn runner_logs_need_reregistration(logs: &str) -> bool {
+    if runner_logs_registration_deleted(logs) {
+        return true;
+    }
     let l = logs.to_ascii_lowercase();
     [
-        "registration has been deleted",
-        "runner registration has been deleted",
         "parameter 'configuredsettings'",
         "not configured. run config",
         "failed to create a session",
@@ -411,7 +447,53 @@ pub fn runner_logs_need_reregistration(logs: &str) -> bool {
     ]
     .iter()
     .any(|m| l.contains(m))
-        || (l.contains("has already been configured") && l.contains("failed"))
+        || already_configured_configure_failed(&l)
+}
+
+/// Un job CI en échec écrit souvent « failed » à côté du message de démarrage
+/// « already been configured ». Seul un échec de configuration compte.
+fn already_configured_configure_failed(logs_lower: &str) -> bool {
+    let configured = logs_lower.contains("has already been configured")
+        || logs_lower.contains("already configured");
+    configured
+        && (logs_lower.contains("cannot configure the runner")
+            || logs_lower.contains("failed to configure")
+            || logs_lower.contains("configuration failed"))
+}
+
+/// Décide si l'on peut désactiver le runner. `github_list` :
+/// - `Err` : API GitHub injoignable → on ne désactive pas (erreur transitoire)
+/// - `Ok(None)` : liste OK, runner absent
+/// - `Ok(Some(_))` : encore inscrit, même hors ligne → on ne désactive pas
+pub fn registration_deleted_confirmed(
+    logs: &str,
+    github_list: std::result::Result<Option<&str>, ()>,
+) -> bool {
+    if !runner_logs_registration_deleted(logs) {
+        return false;
+    }
+    matches!(github_list, Ok(None))
+}
+
+/// Backoff (secondes) avant de relancer un runner en crash-loop.
+/// `recent_crashes` = démarrages courts dans la fenêtre récente, pas le
+/// `RestartCount` cumulé de Docker.
+pub fn crash_backoff_secs(recent_crashes: u32) -> u64 {
+    if recent_crashes < 3 {
+        return 0;
+    }
+    let exp = (recent_crashes - 3).min(5);
+    (30u64 << exp).min(600)
+}
+
+/// Un crash récent : le dernier démarrage a duré moins de [`CRASH_LIFE_SECS`].
+/// Un runner sain arrêté après des heures de marche ne compte pas, même si
+/// Docker affiche un `RestartCount` historique élevé.
+pub fn is_recent_crash(started_unix: i64, finished_unix: i64) -> bool {
+    if started_unix <= 0 || finished_unix <= 0 || finished_unix < started_unix {
+        return false;
+    }
+    (finished_unix - started_unix) < CRASH_LIFE_SECS as i64
 }
 
 pub fn docker_start_cmd(name: &str) -> String {
@@ -653,6 +735,7 @@ mod tests {
         );
         assert!(cmd.contains("CONFIGURED_ACTIONS_RUNNER_FILES_DIR=/runner-state"));
         assert!(cmd.contains("DISABLE_AUTOMATIC_DEREGISTRATION=true"));
+        assert!(!cmd.contains("--entrypoint"));
         // Autre image : pas d'injection.
         let other = build_docker_run_command(
             "github-runner-ci",
@@ -670,6 +753,7 @@ mod tests {
         )
         .unwrap();
         assert!(!other.contains("runner-state"));
+        assert!(!other.contains("--entrypoint"));
         assert_eq!(
             docker_rm_state_volume_cmd("github-runner-app"),
             "docker volume rm -f 'github-runner-app-state' >/dev/null 2>&1 || true"
@@ -687,6 +771,44 @@ mod tests {
         assert!(!runner_logs_need_reregistration(
             "Runner reusage is enabled\nThe runner has already been configured\n√ Connected to GitHub\nListening for Jobs"
         ));
+        assert!(!runner_logs_need_reregistration(
+            "The runner has already been configured\nListening for Jobs\nJob CI / test failed"
+        ));
+        assert!(runner_logs_need_reregistration(
+            "The runner has already been configured\nCannot configure the runner because it is already configured"
+        ));
+    }
+
+    #[test]
+    fn deleted_registration_is_strict_and_ignores_transient_errors() {
+        let deleted =
+            "Failed to create a session. The runner registration has been deleted from the server";
+        assert!(runner_logs_registration_deleted(deleted));
+        assert!(!runner_logs_registration_deleted(
+            "Failed to create a session. Http response code: ServiceUnavailable"
+        ));
+        assert!(!runner_logs_registration_deleted(
+            "Runner connect error: Connection timed out. Retrying until reconnected."
+        ));
+        assert!(registration_deleted_confirmed(deleted, Ok(None)));
+        assert!(!registration_deleted_confirmed(deleted, Ok(Some("offline"))));
+        assert!(!registration_deleted_confirmed(deleted, Ok(Some("online"))));
+        assert!(!registration_deleted_confirmed(
+            deleted,
+            std::result::Result::Err(())
+        ));
+        assert!(!registration_deleted_confirmed(
+            "Failed to create a session.",
+            Ok(None)
+        ));
+        assert_eq!(crash_backoff_secs(0), 0);
+        assert_eq!(crash_backoff_secs(2), 0);
+        assert_eq!(crash_backoff_secs(3), 30);
+        assert_eq!(crash_backoff_secs(4), 60);
+        assert_eq!(crash_backoff_secs(20), 600);
+        assert!(is_recent_crash(1_000, 1_030));
+        assert!(!is_recent_crash(1_000, 1_000 + 3_600));
+        assert!(docker_halt_runner_cmd("github-runner-app").contains("--restart='no'"));
     }
 
     #[test]
