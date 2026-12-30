@@ -156,6 +156,27 @@ async fn workspace_uuid(state: &AppState, headers: &HeaderMap) -> Result<String,
     Ok(team.uuid)
 }
 
+/// Charge un serveur MCP visible depuis le workspace de l'appelant.
+/// Même règle que `test` / `runtime` / `restart` / `resources` : workspace vide = serveur historique partagé.
+async fn workspace_mcp_server(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    missing: &str,
+) -> Result<(String, devforge_mcp::McpServerConfig), ApiError> {
+    let ws = workspace_uuid(state, headers).await?;
+    let server = state
+        .mcp
+        .clients
+        .get(id)
+        .await
+        .ok_or_else(|| ApiError::not_found(missing))?;
+    if !server.workspace_uuid.is_empty() && server.workspace_uuid != ws {
+        return Err(ApiError::not_found(missing));
+    }
+    Ok((ws, server))
+}
+
 async fn list_catalog(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -664,6 +685,18 @@ async fn delete_mcp_server(
         if !s.workspace_uuid.is_empty() && s.workspace_uuid != ws {
             return Err(ApiError::not_found("mcp server"));
         }
+    } else {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT workspace_uuid FROM mcp_servers WHERE id = $1")
+                .bind(&id)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(ApiError::from)?;
+        if let Some((owner,)) = row {
+            if !owner.is_empty() && owner != ws {
+                return Err(ApiError::not_found("mcp server"));
+            }
+        }
     }
     let ok = state.mcp.clients.remove(&id).await;
     sqlx::query("DELETE FROM mcp_servers WHERE id = $1")
@@ -676,8 +709,10 @@ async fn delete_mcp_server(
 
 async fn list_mcp_remote_tools(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    let _ = workspace_mcp_server(&state, &headers, &id, "serveur MCP").await?;
     let tools = state
         .mcp
         .clients
@@ -1410,6 +1445,9 @@ async fn link_project_resource(
         .get(&body.server_id)
         .await
         .ok_or_else(|| ApiError::not_found("mcp server"))?;
+    if !server.workspace_uuid.is_empty() && server.workspace_uuid != ws {
+        return Err(ApiError::not_found("mcp server"));
+    }
     if server.catalog_id.as_deref() != Some("turso") {
         return Err(ApiError::message(
             "Lien ressources supporté pour Turso pour l’instant",
@@ -2664,6 +2702,10 @@ async fn link_turso_via_platform_api(
 
     Ok((hostname, jwt, org.clone()))
 }
+
+#[cfg(test)]
+#[path = "mcp_routes_tests.rs"]
+mod access_tests;
 
 #[cfg(test)]
 mod container_logs_scope_tests {
