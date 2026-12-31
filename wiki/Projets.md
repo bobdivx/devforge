@@ -20,7 +20,7 @@ Détection (`crates/detect`) : Laravel, Next, Astro, Compose, Dockerfile, static
 | `build_pack` | `nixpacks` (défaut), `dockerfile`, `dockercompose`, `static` |
 | `git_repository` · `git_branch` | Source de deploy |
 | `auto_deploy` | Push / poll → deploy. Voir [[Auto-deploy]] |
-| `gpu_nvidia` | `1` → `docker run --gpus all` plus `--device` pour chaque nœud `/dev/nvidia*` présent sur l’hôte (CUDA / NVENC). Les nœuds explicites restent autorisés après un `systemctl daemon-reload`. |
+| `gpu_nvidia` | `1` → `docker run --gpus all` plus `--device` pour chaque nœud `/dev/nvidia*` vu par le démon Docker (sonde : `/dev` hôte monté en lecture seule). Les nœuds explicites restent autorisés après un `systemctl daemon-reload`. Si la sonde échoue, seul `--gpus all` est passé. |
 | `gpu_dri` | `1` → `docker run --device /dev/dri` (VAAPI / Quick Sync) |
 
 ## Groupes

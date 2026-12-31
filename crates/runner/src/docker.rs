@@ -699,7 +699,9 @@ pub fn build_docker_run_from_inspect(
 
     if gpu_nvidia {
         // Même détection hôte que le deploy : le recreate runner peut tourner sur un nœud distant.
-        parts.push(devforge_deploy::docker::nvidia_device_args_subst().into());
+        parts.push(devforge_deploy::docker::nvidia_device_args_subst(
+            &shell_escape(image),
+        ));
     }
     parts.push(shell_escape(image));
     Ok(parts.join(" "))
@@ -873,8 +875,8 @@ mod tests {
         assert!(cmd.contains("--gpus all"), "{cmd}");
         assert!(cmd.contains("--device '/dev/nvidiactl'"), "{cmd}");
         assert!(cmd.contains("--device '/dev/nvidia0'"), "{cmd}");
-        assert!(cmd.contains("/dev/nvidia-uvm"), "{cmd}");
-        assert!(cmd.contains("[ -e \"$n\" ]"), "{cmd}");
+        assert!(cmd.contains("/devforge-host-dev"), "{cmd}");
+        assert!(cmd.contains("--pull never"), "{cmd}");
         assert!(!cmd.contains("--privileged"), "{cmd}");
     }
 }

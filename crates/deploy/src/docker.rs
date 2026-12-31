@@ -104,20 +104,88 @@ pub fn list_nvidia_device_nodes_in(dev_dir: &std::path::Path) -> Vec<String> {
     out
 }
 
-/// Substitution POSIX : détecte les nœuds NVIDIA **sur l’hôte qui exécute Docker**
-/// (nœud distant compris) et s’étend en `--device …`. Un nœud absent est ignoré.
-pub fn nvidia_device_args_subst() -> &'static str {
-    "$(for n in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia[0-9]*; do [ -e \"$n\" ] || continue; case \"$n\" in /dev/nvidiactl|/dev/nvidia-uvm|/dev/nvidia-uvm-tools|/dev/nvidia-modeset) ;; /dev/nvidia*) rest=${n#/dev/nvidia}; case \"$rest\" in \"\"|*[!0-9]*) continue ;; esac ;; *) continue ;; esac; printf ' --device %s' \"$n\"; done)"
+/// Script POSIX : liste les nœuds NVIDIA du **démon Docker** (hôte), un chemin
+/// `/dev/nvidia*` par ligne. Ne lit pas le `/dev` du processus appelant : en
+/// production DevForge tourne dans un conteneur dont `/dev` n’a pas ces nœuds,
+/// alors que `docker run --device` est résolu par le démon sur l’hôte.
+///
+/// `preferred_image_shell` est un mot shell déjà échappé (`img`, `"$IMG"`) ou vide.
+/// Sonde : conteneur éphémère `--pull never`, `/dev` hôte monté en lecture seule.
+/// Cache 60 s dans `/tmp`. Si la sonde échoue, la liste est vide (repli `--gpus all`).
+pub fn nvidia_host_nodes_script(preferred_image_shell: &str) -> String {
+    let pref = if preferred_image_shell.trim().is_empty() {
+        "\"\"".to_string()
+    } else {
+        preferred_image_shell.to_string()
+    };
+    format!(
+        r#"NV_PREF={pref}
+NV_CACHE=${{DEVFORGE_NVIDIA_CACHE:-/tmp/devforge-nvidia-host-devs}}
+NV_NOW=$(date +%s 2>/dev/null || echo 0)
+NV_MT=0
+if [ -f "$NV_CACHE" ]; then
+  NV_MT=$(stat -c %Y "$NV_CACHE" 2>/dev/null || stat -f %m "$NV_CACHE" 2>/dev/null || echo 0)
+fi
+NV_AGE=$((NV_NOW - NV_MT))
+if [ -f "$NV_CACHE" ] && [ "$NV_NOW" -gt 0 ] && [ "$NV_AGE" -ge 0 ] && [ "$NV_AGE" -lt 60 ]; then
+  cat "$NV_CACHE"
+else
+  NV_IMG=
+  if [ -n "$NV_PREF" ] && docker image inspect "$NV_PREF" >/dev/null 2>&1; then
+    NV_IMG=$NV_PREF
+  fi
+  if [ -z "$NV_IMG" ]; then
+    NV_SELF=${{DEVFORGE_SELF_CONTAINER:-devforge}}
+    NV_CAND=$(docker inspect -f "{{{{.Config.Image}}}}" "$NV_SELF" 2>/dev/null || true)
+    if [ -n "$NV_CAND" ] && docker image inspect "$NV_CAND" >/dev/null 2>&1; then
+      NV_IMG=$NV_CAND
+    fi
+  fi
+  if [ -z "$NV_IMG" ]; then
+    for NV_CAND in ${{DEVFORGE_UPDATE_IMAGE:-}} bobdivx/devforge ghcr.io/bobdivx/devforge; do
+      [ -n "$NV_CAND" ] || continue
+      if docker image inspect "$NV_CAND" >/dev/null 2>&1; then
+        NV_IMG=$NV_CAND
+        break
+      fi
+    done
+  fi
+  NV_PROBE_OK=0
+  if [ -n "$NV_IMG" ]; then
+    if docker run --rm --network none --pull never -v /dev:/devforge-host-dev:ro --entrypoint /bin/sh "$NV_IMG" -c "for f in /devforge-host-dev/nvidiactl /devforge-host-dev/nvidia-uvm /devforge-host-dev/nvidia-uvm-tools /devforge-host-dev/nvidia-modeset /devforge-host-dev/nvidia[0-9]*; do [ -e \"\$f\" ] || continue; b=\${{f##*/}}; case \"\$b\" in nvidiactl|nvidia-uvm|nvidia-uvm-tools|nvidia-modeset) ;; nvidia*) r=\${{b#nvidia}}; case \"\$r\" in \"\"|*[!0-9]*) continue ;; esac ;; *) continue ;; esac; printf \"/dev/%s\\n\" \"\$b\"; done" > "$NV_CACHE.tmp" 2>/dev/null; then
+      NV_PROBE_OK=1
+    fi
+  fi
+  if [ "$NV_PROBE_OK" != "1" ]; then
+    NV_SELF=${{DEVFORGE_SELF_CONTAINER:-devforge}}
+    NV_CAND=$(docker inspect -f "{{{{.Config.Image}}}}" "$NV_SELF" 2>/dev/null || true)
+    if [ -n "$NV_CAND" ] && [ "$NV_CAND" != "$NV_IMG" ]; then
+      if docker run --rm --network none --pull never -v /dev:/devforge-host-dev:ro --entrypoint /bin/sh "$NV_CAND" -c "for f in /devforge-host-dev/nvidiactl /devforge-host-dev/nvidia-uvm /devforge-host-dev/nvidia-uvm-tools /devforge-host-dev/nvidia-modeset /devforge-host-dev/nvidia[0-9]*; do [ -e \"\$f\" ] || continue; b=\${{f##*/}}; case \"\$b\" in nvidiactl|nvidia-uvm|nvidia-uvm-tools|nvidia-modeset) ;; nvidia*) r=\${{b#nvidia}}; case \"\$r\" in \"\"|*[!0-9]*) continue ;; esac ;; *) continue ;; esac; printf \"/dev/%s\\n\" \"\$b\"; done" > "$NV_CACHE.tmp" 2>/dev/null; then
+        NV_PROBE_OK=1
+      fi
+    fi
+  fi
+  if [ "$NV_PROBE_OK" = "1" ]; then
+    mv "$NV_CACHE.tmp" "$NV_CACHE"
+    cat "$NV_CACHE"
+  else
+    rm -f "$NV_CACHE.tmp"
+  fi
+fi"#
+    )
 }
 
-fn push_nvidia_devices_before_image(args: &mut Vec<String>, image_arg: String, shell_subst: bool) {
-    if shell_subst {
-        args.push(nvidia_device_args_subst().to_string());
-    } else {
-        args.extend(nvidia_device_cli_args(list_nvidia_device_nodes_in(
-            std::path::Path::new("/dev"),
-        )));
-    }
+/// Substitution POSIX : `--device` pour chaque nœud NVIDIA vu par le démon Docker.
+/// Liste vide si la sonde échoue, pour laisser `--gpus all` seul.
+pub fn nvidia_device_args_subst(preferred_image_shell: &str) -> String {
+    format!(
+        "$(NODES=$({script}\n); for n in $NODES; do [ -n \"$n\" ] && printf ' --device %s' \"$n\"; done)",
+        script = nvidia_host_nodes_script(preferred_image_shell)
+    )
+}
+
+fn push_nvidia_devices_before_image(args: &mut Vec<String>, image_arg: String, image: &str) {
+    args.push(nvidia_device_args_subst(&shell_escape(image)));
     args.push(image_arg);
 }
 
@@ -331,8 +399,8 @@ pub fn docker_run_ex(
     }
     let image_arg = shell_escape(image);
     if gpu_nvidia {
-        // Détection au moment du `docker run`, sur la machine où tourne le démon.
-        push_nvidia_devices_before_image(&mut args, image_arg, true);
+        // Sonde le /dev de l’hôte via le démon, pas le /dev du client Docker.
+        push_nvidia_devices_before_image(&mut args, image_arg, image);
     } else {
         args.push(image_arg);
     }
@@ -388,20 +456,11 @@ pub fn docker_compose_up_with_gpu(compose_file: &str, gpu_nvidia: bool, gpu_dri:
         body.push_str("  DEV_LINES=\"      - /dev/dri:/dev/dri\n\"\n");
     }
     if gpu_nvidia {
-        body.push_str(
-            "  for n in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia[0-9]*; do\n",
-        );
-        body.push_str("    [ -e \"$n\" ] || continue\n");
-        body.push_str("    case \"$n\" in\n");
-        body.push_str(
-            "      /dev/nvidiactl|/dev/nvidia-uvm|/dev/nvidia-uvm-tools|/dev/nvidia-modeset) ;;\n",
-        );
-        body.push_str("      /dev/nvidia*)\n");
-        body.push_str("        rest=${n#/dev/nvidia}\n");
-        body.push_str("        case \"$rest\" in \"\"|*[!0-9]*) continue ;; esac\n");
-        body.push_str("        ;;\n");
-        body.push_str("      *) continue ;;\n");
-        body.push_str("    esac\n");
+        body.push_str("  NV_NODES=$(\n");
+        body.push_str(&nvidia_host_nodes_script(""));
+        body.push_str("\n  )\n");
+        body.push_str("  for n in $NV_NODES; do\n");
+        body.push_str("    [ -n \"$n\" ] || continue\n");
         body.push_str("    DEV_LINES=\"${DEV_LINES}      - ${n}:${n}\n\"\n");
         body.push_str("  done\n");
     }
@@ -892,6 +951,9 @@ pub fn docker_recreate_with_labels(name: &str, labels: &Value) -> String {
         }
     }
     let n = shell_escape(name);
+    // Recreate tourne dans `sh -c '...'` : le script de sonde ne doit pas contenir
+    // d’apostrophe. Injection après format! pour ne pas réinterpréter les accolades.
+    let nvidia_probe = nvidia_host_nodes_script("\"$IMG\"").replace('\'', "");
 
     format!(
         r#"sh -c 'set -e
@@ -956,7 +1018,6 @@ while IFS= read -r nv; do
   [ -n "$nv" ] || continue
   case "$nv" in
     /dev/nvidia*)
-      [ -e "$nv" ] || continue
       case " $SEEN_NV " in *" $nv "*) continue ;; esac
       set -- "$@" --device "$nv"
       SEEN_NV="$SEEN_NV $nv"
@@ -967,16 +1028,9 @@ done < "$NV_FILE"
 rm -f "$NV_FILE"
 if [ "$GPU" = "1" ]; then
   echo "$REQ" | grep -q gpu || set -- "$@" --gpus all
-  for n in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia[0-9]*; do
-    [ -e "$n" ] || continue
-    case "$n" in
-      /dev/nvidiactl|/dev/nvidia-uvm|/dev/nvidia-uvm-tools|/dev/nvidia-modeset) ;;
-      /dev/nvidia*)
-        rest=${{n#/dev/nvidia}}
-        case "$rest" in ""|*[!0-9]*) continue ;; esac
-        ;;
-      *) continue ;;
-    esac
+  NV_NODES=$(__NVIDIA_HOST_PROBE__)
+  for n in $NV_NODES; do
+    [ -n "$n" ] || continue
     case " $SEEN_NV " in *" $n "*) continue ;; esac
     set -- "$@" --device "$n"
     SEEN_NV="$SEEN_NV $n"
@@ -1046,6 +1100,7 @@ else
 fi
 '"#
     )
+    .replace("__NVIDIA_HOST_PROBE__", &nvidia_probe)
 }
 
 /// Nom du middleware Traefik ForwardAuth SSO (IdP externe / oauth2-proxy).
@@ -1221,16 +1276,20 @@ pub fn docker_run_dev_preview(
         let image_esc = shell_escape(image);
         let needle = format!(" {image_esc} sh -c ");
         if let Some(idx) = cmd.find(&needle) {
-            cmd.insert_str(idx, &format!(" {}", nvidia_device_args_subst()));
+            cmd.insert_str(
+                idx,
+                &format!(" {}", nvidia_device_args_subst(&shell_escape(image))),
+            );
         }
     }
     cmd
 }
 
 /// Args argv pour `docker run` atelier (sans shell).
-/// `nvidia_local_detect` : lister `/dev/nvidia*` ici (process local). Pour une
-/// commande RemoteExecutor, laisser faux et laisser [`docker_run_dev_preview`]
-/// injecter la détection au moment de l’exécution.
+/// Les `--device` NVIDIA ne sont pas lus dans le `/dev` local : le client Docker
+/// peut tourner dans un conteneur sans nœuds GPU. [`docker_run_dev_preview`]
+/// injecte la sonde hôte au moment de l’exécution. `nvidia_local_detect` est
+/// conservé pour l’appelant et n’ajoute plus de nœuds.
 pub fn docker_run_dev_preview_args(
     name: &str,
     host_workdir: &str,
@@ -1284,11 +1343,7 @@ pub fn docker_run_dev_preview_args(
             args.push(format!("{k}={val}"));
         }
     }
-    if gpu_nvidia && nvidia_local_detect {
-        args.extend(nvidia_device_cli_args(list_nvidia_device_nodes_in(
-            std::path::Path::new("/dev"),
-        )));
-    }
+    let _ = nvidia_local_detect;
     args.push(image.to_string());
     args.push("sh".into());
     args.push("-c".into());
@@ -2083,16 +2138,20 @@ mod tests {
         );
         assert!(cmd.contains("--gpus all"));
         assert!(cmd.contains("--device /dev/dri"));
-        assert!(cmd.contains("/dev/nvidiactl"));
-        assert!(cmd.contains("/dev/nvidia-uvm"));
-        assert!(cmd.contains("[ -e \"$n\" ]"));
+        assert!(cmd.contains("/devforge-host-dev"));
+        assert!(cmd.contains("--pull never"));
+        assert!(cmd.contains("-v /dev:/devforge-host-dev:ro"));
         assert!(
-            cmd.find("--gpus all").unwrap() < cmd.find("/dev/nvidiactl").unwrap(),
-            "les --device NVIDIA doivent suivre --gpus all"
+            !cmd.contains("[ -e \"/dev/nvidia"),
+            "la détection ne doit pas lire le /dev du client: {cmd}"
         );
         assert!(
-            cmd.find("/dev/nvidiactl").unwrap() < cmd.rfind(" img").unwrap(),
-            "les --device NVIDIA doivent précéder l’image"
+            cmd.find("--gpus all").unwrap() < cmd.find("/devforge-host-dev").unwrap(),
+            "la sonde NVIDIA doit suivre --gpus all"
+        );
+        assert!(
+            cmd.find("/devforge-host-dev").unwrap() < cmd.rfind(" img").unwrap(),
+            "la sonde NVIDIA doit précéder l’image"
         );
         let plain = docker_run_ex(
             "app",
@@ -2153,42 +2212,118 @@ mod tests {
         );
     }
 
+    fn write_fake_docker(dir: &std::path::Path, run_stdout: &str, run_ok: bool) {
+        let path = dir.join("docker");
+        let run_exit = if run_ok { 0 } else { 1 };
+        let body = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = image ] && [ \"$2\" = inspect ]; then exit 0; fi\n\
+             if [ \"$1\" = inspect ]; then echo probe-img; exit 0; fi\n\
+             if [ \"$1\" = run ]; then\n\
+               printf '%s' '{run_stdout}'\n\
+               exit {run_exit}\n\
+             fi\n\
+             exit 1\n"
+        );
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+    }
+
     #[test]
-    fn nvidia_device_subst_skips_absent_nodes() {
-        let subst = nvidia_device_args_subst();
+    fn nvidia_probe_reads_docker_host_dev_not_caller_dev() {
+        let dir = std::env::temp_dir().join(format!(
+            "df-nv-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_fake_docker(&dir, "/dev/nvidiactl\n/dev/nvidia0\n", true);
+        let cache = dir.join("cache");
+        let script = nvidia_host_nodes_script("probe-img");
+        assert!(script.contains("-v /dev:/devforge-host-dev:ro"));
+        assert!(script.contains("--pull never"));
+        assert!(
+            !script.contains("[ -e \"/dev/nvidia"),
+            "la sonde ne doit pas tester le /dev local"
+        );
+        let path = format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .env("PATH", &path)
+            .env("DEVFORGE_NVIDIA_CACHE", &cache)
+            .env("DEVFORGE_SELF_CONTAINER", "devforge")
+            .output()
+            .expect("sh");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(output.status.success(), "{stderr}\n{script}");
+        assert!(
+            stdout.contains("/dev/nvidiactl") && stdout.contains("/dev/nvidia0"),
+            "la sonde doit reprendre la liste du démon, même si le /dev local n’a pas de GPU: {stdout:?} stderr={stderr}"
+        );
+        assert!(!std::path::Path::new("/dev/nvidia0").exists() || stdout.contains("/dev/nvidia0"));
+    }
+
+    #[test]
+    fn nvidia_probe_falls_back_when_docker_probe_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "df-nv-probe-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_fake_docker(&dir, "", false);
+        let cache = dir.join("cache");
+        let subst = nvidia_device_args_subst("probe-img");
+        let path = format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(format!("set -- {subst}; printf '%s' \"$*\""))
+            .env("PATH", &path)
+            .env("DEVFORGE_NVIDIA_CACHE", &cache)
             .output()
             .expect("sh");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(output.status.success());
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            stdout.trim().is_empty(),
+            "échec de sonde → aucun --device, repli --gpus all: {stdout:?}"
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for tok in stdout.split_whitespace() {
-            if tok == "--device" {
-                continue;
-            }
-            assert!(
-                is_nvidia_device_node(tok),
-                "jeton inattendu dans la détection: {tok}"
-            );
-            assert!(
-                std::path::Path::new(tok).exists(),
-                "nœud absent passé quand même: {tok}"
-            );
-        }
     }
 
     #[test]
     fn compose_up_gpu_override_detects_nvidia_nodes_on_host() {
         let cmd = docker_compose_up_with_gpu("docker-compose.yml", true, true);
         assert!(cmd.contains("gpus: all"));
-        assert!(cmd.contains("/dev/nvidiactl"));
+        assert!(cmd.contains("/devforge-host-dev"));
+        assert!(cmd.contains("--pull never"));
         assert!(cmd.contains("/dev/dri:/dev/dri"));
-        assert!(cmd.contains("[ -e \"$n\" ]"));
+        assert!(!cmd.contains("[ -e \"$n\" ]"));
         assert!(cmd.contains("docker compose -f \"$F\" -f \"$OVR\" up -d --build"));
         let script_path = std::env::temp_dir().join("test_compose_gpu.sh");
         std::fs::write(&script_path, &cmd).unwrap();
@@ -2214,10 +2349,13 @@ mod tests {
         let cmd = docker_recreate_with_labels("df-gpu", &labels);
         assert!(cmd.contains("HostConfig.Devices"));
         assert!(cmd.contains("/dev/nvidia*"));
-        assert!(cmd.contains("/dev/nvidiactl"));
+        assert!(cmd.contains("/devforge-host-dev"));
+        assert!(cmd.contains("--pull never"));
         assert!(cmd.contains("--device \"$nv\""));
         assert!(cmd.contains("--device \"$n\""));
         assert!(cmd.contains("--device /dev/dri"));
+        assert!(!cmd.contains("[ -e \"$nv\" ]"));
+        assert!(!cmd.contains("__NVIDIA_HOST_PROBE__"));
         let script_path = std::env::temp_dir().join("test_recreate_nvidia.sh");
         std::fs::write(&script_path, &cmd).unwrap();
         let output = std::process::Command::new("sh")
@@ -2248,8 +2386,9 @@ mod tests {
             false,
         );
         assert!(cmd.contains("--gpus all"));
-        assert!(cmd.contains("/dev/nvidiactl"));
-        assert!(cmd.contains("[ -e \"$n\" ]"));
+        assert!(cmd.contains("/devforge-host-dev"));
+        assert!(cmd.contains("--pull never"));
+        assert!(!cmd.contains("[ -e \"/dev/nvidia"));
         let args = docker_run_dev_preview_args(
             "dev-app",
             "/tmp/work",
