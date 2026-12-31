@@ -566,9 +566,7 @@ pub fn mask_sensitive_env_key(key: &str) -> bool {
         "PRIVATE_KEY",
     ];
     let upper = key.to_uppercase();
-    SENSITIVE
-        .iter()
-        .any(|n| upper.contains(n))
+    SENSITIVE.iter().any(|n| upper.contains(n))
 }
 
 pub fn parse_inspect_env(inspect: &serde_json::Value) -> Vec<EnvEntry> {
@@ -640,6 +638,25 @@ pub fn build_docker_run_from_inspect(
         parts.push("--privileged".into());
     }
 
+    let gpu_nvidia = inspect
+        .pointer("/HostConfig/DeviceRequests")
+        .map(|v| v.to_string().to_ascii_lowercase().contains("gpu"))
+        .unwrap_or(false);
+    if gpu_nvidia {
+        parts.push("--gpus all".into());
+    }
+    if let Some(devices) = inspect
+        .pointer("/HostConfig/Devices")
+        .and_then(|v| v.as_array())
+    {
+        for d in devices {
+            let path = d.get("PathOnHost").and_then(|v| v.as_str()).unwrap_or("");
+            if path.starts_with("/dev/") && !path.contains("..") && !path.contains('\n') {
+                parts.push(format!("--device {}", shell_escape(path)));
+            }
+        }
+    }
+
     if let Some(binds) = inspect
         .pointer("/HostConfig/Binds")
         .and_then(|v| v.as_array())
@@ -680,6 +697,12 @@ pub fn build_docker_run_from_inspect(
         }
     }
 
+    if gpu_nvidia {
+        // Même détection hôte que le deploy : le recreate runner peut tourner sur un nœud distant.
+        parts.push(devforge_deploy::docker::nvidia_device_args_subst(
+            &shell_escape(image),
+        ));
+    }
     parts.push(shell_escape(image));
     Ok(parts.join(" "))
 }
@@ -791,7 +814,10 @@ mod tests {
             "Runner connect error: Connection timed out. Retrying until reconnected."
         ));
         assert!(registration_deleted_confirmed(deleted, Ok(None)));
-        assert!(!registration_deleted_confirmed(deleted, Ok(Some("offline"))));
+        assert!(!registration_deleted_confirmed(
+            deleted,
+            Ok(Some("offline"))
+        ));
         assert!(!registration_deleted_confirmed(deleted, Ok(Some("online"))));
         assert!(!registration_deleted_confirmed(
             deleted,
@@ -827,5 +853,30 @@ mod tests {
     fn rejects_unsafe_volume() {
         assert!(assert_safe_volume_mount("/etc/passwd:/x:ro").is_err());
         assert!(assert_safe_volume_mount("/var/run/docker.sock:/var/run/docker.sock").is_ok());
+    }
+
+    #[test]
+    fn recreate_from_inspect_keeps_nvidia_devices_and_detects_host_nodes() {
+        let inspect = serde_json::json!({
+            "Config": { "Image": "ghcr.io/example/runner:1", "Env": [], "Labels": {} },
+            "HostConfig": {
+                "NetworkMode": "bridge",
+                "RestartPolicy": { "Name": "unless-stopped" },
+                "Privileged": false,
+                "Binds": [],
+                "DeviceRequests": [{ "Capabilities": [["gpu"]] }],
+                "Devices": [
+                    { "PathOnHost": "/dev/nvidiactl", "PathInContainer": "/dev/nvidiactl" },
+                    { "PathOnHost": "/dev/nvidia0", "PathInContainer": "/dev/nvidia0" }
+                ]
+            }
+        });
+        let cmd = build_docker_run_from_inspect(&inspect, "github-runner-gpu").unwrap();
+        assert!(cmd.contains("--gpus all"), "{cmd}");
+        assert!(cmd.contains("--device '/dev/nvidiactl'"), "{cmd}");
+        assert!(cmd.contains("--device '/dev/nvidia0'"), "{cmd}");
+        assert!(cmd.contains("/devforge-host-dev"), "{cmd}");
+        assert!(cmd.contains("--pull never"), "{cmd}");
+        assert!(!cmd.contains("--privileged"), "{cmd}");
     }
 }
