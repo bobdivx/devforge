@@ -30,6 +30,97 @@ pub fn log_rotation_args(rotation: Option<(u32, u32)>) -> Vec<String> {
     }
 }
 
+/// Nœud NVIDIA que systemd doit garder dans DeviceAllow (`--gpus all` seul
+/// ne les inscrit pas : un `daemon-reload` retire alors l’accès, EPERM).
+pub fn is_nvidia_device_node(path: &str) -> bool {
+    match path {
+        "/dev/nvidiactl" | "/dev/nvidia-uvm" | "/dev/nvidia-uvm-tools" | "/dev/nvidia-modeset" => {
+            true
+        }
+        _ => path
+            .strip_prefix("/dev/nvidia")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())),
+    }
+}
+
+/// Paires `--device <nœud>` pour les chemins NVIDIA reconnus.
+pub fn nvidia_device_cli_args<I, S>(nodes: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for n in nodes {
+        let n = n.as_ref();
+        if is_nvidia_device_node(n) {
+            out.push("--device".into());
+            out.push(n.to_string());
+        }
+    }
+    out
+}
+
+/// Nœuds NVIDIA présents sous `dev_dir` (`/dev` en production). Les absents sont omis.
+pub fn list_nvidia_device_nodes_in(dev_dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in [
+        "nvidiactl",
+        "nvidia-uvm",
+        "nvidia-uvm-tools",
+        "nvidia-modeset",
+    ] {
+        let path = dev_dir.join(name);
+        if path.exists() {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+    let mut numbered: Vec<u32> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dev_dir) {
+        for ent in entries.flatten() {
+            let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Some(rest) = name.strip_prefix("nvidia") else {
+                continue;
+            };
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(idx) = rest.parse::<u32>() {
+                numbered.push(idx);
+            }
+        }
+    }
+    numbered.sort_unstable();
+    numbered.dedup();
+    for idx in numbered {
+        out.push(
+            dev_dir
+                .join(format!("nvidia{idx}"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    out
+}
+
+/// Substitution POSIX : détecte les nœuds NVIDIA **sur l’hôte qui exécute Docker**
+/// (nœud distant compris) et s’étend en `--device …`. Un nœud absent est ignoré.
+pub fn nvidia_device_args_subst() -> &'static str {
+    "$(for n in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia[0-9]*; do [ -e \"$n\" ] || continue; case \"$n\" in /dev/nvidiactl|/dev/nvidia-uvm|/dev/nvidia-uvm-tools|/dev/nvidia-modeset) ;; /dev/nvidia*) rest=${n#/dev/nvidia}; case \"$rest\" in \"\"|*[!0-9]*) continue ;; esac ;; *) continue ;; esac; printf ' --device %s' \"$n\"; done)"
+}
+
+fn push_nvidia_devices_before_image(args: &mut Vec<String>, image_arg: String, shell_subst: bool) {
+    if shell_subst {
+        args.push(nvidia_device_args_subst().to_string());
+    } else {
+        args.extend(nvidia_device_cli_args(list_nvidia_device_nodes_in(
+            std::path::Path::new("/dev"),
+        )));
+    }
+    args.push(image_arg);
+}
+
 pub fn docker_build(workdir: &str, image: &str, dockerfile: &str) -> String {
     format!(
         "docker build -f {} -t {} {}",
@@ -238,7 +329,13 @@ pub fn docker_run_ex(
         args.push("-v".into());
         args.push(shell_escape(volume));
     }
-    args.push(shell_escape(image));
+    let image_arg = shell_escape(image);
+    if gpu_nvidia {
+        // Détection au moment du `docker run`, sur la machine où tourne le démon.
+        push_nvidia_devices_before_image(&mut args, image_arg, true);
+    } else {
+        args.push(image_arg);
+    }
     args.join(" ")
 }
 
@@ -261,13 +358,66 @@ pub fn docker_network_attach(network: &str, container: &str, alias: Option<&str>
 }
 
 pub fn docker_compose_up(compose_file: &str) -> String {
+    docker_compose_up_with_gpu(compose_file, false, false)
+}
+
+/// `docker compose up`, avec override GPU généré sur l’hôte Docker si demandé.
+/// Les nœuds NVIDIA sont détectés à l’exécution (nœud distant compris).
+pub fn docker_compose_up_with_gpu(compose_file: &str, gpu_nvidia: bool, gpu_dri: bool) -> String {
     let f = shell_escape(compose_file);
-    format!(
-        "docker compose -f {f} up -d --build\n\
-         docker compose -f {f} ps -aq | while read -r id; do\n\
-           [ -n \"$id\" ] && docker update --restart=unless-stopped \"$id\" >/dev/null 2>&1 || true\n\
-         done"
-    )
+    if !gpu_nvidia && !gpu_dri {
+        return format!(
+            "docker compose -f {f} up -d --build\n\
+             docker compose -f {f} ps -aq | while read -r id; do\n\
+               [ -n \"$id\" ] && docker update --restart=unless-stopped \"$id\" >/dev/null 2>&1 || true\n\
+             done"
+        );
+    }
+    let mut body = String::new();
+    body.push_str("set -e\n");
+    body.push_str(&format!("F={f}\n"));
+    body.push_str("OVR=$(mktemp)\n");
+    body.push_str("printf 'services:\\n' > \"$OVR\"\n");
+    body.push_str("for s in $(docker compose -f \"$F\" config --services); do\n");
+    body.push_str("  printf '  %s:\\n' \"$s\" >> \"$OVR\"\n");
+    if gpu_nvidia {
+        body.push_str("  printf '    gpus: all\\n' >> \"$OVR\"\n");
+    }
+    body.push_str("  DEV_LINES=\n");
+    if gpu_dri {
+        body.push_str("  DEV_LINES=\"      - /dev/dri:/dev/dri\n\"\n");
+    }
+    if gpu_nvidia {
+        body.push_str(
+            "  for n in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia[0-9]*; do\n",
+        );
+        body.push_str("    [ -e \"$n\" ] || continue\n");
+        body.push_str("    case \"$n\" in\n");
+        body.push_str(
+            "      /dev/nvidiactl|/dev/nvidia-uvm|/dev/nvidia-uvm-tools|/dev/nvidia-modeset) ;;\n",
+        );
+        body.push_str("      /dev/nvidia*)\n");
+        body.push_str("        rest=${n#/dev/nvidia}\n");
+        body.push_str("        case \"$rest\" in \"\"|*[!0-9]*) continue ;; esac\n");
+        body.push_str("        ;;\n");
+        body.push_str("      *) continue ;;\n");
+        body.push_str("    esac\n");
+        body.push_str("    DEV_LINES=\"${DEV_LINES}      - ${n}:${n}\n\"\n");
+        body.push_str("  done\n");
+    }
+    body.push_str("  if [ -n \"$DEV_LINES\" ]; then\n");
+    body.push_str("    printf '    devices:\\n' >> \"$OVR\"\n");
+    body.push_str("    printf '%s' \"$DEV_LINES\" >> \"$OVR\"\n");
+    body.push_str("  fi\n");
+    body.push_str("done\n");
+    body.push_str("docker compose -f \"$F\" -f \"$OVR\" up -d --build\n");
+    body.push_str("rm -f \"$OVR\"\n");
+    body.push_str("docker compose -f \"$F\" ps -aq | while read -r id; do\n");
+    body.push_str(
+        "  [ -n \"$id\" ] && docker update --restart=unless-stopped \"$id\" >/dev/null 2>&1 || true\n",
+    );
+    body.push_str("done");
+    body
 }
 
 /// Host CLI nixpacks (legacy). Prefer [`crate::builders::nixpacks_docker_build`].
@@ -792,9 +942,46 @@ done < "$MOUNT_FILE"
 rm -f "$MOUNT_FILE"
 
 REQ=$(docker inspect -f "{{{{json .HostConfig.DeviceRequests}}}}" "$N" 2>/dev/null || echo null)
-echo "$REQ" | grep -q gpu && set -- "$@" --gpus all
+GPU=0
+echo "$REQ" | grep -q gpu && GPU=1 && set -- "$@" --gpus all
 DEV=$(docker inspect -f "{{{{json .HostConfig.Devices}}}}" "$N" 2>/dev/null || echo null)
 echo "$DEV" | grep -q "/dev/dri" && set -- "$@" --device /dev/dri
+
+# --gpus all n’inscrit pas les majeurs NVIDIA dans DeviceAllow. On reprend
+# chaque /dev/nvidia* déjà demandé, puis on complète depuis l’hôte si GPU.
+SEEN_NV=""
+NV_FILE=$(mktemp)
+docker inspect -f "{{{{range .HostConfig.Devices}}}}{{{{println .PathOnHost}}}}{{{{end}}}}" "$N" > "$NV_FILE" 2>/dev/null || true
+while IFS= read -r nv; do
+  [ -n "$nv" ] || continue
+  case "$nv" in
+    /dev/nvidia*)
+      [ -e "$nv" ] || continue
+      case " $SEEN_NV " in *" $nv "*) continue ;; esac
+      set -- "$@" --device "$nv"
+      SEEN_NV="$SEEN_NV $nv"
+      GPU=1
+      ;;
+  esac
+done < "$NV_FILE"
+rm -f "$NV_FILE"
+if [ "$GPU" = "1" ]; then
+  echo "$REQ" | grep -q gpu || set -- "$@" --gpus all
+  for n in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/nvidia[0-9]*; do
+    [ -e "$n" ] || continue
+    case "$n" in
+      /dev/nvidiactl|/dev/nvidia-uvm|/dev/nvidia-uvm-tools|/dev/nvidia-modeset) ;;
+      /dev/nvidia*)
+        rest=${{n#/dev/nvidia}}
+        case "$rest" in ""|*[!0-9]*) continue ;; esac
+        ;;
+      *) continue ;;
+    esac
+    case " $SEEN_NV " in *" $n "*) continue ;; esac
+    set -- "$@" --device "$n"
+    SEEN_NV="$SEEN_NV $n"
+  done
+fi
 
 MEM=$(docker inspect -f "{{{{.HostConfig.Memory}}}}" "$N" 2>/dev/null || echo 0)
 if [ -n "$MEM" ] && [ "$MEM" != "0" ] && [ "$MEM" != "<no value>" ]; then
@@ -1009,6 +1196,8 @@ pub fn docker_run_dev_preview(
     port: u16,
     shell_command: &str,
     image: &str,
+    gpu_nvidia: bool,
+    gpu_dri: bool,
 ) -> String {
     let mut parts = vec!["docker".to_string()];
     for a in docker_run_dev_preview_args(
@@ -1019,13 +1208,29 @@ pub fn docker_run_dev_preview(
         port,
         shell_command,
         image,
+        gpu_nvidia,
+        gpu_dri,
+        false,
     ) {
         parts.push(shell_escape(&a));
     }
-    parts.join(" ")
+    let mut cmd = parts.join(" ");
+    if gpu_nvidia {
+        // preview_args a déjà poussé l’image puis `sh -c …` : insérer la détection
+        // hôte juste avant l’image, sans échapper la substitution.
+        let image_esc = shell_escape(image);
+        let needle = format!(" {image_esc} sh -c ");
+        if let Some(idx) = cmd.find(&needle) {
+            cmd.insert_str(idx, &format!(" {}", nvidia_device_args_subst()));
+        }
+    }
+    cmd
 }
 
 /// Args argv pour `docker run` atelier (sans shell).
+/// `nvidia_local_detect` : lister `/dev/nvidia*` ici (process local). Pour une
+/// commande RemoteExecutor, laisser faux et laisser [`docker_run_dev_preview`]
+/// injecter la détection au moment de l’exécution.
 pub fn docker_run_dev_preview_args(
     name: &str,
     host_workdir: &str,
@@ -1034,6 +1239,9 @@ pub fn docker_run_dev_preview_args(
     port: u16,
     shell_command: &str,
     image: &str,
+    gpu_nvidia: bool,
+    gpu_dri: bool,
+    nvidia_local_detect: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "run".into(),
@@ -1057,6 +1265,14 @@ pub fn docker_run_dev_preview_args(
         "-e".into(),
         "PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1".into(),
     ];
+    if gpu_nvidia {
+        args.push("--gpus".into());
+        args.push("all".into());
+    }
+    if gpu_dri {
+        args.push("--device".into());
+        args.push("/dev/dri".into());
+    }
     if let Some(net) = network.filter(|n| !n.is_empty()) {
         args.push("--network".into());
         args.push(net.to_string());
@@ -1067,6 +1283,11 @@ pub fn docker_run_dev_preview_args(
             args.push("--label".into());
             args.push(format!("{k}={val}"));
         }
+    }
+    if gpu_nvidia && nvidia_local_detect {
+        args.extend(nvidia_device_cli_args(list_nvidia_device_nodes_in(
+            std::path::Path::new("/dev"),
+        )));
     }
     args.push(image.to_string());
     args.push("sh".into());
@@ -1862,6 +2083,17 @@ mod tests {
         );
         assert!(cmd.contains("--gpus all"));
         assert!(cmd.contains("--device /dev/dri"));
+        assert!(cmd.contains("/dev/nvidiactl"));
+        assert!(cmd.contains("/dev/nvidia-uvm"));
+        assert!(cmd.contains("[ -e \"$n\" ]"));
+        assert!(
+            cmd.find("--gpus all").unwrap() < cmd.find("/dev/nvidiactl").unwrap(),
+            "les --device NVIDIA doivent suivre --gpus all"
+        );
+        assert!(
+            cmd.find("/dev/nvidiactl").unwrap() < cmd.rfind(" img").unwrap(),
+            "les --device NVIDIA doivent précéder l’image"
+        );
         let plain = docker_run_ex(
             "app",
             "img",
@@ -1877,6 +2109,174 @@ mod tests {
         );
         assert!(!plain.contains("--gpus"));
         assert!(!plain.contains("--device"));
+        assert!(!plain.contains("nvidia"));
+    }
+
+    #[test]
+    fn nvidia_device_nodes_filter_and_cli_args() {
+        assert!(is_nvidia_device_node("/dev/nvidiactl"));
+        assert!(is_nvidia_device_node("/dev/nvidia-uvm"));
+        assert!(is_nvidia_device_node("/dev/nvidia-uvm-tools"));
+        assert!(is_nvidia_device_node("/dev/nvidia-modeset"));
+        assert!(is_nvidia_device_node("/dev/nvidia0"));
+        assert!(is_nvidia_device_node("/dev/nvidia12"));
+        assert!(!is_nvidia_device_node("/dev/nvidia-caps"));
+        assert!(!is_nvidia_device_node("/dev/nvidiactlfoo"));
+        assert!(!is_nvidia_device_node("/dev/dri"));
+        assert!(!is_nvidia_device_node("/dev/nvidia"));
+        assert_eq!(
+            nvidia_device_cli_args(["/dev/nvidiactl", "/dev/dri", "/dev/nvidia0"]),
+            vec!["--device", "/dev/nvidiactl", "--device", "/dev/nvidia0"]
+        );
+    }
+
+    #[test]
+    fn list_nvidia_device_nodes_skips_missing_and_non_numeric() {
+        let dir = std::env::temp_dir().join(format!("df-nvidia-nodes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("nvidiactl"), b"").unwrap();
+        std::fs::write(dir.join("nvidia0"), b"").unwrap();
+        std::fs::write(dir.join("nvidia2"), b"").unwrap();
+        std::fs::write(dir.join("nvidia-caps"), b"").unwrap();
+        std::fs::write(dir.join("nvidia-uvm"), b"").unwrap();
+        let got = list_nvidia_device_nodes_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            got,
+            vec![
+                dir.join("nvidiactl").to_string_lossy().into_owned(),
+                dir.join("nvidia-uvm").to_string_lossy().into_owned(),
+                dir.join("nvidia0").to_string_lossy().into_owned(),
+                dir.join("nvidia2").to_string_lossy().into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn nvidia_device_subst_skips_absent_nodes() {
+        let subst = nvidia_device_args_subst();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("set -- {subst}; printf '%s' \"$*\""))
+            .output()
+            .expect("sh");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for tok in stdout.split_whitespace() {
+            if tok == "--device" {
+                continue;
+            }
+            assert!(
+                is_nvidia_device_node(tok),
+                "jeton inattendu dans la détection: {tok}"
+            );
+            assert!(
+                std::path::Path::new(tok).exists(),
+                "nœud absent passé quand même: {tok}"
+            );
+        }
+    }
+
+    #[test]
+    fn compose_up_gpu_override_detects_nvidia_nodes_on_host() {
+        let cmd = docker_compose_up_with_gpu("docker-compose.yml", true, true);
+        assert!(cmd.contains("gpus: all"));
+        assert!(cmd.contains("/dev/nvidiactl"));
+        assert!(cmd.contains("/dev/dri:/dev/dri"));
+        assert!(cmd.contains("[ -e \"$n\" ]"));
+        assert!(cmd.contains("docker compose -f \"$F\" -f \"$OVR\" up -d --build"));
+        let script_path = std::env::temp_dir().join("test_compose_gpu.sh");
+        std::fs::write(&script_path, &cmd).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&script_path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&script_path);
+        assert!(
+            output.status.success(),
+            "compose GPU script: {}\n{cmd}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plain = docker_compose_up("docker-compose.yml");
+        assert!(!plain.contains("nvidia"));
+        assert!(!plain.contains("gpus: all"));
+    }
+
+    #[test]
+    fn docker_recreate_preserves_nvidia_devices() {
+        let labels = json!({"traefik.enable": "true"});
+        let cmd = docker_recreate_with_labels("df-gpu", &labels);
+        assert!(cmd.contains("HostConfig.Devices"));
+        assert!(cmd.contains("/dev/nvidia*"));
+        assert!(cmd.contains("/dev/nvidiactl"));
+        assert!(cmd.contains("--device \"$nv\""));
+        assert!(cmd.contains("--device \"$n\""));
+        assert!(cmd.contains("--device /dev/dri"));
+        let script_path = std::env::temp_dir().join("test_recreate_nvidia.sh");
+        std::fs::write(&script_path, &cmd).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&script_path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&script_path);
+        assert!(
+            output.status.success(),
+            "recreate GPU script: {}\n{cmd}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn docker_run_dev_preview_adds_nvidia_devices_when_gpu() {
+        let labels = json!({"traefik.enable": "true"});
+        let cmd = docker_run_dev_preview(
+            "dev-app",
+            "/tmp/work",
+            Some("devforge"),
+            &labels,
+            3000,
+            "npm run dev",
+            "node:22",
+            true,
+            false,
+        );
+        assert!(cmd.contains("--gpus all"));
+        assert!(cmd.contains("/dev/nvidiactl"));
+        assert!(cmd.contains("[ -e \"$n\" ]"));
+        let args = docker_run_dev_preview_args(
+            "dev-app",
+            "/tmp/work",
+            None,
+            &labels,
+            3000,
+            "npm run dev",
+            "node:22",
+            true,
+            true,
+            true,
+        );
+        assert!(args.windows(2).any(|w| w == ["--gpus", "all"]));
+        assert!(args.windows(2).any(|w| w == ["--device", "/dev/dri"]));
+        let plain = docker_run_dev_preview_args(
+            "dev-app",
+            "/tmp/work",
+            None,
+            &labels,
+            3000,
+            "npm run dev",
+            "node:22",
+            false,
+            false,
+            false,
+        );
+        assert!(!plain.iter().any(|a| a == "--gpus" || a.contains("nvidia")));
     }
 
     #[test]

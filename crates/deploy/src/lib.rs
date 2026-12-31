@@ -1183,10 +1183,15 @@ impl DeployFacade {
         } else {
             match req.build_pack.as_str() {
                 "dockercompose" => {
-                    if extras.gpu_nvidia || extras.gpu_dri || extras.group_network.is_some() {
+                    if extras.group_network.is_some() {
                         logs.push_str(
-                        "[compose] GPU et réseau de groupe non appliqués (chemin docker compose)\n",
-                    );
+                            "[compose] réseau de groupe non appliqué (chemin docker compose)\n",
+                        );
+                    }
+                    if extras.gpu_nvidia || extras.gpu_dri {
+                        logs.push_str(
+                            "[compose] GPU : override devices NVIDIA/DRI détectés sur l’hôte Docker\n",
+                        );
                     }
                     if !extras.volumes.is_empty() || !extras.runtime.sidecars.is_empty() {
                         logs.push_str(
@@ -1198,7 +1203,11 @@ impl DeployFacade {
                         .as_deref()
                         .unwrap_or("/docker-compose.yaml")
                         .trim_start_matches('/');
-                    let cmd = docker::docker_compose_up(compose);
+                    let cmd = docker::docker_compose_up_with_gpu(
+                        compose,
+                        extras.gpu_nvidia,
+                        extras.gpu_dri,
+                    );
                     logs.push_str("[compose] démarrage…\n");
                     match self
                         .exec_with_heartbeat(
