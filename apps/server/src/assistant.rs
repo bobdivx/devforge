@@ -55,6 +55,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/v1/assistant/threads/{id}/files", post(upload_file))
         .route("/api/v1/assistant/files/{id}", get(download_file))
         .route("/api/v1/assistant/approvals/{id}", post(decide))
+        .route("/api/v1/assistant/host/grant", post(grant_host_access))
         .route(
             "/api/v1/assistant/routines",
             get(list_routines).post(create_routine),
@@ -1805,18 +1806,60 @@ async fn routine_upsert_tool(host: &LiveHost, args: &Value) -> Result<Value, Str
     };
     validate_routine(&draft).map_err(|e| e)?;
     let existing = arg(args, "id");
-    let (id, token) = if existing.is_empty() {
-        let (id, token) = insert_routine(&host.state, &host.user, &host.workspace, &host.thread_id, &draft).await?;
-        (id, Some(token))
+    let (id, token, updated) = if existing.is_empty() {
+        let bot_id = bot_of_thread(&host.state, &host.thread_id).await;
+        let dup: Option<(String,)> = sqlx::query_as(
+            r#"SELECT id FROM assistant_routines
+               WHERE user_uuid = $1 AND workspace_uuid = $2
+                 AND bot_id = $3 AND LOWER(TRIM(name)) = LOWER(TRIM($4))
+               ORDER BY created_at DESC LIMIT 1"#,
+        )
+        .bind(&host.user)
+        .bind(&host.workspace)
+        .bind(&bot_id)
+        .bind(draft.name.trim())
+        .fetch_optional(&host.state.pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some((dup_id,)) = dup {
+            update_routine_row(&host.state, &host.user, &dup_id, &draft, false).await?;
+            (dup_id, None, true)
+        } else {
+            let (id, token) = insert_routine(&host.state, &host.user, &host.workspace, &host.thread_id, &draft).await?;
+            (id, Some(token), false)
+        }
     } else {
         update_routine_row(&host.state, &host.user, &existing, &draft, false).await?;
-        (existing, None)
+        (existing, None, true)
     };
-    let mut body = json!({"ok": true, "id": id, "name": draft.name});
+    let mut body = json!({"ok": true, "id": id, "name": draft.name, "updated": updated});
     if let Some(token) = token {
         body["webhook_path"] = json!(webhook_path(&token));
     }
     Ok(body)
+}
+
+#[derive(Deserialize)]
+struct HostGrantBody {
+    #[serde(default)]
+    node: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn grant_host_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<HostGrantBody>,
+) -> Result<Json<Value>, ApiError> {
+    let _id = auth(&state, &headers).await?;
+    let reply = crate::host_access::grant(&state, &body.node, &body.path, body.all)
+        .await
+        .map_err(ApiError::message)?;
+    Ok(Json(reply))
 }
 
 pub(crate) async fn insert_routine(

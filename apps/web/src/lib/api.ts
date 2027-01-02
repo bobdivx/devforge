@@ -2241,6 +2241,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ decision }),
     }),
+  assistantHostGrant: (body: { node: string; path?: string; all?: boolean }) =>
+    request<{ ok: boolean; allowed_roots?: string[]; error?: string }>('/assistant/host/grant', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   assistantCreateRoutine: (body: {
     name: string;
     prompt: string;

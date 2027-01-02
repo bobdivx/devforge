@@ -1,19 +1,21 @@
 use crate::config::HostConfig;
 use crate::ipc::IpcListener;
 use crate::jail::Jail;
-use crate::ops::{execute, HostOp};
+use crate::ops::{execute, HostOp, HostReply};
 use crate::{read_token, token_eq};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
 #[derive(Clone)]
 struct App {
     token: String,
-    jail: Jail,
+    state: Arc<RwLock<(Vec<PathBuf>, Jail)>>,
 }
 
 pub async fn serve(cfg: HostConfig) -> Result<(), String> {
@@ -36,11 +38,12 @@ pub async fn serve_with_shutdown(
     let jail = Jail::new(&cfg.allowed_roots)?;
     let listener = IpcListener::bind(&cfg.socket)?;
     let endpoint = listener.endpoint().to_path_buf();
+    let state = Arc::new(RwLock::new((cfg.allowed_roots.clone(), jail)));
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/op", post(handle_op))
-        .with_state(Arc::new(App { token, jail }));
+        .with_state(Arc::new(App { token, state }));
 
     tracing::info!(socket = %endpoint.display(), "agent hôte prêt");
     let result = axum::serve(listener, app)
@@ -68,7 +71,64 @@ async fn handle_op(
             Json(serde_json::json!({"ok": false, "error": "jeton invalide"})),
         );
     }
-    let reply = execute(&app.jail, op).await;
+    let reply = match op {
+        HostOp::Grant { path, all } => {
+            let target = if all {
+                #[cfg(unix)]
+                {
+                    PathBuf::from("/")
+                }
+                #[cfg(windows)]
+                {
+                    PathBuf::from(r"C:\")
+                }
+            } else {
+                let raw = path.trim();
+                if raw.is_empty() {
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"ok": false, "error": "Chemin manquant."})),
+                    );
+                }
+                PathBuf::from(raw)
+            };
+            let canonical = match std::fs::canonicalize(&target) {
+                Ok(p) => p,
+                Err(e) => {
+                    return (
+                        StatusCode::OK,
+                        Json(serde_json::json!({"ok": false, "error": format!("Chemin inaccessible ({}) : {e}", target.display())})),
+                    );
+                }
+            };
+            let mut guard = app.state.write().await;
+            if !guard.0.iter().any(|p| p == &canonical) {
+                guard.0.push(canonical);
+            }
+            let next_roots = guard.0.clone();
+            match Jail::new(&next_roots) {
+                Ok(next_jail) => {
+                    guard.1 = next_jail;
+                    let roots: Vec<String> =
+                        next_roots.iter().map(|p| p.display().to_string()).collect();
+                    HostReply {
+                        ok: true,
+                        error: None,
+                        data: serde_json::json!({ "allowed_roots": roots }),
+                    }
+                }
+                Err(e) => HostReply {
+                    ok: false,
+                    error: Some(e),
+                    data: serde_json::json!({}),
+                },
+            }
+        }
+        other => {
+            let jail = app.state.read().await.1.clone();
+            execute(&jail, other).await
+        }
+    };
     (StatusCode::OK, Json(serde_json::to_value(reply).unwrap_or_else(|_| serde_json::json!({"ok": false}))))
 }
 

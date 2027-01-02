@@ -45,6 +45,12 @@ pub enum HostOp {
         #[serde(default)]
         recursive: bool,
     },
+    Grant {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 fn default_timeout() -> u64 {
@@ -96,6 +102,7 @@ pub async fn execute(jail: &Jail, op: HostOp) -> HostReply {
         HostOp::Mkdir { path } => mkdir(jail, &path),
         HostOp::Move { from, to } => move_path(jail, &from, &to),
         HostOp::Delete { path, recursive } => delete_path(jail, &path, recursive),
+        HostOp::Grant { .. } => HostReply::err("Grant doit être traité par le serveur hôte."),
     }
 }
 

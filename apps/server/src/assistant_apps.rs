@@ -121,7 +121,22 @@ async fn resolve_project_uuid(
         return Err("Indique l'application.".into());
     };
     if scope.scope == BotScope::App && uuid != scope.project_id {
-        return Err("Ce bot ne gère que son application.".into());
+        let same_group: Option<(i32,)> = sqlx::query_as(
+            r#"SELECT 1
+               FROM app_group_members a
+               JOIN app_group_members b ON a.group_uuid = b.group_uuid
+               WHERE a.project_uuid = $1 AND b.project_uuid = $2
+               LIMIT 1"#,
+        )
+        .bind(&scope.project_id)
+        .bind(&uuid)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten();
+        if same_group.is_none() {
+            return Err("Ce bot ne gère que son application (et celles du même groupe).".into());
+        }
     }
     project_in_workspace(state, workspace, &uuid).await?;
     Ok(uuid)

@@ -22,6 +22,7 @@ import { Markdown } from '../../lib/markdown';
 import { Portal, useToast } from '../ui';
 import { BotGlyph } from './BotGlyph';
 import { ConnectMcpCard } from './ConnectMcpCard';
+import { LinkCards } from './LinkCards';
 
 type Sheet = 'profile' | 'memory' | 'routines' | 'policies' | 'library' | 'rename' | 'search' | 'confirm' | 'share' | null;
 
@@ -822,6 +823,7 @@ function MessageBubble({
           {message.attachments?.map((file) => <AttachmentView key={file.id} file={file} />)}
         </div>
       )}
+      {mine && message.content && <LinkCards text={message.content} onAction={onChoose} />}
       {connect && <ConnectMcpCard card={connect} />}
       {secret?.ticket && <McpSecretCard ticket={secret.ticket} label={secret.label || 'Saisir le secret'} />}
       {choice && (
@@ -837,16 +839,43 @@ function MessageBubble({
           </div>
         </div>
       )}
-      {pending && (
-        <div class="mt-2 rounded-2xl bg-[var(--ab-card)] p-3">
-          <p class="text-sm font-medium">Ton accord est nécessaire</p>
-          <p class="mt-1 whitespace-pre-wrap text-sm text-[var(--ab-muted)]">{pending.message}</p>
-          <div class="mt-3 flex gap-2">
-            <button type="button" class={cn(CHIP, 'bg-zinc-200 text-zinc-900')} onClick={() => onDecide(pending.approvalId, 'approve')}>Approuver</button>
-            <button type="button" class={cn(CHIP, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => onDecide(pending.approvalId, 'deny')}>Refuser</button>
+      {pending && (() => {
+        const hostCall = message.tool_calls?.find(
+          (call) => call.result?.kind === 'tool_approval' && call.result.needs_user_action && call.name.startsWith('node_'),
+        );
+        const hostNode = String(hostCall?.arguments?.node || '');
+        const hostPath = String(hostCall?.arguments?.path || hostCall?.arguments?.workdir || '');
+        const grantAndApprove = async (all: boolean) => {
+          try {
+            await api.assistantHostGrant({ node: hostNode, path: hostPath, all });
+          } catch {
+            /* si l'agent hôte ne répond pas encore, l'approbation normale prend le relais */
+          }
+          onDecide(pending.approvalId, 'approve');
+        };
+        return (
+          <div class="mt-2 rounded-2xl bg-[var(--ab-card)] p-3">
+            <p class="text-sm font-medium">Ton accord est nécessaire</p>
+            <p class="mt-1 whitespace-pre-wrap text-sm text-[var(--ab-muted)]">{pending.message}</p>
+            <div class="mt-3 flex flex-wrap gap-2">
+              {hostCall && hostPath && (
+                <button type="button" class={cn(CHIP, 'bg-zinc-200 text-zinc-900')} onClick={() => grantAndApprove(false)}>
+                  Autoriser ce dossier
+                </button>
+              )}
+              {hostCall && (
+                <button type="button" class={cn(CHIP, 'bg-zinc-200 text-zinc-900')} onClick={() => grantAndApprove(true)}>
+                  Autoriser tout le PC
+                </button>
+              )}
+              {!hostCall && (
+                <button type="button" class={cn(CHIP, 'bg-zinc-200 text-zinc-900')} onClick={() => onDecide(pending.approvalId, 'approve')}>Approuver</button>
+              )}
+              <button type="button" class={cn(CHIP, 'bg-[var(--ab-field)] text-[var(--ab-ink)]')} onClick={() => onDecide(pending.approvalId, 'deny')}>Refuser</button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
       {message.tool_calls?.some((call) => call.result?.kind !== 'tool_approval') && (
         <ul class="mt-1 space-y-1">
           {message.tool_calls.map((call, index) => {

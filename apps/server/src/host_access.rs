@@ -24,6 +24,21 @@ pub async fn dispatch(state: &AppState, tool: &str, args: &Value) -> Result<Valu
     Ok(reply_json(reply, &target_id, &target_name))
 }
 
+pub async fn grant(state: &AppState, node_ref: &str, path: &str, all: bool) -> Result<Value, String> {
+    let (target_id, target_name, local) = resolve_node(state, node_ref).await?;
+    let op = HostOp::Grant {
+        path: path.trim().to_string(),
+        all,
+    };
+    let reply = if local {
+        let endpoint = discover()?;
+        call(&endpoint, &op).await?
+    } else {
+        remote_host(state, &target_id, &op).await?
+    };
+    Ok(reply_json(reply, &target_id, &target_name))
+}
+
 pub async fn run_local(op: &HostOp) -> Result<HostReply, String> {
     let endpoint = discover()?;
     call(&endpoint, op).await
